@@ -891,9 +891,21 @@ contains
         ! by the exponential of the antisymmetric matrix whose occupied-virtual blocks
         ! are given by kappa, symmetrically reorthonormalizes the rotated orbitals so
         ! that rounding errors do not accumulate over iterations, and returns them
-        ! together with the resulting density matrix in the AO basis
+        ! together with the resulting density matrix in the AO basis; the exponential
+        ! of a generator with the occupied-virtual block K = P S Q^T alone, with the
+        ! singular values S, has the closed form
         !
-        use otr_common, only: matrix_exponential, compute_inv_sqrt_near_identity
+        !     U = [ I + P (cos S - I) P^T     P sin S Q^T          ]
+        !         [ -Q sin S P^T              I + Q (cos S - I) Q^T ],
+        !
+        ! so that the rotated orbitals C U^T only take products with the singular
+        ! vectors, whose number is that of the occupied orbitals at most, rather than
+        ! the exponential and the rotation of all orbitals as a whole; a rotation that
+        ! is not finite is refused
+        !
+        use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+        use opentrustregion_core, only: verbosity_error
+        use otr_common, only: compute_inv_sqrt_near_identity
 
         real(rp), intent(in) :: kappa(:), mo_coeff(:, :, :), ao_overlap(:, :)
         type(mo_channel_type), intent(in) :: mo_channels(:)
@@ -901,15 +913,26 @@ contains
         class(settings_type), intent(in) :: settings
         integer(ip), intent(out) :: error
 
-        integer(ip) :: n_ao, n_mo, n_occ, n_virt, i
+        integer(ip) :: n_ao, n_mo, n_occ, n_virt, n_sing, i, j, lwork, info
         integer(ip), allocatable :: rows(:, :)
-        real(rp), allocatable :: kappa_full(:, :), u(:, :), rotated(:, :), &
-                                 overlap_rotated(:, :), metric(:, :), &
-                                 metric_inv_sqrt(:, :)
-        external :: dgemm
+        real(rp) :: work_query(1)
+        real(rp), allocatable :: &
+            ov_kappa(:, :), sing_vals(:), occ_vecs(:, :), virt_vecs_t(:, :), &
+            occ_rot(:, :), virt_rot(:, :), occ_shift(:, :), virt_shift(:, :), work(:), &
+            rotated(:, :), overlap_rotated(:, :), metric(:, :), metric_inv_sqrt(:, :)
+        character(len=300) :: msg
+        external :: dgemm, dgesvd
 
         ! initialize error flag
         error = 0
+
+        ! refuse a rotation that is not finite
+        if (.not. all(ieee_is_finite(kappa))) then
+            call settings%log("Orbital rotation is not finite.", verbosity_error, &
+                              .true.)
+            error = 1
+            return
+        end if
 
         ! number of AOs and MOs
         n_ao = size(mo_coeff, 1, kind=ip)
@@ -918,27 +941,65 @@ contains
         ! rows of every particle channel in the parameter vector
         rows = mo_param_rows(mo_channels)
 
-        allocate(kappa_full(n_mo, n_mo), rotated(n_ao, n_mo), &
-                 overlap_rotated(n_ao, n_mo), metric(n_mo, n_mo))
+        allocate(rotated(n_ao, n_mo), overlap_rotated(n_ao, n_mo), metric(n_mo, n_mo))
         do i = 1, size(mo_channels, kind=ip)
             n_occ = mo_channels(i)%n_occ
             n_virt = mo_channels(i)%n_virt
+            n_sing = min(n_occ, n_virt)
+            rotated = mo_coeff(:, :, i)
 
-            ! construct the antisymmetric rotation generator from its occupied-virtual
-            ! block
-            kappa_full = 0.0_rp
-            kappa_full(:n_occ, n_occ + 1:) = unpack_ov(kappa(rows(1, i):rows(2, i)), &
-                                                       mo_channels(i))
-            kappa_full(n_occ + 1:, :n_occ) = -transpose(kappa_full(:n_occ, n_occ + 1:))
+            ! a channel without occupied or without virtual orbitals is not rotated
+            if (n_sing > 0) then
+                ! singular value decomposition of the occupied-virtual block, which the
+                ! workspace query precedes
+                ov_kappa = unpack_ov(kappa(rows(1, i):rows(2, i)), mo_channels(i))
+                allocate(sing_vals(n_sing), occ_vecs(n_occ, n_sing), &
+                         virt_vecs_t(n_sing, n_virt))
+                call dgesvd("S", "S", n_occ, n_virt, ov_kappa, n_occ, sing_vals, &
+                            occ_vecs, n_occ, virt_vecs_t, n_sing, work_query, -1_ip, &
+                            info)
+                lwork = int(work_query(1), kind=ip)
+                allocate(work(lwork))
+                call dgesvd("S", "S", n_occ, n_virt, ov_kappa, n_occ, sing_vals, &
+                            occ_vecs, n_occ, virt_vecs_t, n_sing, work, lwork, info)
+                deallocate(work)
+                if (info /= 0) then
+                    write(msg, '(A, I0)') "Singular value decomposition of the "// &
+                        "orbital rotation failed: Error in DGESVD, info = ", info
+                    call settings%log(msg, verbosity_error, .true.)
+                    error = 1
+                    return
+                end if
 
-            ! get rotation matrix
-            u = matrix_exponential(kappa_full, settings, error)
-            if (error /= 0) return
+                ! occupied and virtual orbitals along the singular vectors, C_o P and
+                ! C_v Q
+                allocate(occ_rot(n_ao, n_sing), virt_rot(n_ao, n_sing), &
+                         occ_shift(n_ao, n_sing), virt_shift(n_ao, n_sing))
+                call dgemm("N", "N", n_ao, n_sing, n_occ, 1.0_rp, mo_coeff(:, :, i), &
+                           n_ao, occ_vecs, n_occ, 0.0_rp, occ_rot, n_ao)
+                call dgemm("N", "T", n_ao, n_sing, n_virt, 1.0_rp, &
+                           mo_coeff(:, n_occ + 1:, i), n_ao, virt_vecs_t, n_sing, &
+                           0.0_rp, virt_rot, n_ao)
 
-            ! rotate orbitals as C U^T, which rotates the density matrix in the MO
-            ! basis as U^T D U
-            call dgemm("N", "T", n_ao, n_mo, n_mo, 1.0_rp, mo_coeff(:, :, i), n_ao, u, &
-                       n_mo, 0.0_rp, rotated, n_ao)
+                ! shifts of the occupied and virtual orbitals,
+                ! C_o P (cos S - I) + C_v Q sin S and C_v Q (cos S - I) - C_o P sin S
+                do j = 1, n_sing
+                    occ_shift(:, j) = (cos(sing_vals(j)) - 1.0_rp) * occ_rot(:, j) + &
+                                      sin(sing_vals(j)) * virt_rot(:, j)
+                    virt_shift(:, j) = (cos(sing_vals(j)) - 1.0_rp) * virt_rot(:, j) - &
+                                       sin(sing_vals(j)) * occ_rot(:, j)
+                end do
+
+                ! rotate the occupied orbitals by the shifts along P^T and the virtual
+                ! ones along Q^T, which rotates the density matrix in the MO basis as
+                ! U^T D U
+                call dgemm("N", "T", n_ao, n_occ, n_sing, 1.0_rp, occ_shift, n_ao, &
+                           occ_vecs, n_occ, 1.0_rp, rotated, n_ao)
+                call dgemm("N", "N", n_ao, n_virt, n_sing, 1.0_rp, virt_shift, n_ao, &
+                           virt_vecs_t, n_sing, 1.0_rp, rotated(:, n_occ + 1:), n_ao)
+                deallocate(sing_vals, occ_vecs, virt_vecs_t, occ_rot, virt_rot, &
+                           occ_shift, virt_shift)
+            end if
 
             ! reorthonormalize the rotated orbitals with the inverse square root of
             ! their overlap matrix, which is the identity up to rounding

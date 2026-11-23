@@ -19,7 +19,8 @@ module otr_density_qn
 
     ! define useful parameters
     real(rp), parameter :: history_window_factor = 2.0_rp, &
-                           ms_sr1_skip_thresh = 0.05_rp, eig_val_noise_factor = 10.0_rp
+                           ms_sr1_skip_thresh = 0.05_rp, &
+                           eig_val_noise_factor = 10.0_rp, history_span_thresh = 1e-6_rp
 
     type, extends(orbital_settings_type) :: density_qn_settings_type
         character(len=kw_len) :: qn_method = "ms_sr1"
@@ -74,24 +75,36 @@ module otr_density_qn
         end subroutine density_qn_evaluate_dm_os_type
     end interface
 
+    ! point of the history in the history basis: the density matrix and the Coulomb,
+    ! exact-exchange and non-linear potentials evaluated at it and, for a trial point
+    ! the objective function added since the orbitals last moved, the step leading to
+    ! it, kept as separate allocatable arrays, so that the history moves its entries
+    ! rather than copying them
+    type :: history_entry_type
+        real(rp), allocatable :: dm(:, :, :), v_coulomb(:, :, :), v_exchange(:, :, :), &
+                                 v_nonlinear(:, :, :), step(:)
+    end type
+
     ! density QN object, holding the approximate Hessian model built from the history
     ! of the orbitals it points to; the operations on the orbital basis which only
     ! density QN needs are type-bound procedures of the types extending it for the MO
     ! and the OAO basis, which point to the quantities of the object holding the
-    ! orbitals that these operations need
+    ! orbitals that these operations need; the history is kept in a fixed orthonormal
+    ! basis of the orbital space, the history basis, of dimension n_hist
     type, abstract, extends(extension_type) :: density_qn_type
         type(density_qn_settings_type) :: settings
-        logical :: evaluation_stale = .true., model_stale = .false.
+        logical :: evaluation_stale = .true., model_stale = .false., &
+                   current_in_history = .false.
+        integer(ip) :: n_hist
         class(orbital_basis_type), pointer :: orbitals => null()
         real(rp), allocatable :: &
             dm_current(:, :, :), v_coulomb(:, :, :), v_exchange(:, :, :), &
             v_nonlinear(:, :, :), a_sym(:, :), a_sym_nonlinear(:, :), a_inv(:, :), &
-            a_inv_comb(:, :), dm_list(:, :, :, :), v_coulomb_list(:, :, :, :), &
-            v_exchange_list(:, :, :, :), v_nonlinear_list(:, :, :, :), &
-            linear_potential_dirs(:, :), nonlinear_potential_dirs(:, :), &
-            dm_dirs(:, :), dm_dirs_nonlinear(:, :), expansion_dirs(:, :), &
-            projection_dirs(:, :), coupling_matrix(:, :), &
+            a_inv_comb(:, :), linear_potential_dirs(:, :), &
+            nonlinear_potential_dirs(:, :), dm_dirs(:, :), dm_dirs_nonlinear(:, :), &
+            expansion_dirs(:, :), projection_dirs(:, :), coupling_matrix(:, :), &
             rotated_expansion_dirs(:, :), rotated_projection_dirs(:, :)
+        type(history_entry_type), allocatable :: history(:)
         real(rp) :: step_norm_ratio = 1.0_rp
         procedure(density_qn_evaluate_dm_cs_type), pointer, nopass :: &
             evaluate_dm_cs => null()
@@ -110,12 +123,15 @@ module otr_density_qn
         procedure :: rebuild_stale_hess_model
         procedure :: get_low_rank_hess_factors
         procedure :: history_window
-        procedure :: density_in_history
+        procedure :: find_trial
+        procedure :: difference_columns
+        procedure :: history_channel_rows
         procedure(rotate_trial_density_qn_type), deferred :: rotate_trial
         procedure(history_dm_density_qn_type), deferred :: history_dm
-        procedure(to_history_basis_density_qn_type), deferred :: to_history_basis
-        procedure(history_columns_density_qn_type), deferred :: history_columns
-        procedure(channel_rows_density_qn_type), deferred :: history_channel_rows
+        procedure(to_basis_density_qn_type), deferred :: to_orbital_basis
+        procedure(to_basis_density_qn_type), deferred :: to_history_basis
+        procedure(ov_partition_density_qn_type), deferred :: ov_partition
+        procedure(pack_differences_density_qn_type), deferred :: pack_differences
         procedure(channel_rows_density_qn_type), deferred :: packed_channel_rows
         procedure(hess_x_static_density_qn_type), deferred :: hess_x_static
     end type
@@ -138,21 +154,30 @@ module otr_density_qn
             real(rp), allocatable :: dm(:, :, :)
         end function history_dm_density_qn_type
 
-        function to_history_basis_density_qn_type(self, matrix_ao) result(matrix)
+        function to_basis_density_qn_type(self, matrix_ao) result(matrix)
             import :: density_qn_type, rp
 
             class(density_qn_type), intent(in) :: self
             real(rp), intent(in) :: matrix_ao(:, :, :)
             real(rp), allocatable :: matrix(:, :, :)
-        end function to_history_basis_density_qn_type
+        end function to_basis_density_qn_type
 
-        subroutine history_columns_density_qn_type(self, diff, cols, packed)
+        subroutine ov_partition_density_qn_type(self, partition, error)
+            import :: density_qn_type, rp, ip
+
+            class(density_qn_type), intent(in) :: self
+            real(rp), intent(out), allocatable :: partition(:, :, :)
+            integer(ip), intent(out) :: error
+        end subroutine ov_partition_density_qn_type
+
+        subroutine pack_differences_density_qn_type(self, cols, partition, packed)
             import :: density_qn_type, rp
 
             class(density_qn_type), intent(in) :: self
-            real(rp), intent(in) :: diff(:, :, :, :)
-            real(rp), intent(out), allocatable :: cols(:, :), packed(:, :)
-        end subroutine history_columns_density_qn_type
+            real(rp), intent(in), contiguous, target :: cols(:, :)
+            real(rp), intent(in) :: partition(:, :, :)
+            real(rp), intent(out), allocatable :: packed(:, :)
+        end subroutine pack_differences_density_qn_type
 
         function channel_rows_density_qn_type(self) result(rows)
             import :: density_qn_type, ip
@@ -170,31 +195,41 @@ module otr_density_qn
         end function hess_x_static_density_qn_type
     end interface
 
-    ! density QN object for the MO basis, whose quantities the MO object holds
+    ! density QN object for the MO basis, whose quantities the MO object holds; its
+    ! history basis is spanned by the MOs it was constructed with (history_coeff, with
+    ! history_ovlp_coeff the AO overlap matrix times these), which are only rotated
+    ! among each other by the orbital updates, so that history matrices taken in it
+    ! once keep their inner products in the MO basis of every later point
     type, extends(density_qn_type) :: density_qn_mo_type
         real(rp), pointer, contiguous :: mo_coeff(:, :, :) => null()
         real(rp), pointer :: ao_overlap(:, :) => null()
         type(mo_channel_type), pointer :: mo_channels(:) => null()
+        real(rp), allocatable :: history_coeff(:, :), history_ovlp_coeff(:, :)
     contains
         procedure :: rotate_trial => rotate_trial_density_qn_mo
         procedure :: history_dm => history_dm_density_qn_mo
+        procedure :: to_orbital_basis => to_orbital_basis_density_qn_mo
         procedure :: to_history_basis => to_history_basis_density_qn_mo
-        procedure :: history_columns => history_columns_density_qn_mo
-        procedure :: history_channel_rows => history_channel_rows_density_qn_mo
+        procedure :: ov_partition => ov_partition_density_qn_mo
+        procedure :: pack_differences => pack_differences_density_qn_mo
+        procedure :: dm_from_orbitals => dm_from_orbitals_density_qn_mo
         procedure :: packed_channel_rows => packed_channel_rows_density_qn_mo
         procedure :: hess_x_static => hess_x_static_density_qn_mo
     end type
 
-    ! density QN object for the OAO basis, whose quantities the OAO object holds
+    ! density QN object for the OAO basis, whose quantities the OAO object holds; the
+    ! OAO basis, in which the OAO object represents the density matrix, is also its
+    ! history basis
     type, extends(density_qn_type) :: density_qn_oao_type
         real(rp), pointer :: s_inv_sqrt(:, :) => null(), dm_oao(:, :, :) => null(), &
                              fock_oo(:, :, :) => null(), fock_vv(:, :, :) => null()
     contains
         procedure :: rotate_trial => rotate_trial_density_qn_oao
         procedure :: history_dm => history_dm_density_qn_oao
-        procedure :: to_history_basis => to_history_basis_density_qn_oao
-        procedure :: history_columns => history_columns_density_qn_oao
-        procedure :: history_channel_rows => history_channel_rows_density_qn_oao
+        procedure :: to_orbital_basis => to_orbital_basis_density_qn_oao
+        procedure :: to_history_basis => to_orbital_basis_density_qn_oao
+        procedure :: ov_partition => ov_partition_density_qn_oao
+        procedure :: pack_differences => pack_differences_density_qn_oao
         procedure :: packed_channel_rows => packed_channel_rows_density_qn_oao
         procedure :: hess_x_static => hess_x_static_density_qn_oao
     end type
@@ -537,7 +572,10 @@ contains
         !
         ! this function defines the energy evaluation, which also adds the evaluated
         ! point with its Coulomb, exact-exchange and non-linear potentials to the
-        ! history, unless it is already there or its energy is not finite
+        ! history and records its step, unless its energy is not finite or it is the
+        ! current point (a zero step), which the orbital update adds once the orbitals
+        ! leave it, or a trial point added since the orbitals last moved, which its
+        ! step identifies
         !
         use, intrinsic :: ieee_arithmetic, only: ieee_is_finite, ieee_value, &
                                                  ieee_positive_inf
@@ -570,7 +608,7 @@ contains
 
         ! get rotated density matrix in the AO and history basis
         allocate(rot_dm_ao(n_ao, n_ao, n_particle), &
-                 rot_dm_hist(n_ao, n_ao, n_particle), &
+                 rot_dm_hist(self%n_hist, self%n_hist, n_particle), &
                  v_coulomb_ao(n_ao, n_ao, n_particle), &
                  v_exchange_ao(n_ao, n_ao, n_particle), &
                  v_nonlinear_ao(n_ao, n_ao, n_particle))
@@ -595,17 +633,13 @@ contains
         ! are not added to the history
         if (.not. ieee_is_finite(energy)) return
 
-        ! update list of density and potential matrices
-        if (allocated(self%dm_list)) then
-            if (.not. self%density_in_history(rot_dm_hist)) then
-                call prepend(self%dm_list, rot_dm_hist)
-                call prepend(self%v_coulomb_list, self%to_history_basis(v_coulomb_ao))
-                call prepend(self%v_exchange_list, self%to_history_basis(v_exchange_ao))
-                call prepend(self%v_nonlinear_list, &
-                             self%to_history_basis(v_nonlinear_ao))
-                self%model_stale = .true.
-            end if
-        end if
+        ! add the point to the history unless it is the current point or there already
+        if (.not. allocated(self%history) .or. .not. sum(abs(kappa)) > 0.0_rp) return
+        if (self%find_trial(kappa) /= 0) return
+        call prepend(self%history, rot_dm_hist, self%to_history_basis(v_coulomb_ao), &
+                     self%to_history_basis(v_exchange_ao), &
+                     self%to_history_basis(v_nonlinear_ao), kappa)
+        self%model_stale = .true.
 
     end function obj_func_density_qn
 
@@ -625,7 +659,7 @@ contains
         integer(ip), intent(out) :: error
         class(*), intent(in), pointer :: context
 
-        integer(ip) :: n_ao, n_particle
+        integer(ip) :: n_ao, n_particle, i_entry, i
         real(rp), allocatable :: fock_ao(:, :, :), v_coulomb_ao(:, :, :), &
                                  v_exchange_ao(:, :, :), v_nonlinear_ao(:, :, :)
         real(rp), external :: dnrm2
@@ -649,27 +683,33 @@ contains
             ! number of particles
             n_particle = self%orbitals%n_particle
 
-            ! add the current point to the list of density and potential matrices if it
-            ! has been evaluated
-            if (.not. allocated(self%dm_list)) then
-                allocate(self%dm_list(n_ao, n_ao, n_particle, 0), &
-                         self%v_coulomb_list(n_ao, n_ao, n_particle, 0), &
-                         self%v_exchange_list(n_ao, n_ao, n_particle, 0), &
-                         self%v_nonlinear_list(n_ao, n_ao, n_particle, 0))
-            else if (.not. self%evaluation_stale) then
-                if (.not. self%density_in_history(self%dm_current)) then
-                    call prepend(self%dm_list, self%dm_current)
-                    call prepend(self%v_coulomb_list, self%v_coulomb)
-                    call prepend(self%v_exchange_list, self%v_exchange)
-                    call prepend(self%v_nonlinear_list, self%v_nonlinear)
-                end if
+            ! add the current point to the history if it has been evaluated and is not
+            ! there yet
+            if (.not. allocated(self%history)) then
+                allocate(self%history(0))
+            else if (.not. (self%evaluation_stale .or. self%current_in_history)) then
+                call prepend(self%history, self%dm_current, self%v_coulomb, &
+                             self%v_exchange, self%v_nonlinear)
+                self%current_in_history = .true.
             end if
 
+            ! history entry of the trial point the step leads to, if any
+            i_entry = self%find_trial(kappa)
+
             ! rotate orbitals, which have not been evaluated until this succeeds, and
-            ! keep their density matrix in the history basis
+            ! keep their density matrix in the history basis; once the orbitals moved,
+            ! the steps of the trial points no longer lead to them, and the new current
+            ! point is in the history if it is one of them
             self%evaluation_stale = .true.
             call self%orbitals%rotate_orbitals(kappa, error)
             if (error /= 0) return
+            if (sum(abs(kappa)) > 0.0_rp) then
+                do i = 1, size(self%history, kind=ip)
+                    if (allocated(self%history(i)%step)) &
+                        deallocate(self%history(i)%step)
+                end do
+                self%current_in_history = i_entry /= 0
+            end if
             self%dm_current = self%history_dm()
 
             ! get energy, Fock matrix, Coulomb and exact-exchange potentials, and
@@ -696,16 +736,22 @@ contains
             end if
 
             ! calculate gradient, Hessian diagonal and static part of the Hessian from
-            ! the Fock matrix in the history basis, the basis the orbital object
-            ! represents the density matrix in
-            call self%orbitals%calculate_grad_h_diag(self%to_history_basis(fock_ao))
+            ! the Fock matrix in the basis the orbital object represents the density
+            ! matrix in
+            call self%orbitals%calculate_grad_h_diag(self%to_orbital_basis(fock_ao))
             deallocate(fock_ao)
 
-            ! transform Coulomb, exact-exchange and non-linear potentials to the
-            ! history basis
-            self%v_coulomb = self%to_history_basis(v_coulomb_ao)
-            self%v_exchange = self%to_history_basis(v_exchange_ao)
-            self%v_nonlinear = self%to_history_basis(v_nonlinear_ao)
+            ! Coulomb, exact-exchange and non-linear potentials in the history basis,
+            ! which the history entry of a trial point already holds
+            if (i_entry /= 0) then
+                self%v_coulomb = self%history(i_entry)%v_coulomb
+                self%v_exchange = self%history(i_entry)%v_exchange
+                self%v_nonlinear = self%history(i_entry)%v_nonlinear
+            else
+                self%v_coulomb = self%to_history_basis(v_coulomb_ao)
+                self%v_exchange = self%to_history_basis(v_exchange_ao)
+                self%v_nonlinear = self%to_history_basis(v_nonlinear_ao)
+            end if
             deallocate(v_coulomb_ao, v_exchange_ao, v_nonlinear_ao)
 
             ! assemble the approximate Hessian model from the history for the closed- or
@@ -737,57 +783,43 @@ contains
         class(density_qn_type), intent(inout) :: self
         integer(ip), intent(out) :: error
 
-        integer(ip) :: n_ao, n_particle, i, n_list, n_acc, n_acc_nonlinear
-        real(rp), allocatable :: &
-            dm_diff(:, :, :, :), v_coulomb_diff(:, :, :, :), &
-            v_exchange_diff(:, :, :, :), v_nonlinear_diff(:, :, :, :), dm_cols(:, :), &
-            v_coulomb_cols(:, :), v_exchange_cols(:, :), v_linear_cols(:, :), &
-            v_nonlinear_cols(:, :), dm_packed(:, :), v_coulomb_packed(:, :), &
-            v_exchange_packed(:, :), v_linear_packed(:, :), v_nonlinear_packed(:, :), &
-            chol(:, :), chol_nonlinear(:, :)
+        integer(ip) :: n_acc, n_acc_nonlinear
+        real(rp), allocatable :: dm_cols(:, :), v_coulomb_cols(:, :), &
+                                 v_exchange_cols(:, :), v_linear_cols(:, :), &
+                                 v_nonlinear_cols(:, :), dm_packed(:, :), &
+                                 v_coulomb_packed(:, :), v_exchange_packed(:, :), &
+                                 v_linear_packed(:, :), v_nonlinear_packed(:, :), &
+                                 chol(:, :), chol_nonlinear(:, :), partition(:, :, :)
         integer(ip), allocatable :: map(:), map_nonlinear(:)
         logical, allocatable :: keep_nonlinear(:)
 
         ! initialize error flag
         error = 0
 
-        ! number of AOs and number of particles
-        n_ao = self%orbitals%n_ao
-        n_particle = self%orbitals%n_particle
+        ! partition of the current point into occupied and virtual space in the history
+        ! basis, with which the differences are packed into parameters
+        call self%ov_partition(partition, error)
+        call add_error_origin(error, self%error_origin, self%settings)
+        if (error /= 0) return
 
-        ! prepare the density matrix and potential differences: the linear potential is
-        ! split into its Coulomb and exact-exchange parts, whose difference it is, and
-        ! the non-linear (XC) potential is kept apart
-        n_list = size(self%dm_list, 4)
-        allocate(dm_diff(n_ao, n_ao, n_particle, n_list), &
-                 v_coulomb_diff(n_ao, n_ao, n_particle, n_list), &
-                 v_exchange_diff(n_ao, n_ao, n_particle, n_list), &
-                 v_nonlinear_diff(n_ao, n_ao, n_particle, n_list))
-        do i = 1, n_list
-            dm_diff(:, :, :, i) = self%dm_list(:, :, :, i) - self%dm_current
-            v_coulomb_diff(:, :, :, i) = self%v_coulomb_list(:, :, :, i) - &
-                                         self%v_coulomb
-            v_exchange_diff(:, :, :, i) = self%v_exchange_list(:, :, :, i) - &
-                                          self%v_exchange
-            v_nonlinear_diff(:, :, :, i) = self%v_nonlinear_list(:, :, :, i) - &
-                                           self%v_nonlinear
-        end do
-
-        ! express the differences as history and packed columns: multisecant SR1 takes
-        ! the Coulomb and exact-exchange potential differences, while the ARH family
-        ! only takes the linear potential difference, their difference
-        call self%history_columns(dm_diff, dm_cols, dm_packed)
-        call self%history_columns(v_nonlinear_diff, v_nonlinear_cols, &
-                                  v_nonlinear_packed)
+        ! express the density matrix and potential differences as history and packed
+        ! columns: the linear potential is split into its Coulomb and exact-exchange
+        ! parts, which multisecant SR1 takes, while the ARH family only takes the
+        ! linear potential, their difference, and the non-linear (XC) potential is kept
+        ! apart
         if (self%settings%qn_method == "ms_sr1") then
-            call self%history_columns(v_coulomb_diff, v_coulomb_cols, v_coulomb_packed)
-            call self%history_columns(v_exchange_diff, v_exchange_cols, &
-                                      v_exchange_packed)
+            call self%difference_columns(dm=dm_cols, v_coulomb=v_coulomb_cols, &
+                                         v_exchange=v_exchange_cols, &
+                                         v_nonlinear=v_nonlinear_cols)
+            call self%pack_differences(v_coulomb_cols, partition, v_coulomb_packed)
+            call self%pack_differences(v_exchange_cols, partition, v_exchange_packed)
         else
-            call self%history_columns(v_coulomb_diff - v_exchange_diff, v_linear_cols, &
-                                      v_linear_packed)
+            call self%difference_columns(dm=dm_cols, v_nonlinear=v_nonlinear_cols, &
+                                         v_linear=v_linear_cols)
+            call self%pack_differences(v_linear_cols, partition, v_linear_packed)
         end if
-        deallocate(dm_diff, v_coulomb_diff, v_exchange_diff, v_nonlinear_diff)
+        call self%pack_differences(dm_cols, partition, dm_packed)
+        call self%pack_differences(v_nonlinear_cols, partition, v_nonlinear_packed)
 
         ! factorize the density-matrix-difference history for the linear part which
         ! resolves linear dependencies in the history; the coupling formulas below
@@ -869,60 +901,46 @@ contains
         class(density_qn_type), intent(inout) :: self
         integer(ip), intent(out) :: error
 
-        integer(ip) :: n_ao, n_particle, i, n_list, n_acc1, n_acc2, n_acc_nl, &
-                       n_acc1_nl, n_acc2_nl
+        integer(ip) :: n_list, n_acc1, n_acc2, n_acc_nl, n_acc1_nl, n_acc2_nl
         integer(ip), allocatable :: map1(:), map2(:), map_comb(:), map_nl(:), &
                                     map1_nl(:), map2_nl(:), map_comb_nl(:), &
                                     history_rows(:, :), packed_rows(:, :)
         logical, allocatable :: keep_nonlinear(:)
         real(rp), allocatable :: &
-            dm_diff(:, :, :, :), v_coulomb_diff(:, :, :, :), &
-            v_exchange_diff(:, :, :, :), v_nonlinear_diff(:, :, :, :), &
-            v_coulomb_alpha_diff(:, :, :, :), v_coulomb_beta_diff(:, :, :, :), &
-            v_same_spin_diff(:, :, :, :), v_opposite_spin_diff(:, :, :, :), &
-            dm_cols(:, :), v_coulomb_alpha_cols(:, :), v_coulomb_beta_cols(:, :), &
-            v_exchange_cols(:, :), v_same_spin_cols(:, :), v_opposite_spin_cols(:, :), &
-            v_nonlinear_cols(:, :), dm_cols1(:, :), dm_cols2(:, :), dm_packed(:, :), &
-            v_coulomb_alpha_packed(:, :), v_coulomb_beta_packed(:, :), &
-            v_exchange_packed(:, :), v_same_spin_packed(:, :), &
-            v_opposite_spin_packed(:, :), v_nonlinear_packed(:, :), chol1(:, :), &
-            chol2(:, :), chol1_nl(:, :), chol2_nl(:, :), chol_comb(:, :), &
-            chol_comb_nl(:, :), chol_nl(:, :)
+            dm_cols(:, :), v_coulomb_cols(:, :), v_coulomb_alpha_cols(:, :), &
+            v_coulomb_beta_cols(:, :), v_exchange_cols(:, :), v_same_spin_cols(:, :), &
+            v_opposite_spin_cols(:, :), v_nonlinear_cols(:, :), dm_cols1(:, :), &
+            dm_cols2(:, :), dm_packed(:, :), v_coulomb_alpha_packed(:, :), &
+            v_coulomb_beta_packed(:, :), v_exchange_packed(:, :), &
+            v_same_spin_packed(:, :), v_opposite_spin_packed(:, :), &
+            v_nonlinear_packed(:, :), chol1(:, :), chol2(:, :), chol1_nl(:, :), &
+            chol2_nl(:, :), chol_comb(:, :), chol_comb_nl(:, :), chol_nl(:, :), &
+            partition(:, :, :)
 
         ! initialize error flag
         error = 0
 
-        ! number of AOs and number of particles
-        n_ao = self%orbitals%n_ao
-        n_particle = self%orbitals%n_particle
+        ! number of history entries and rows of the particle channels in the history
+        ! and packed columns
+        n_list = size(self%history, kind=ip)
+        history_rows = self%history_channel_rows()
+        packed_rows = self%packed_channel_rows()
 
-        ! prepare the density matrix and potential differences; the Coulomb and
-        ! exact-exchange potential differences are kept separate from the non-linear one
-        ! since the former are exact at any distance from the current density and
-        ! therefore take the full history, while the non-linear one describes a
-        ! drifting Hessian and is fitted only to the history entries the screening
-        ! below admits
-        n_list = size(self%dm_list, 4)
-        allocate(dm_diff(n_ao, n_ao, n_particle, n_list), &
-                 v_coulomb_diff(n_ao, n_ao, n_particle, n_list), &
-                 v_exchange_diff(n_ao, n_ao, n_particle, n_list), &
-                 v_nonlinear_diff(n_ao, n_ao, n_particle, n_list))
-        do i = 1, n_list
-            dm_diff(:, :, :, i) = self%dm_list(:, :, :, i) - self%dm_current
-            v_coulomb_diff(:, :, :, i) = self%v_coulomb_list(:, :, :, i) - &
-                                         self%v_coulomb
-            v_exchange_diff(:, :, :, i) = self%v_exchange_list(:, :, :, i) - &
-                                          self%v_exchange
-            v_nonlinear_diff(:, :, :, i) = self%v_nonlinear_list(:, :, :, i) - &
-                                           self%v_nonlinear
-        end do
+        ! partition of the current point into occupied and virtual space in the history
+        ! basis, with which the differences are packed into parameters
+        call self%ov_partition(partition, error)
+        call add_error_origin(error, self%error_origin, self%settings)
+        if (error /= 0) return
 
         ! express the density matrix and non-linear potential differences as history
-        ! and packed columns
-        call self%history_columns(dm_diff, dm_cols, dm_packed)
-        call self%history_columns(v_nonlinear_diff, v_nonlinear_cols, &
-                                  v_nonlinear_packed)
-        deallocate(dm_diff, v_nonlinear_diff)
+        ! and packed columns; the Coulomb and exact-exchange potential differences are
+        ! kept separate from the non-linear one since the former are exact at any
+        ! distance from the current density and therefore take the full history, while
+        ! the non-linear one describes a drifting Hessian and is fitted only to the
+        ! history entries the screening below admits
+        call self%difference_columns(dm=dm_cols, v_nonlinear=v_nonlinear_cols)
+        call self%pack_differences(dm_cols, partition, dm_packed)
+        call self%pack_differences(v_nonlinear_cols, partition, v_nonlinear_packed)
 
         ! express the linear potential differences as history and packed columns:
         ! multisecant SR1 takes the Coulomb potential of the alpha and of the beta
@@ -931,29 +949,38 @@ contains
         ! only, while the ARH family takes the same-spin potential of every channel,
         ! its own Coulomb minus exact-exchange potential, and the opposite-spin
         ! potential, the Coulomb potential of the other channel; the history basis is
-        ! shared by both channels, so that a potential can be moved between them
+        ! shared by both channels, so that a potential can be moved between them; the
+        ! Coulomb columns are freed before further columns are written
+        call self%difference_columns(v_coulomb=v_coulomb_cols)
         if (self%settings%qn_method == "ms_sr1") then
-            v_coulomb_alpha_diff = spread(v_coulomb_diff(:, :, 1, :), 3, n_particle)
-            v_coulomb_beta_diff = spread(v_coulomb_diff(:, :, 2, :), 3, n_particle)
-            call self%history_columns(v_coulomb_alpha_diff, v_coulomb_alpha_cols, &
-                                      v_coulomb_alpha_packed)
-            call self%history_columns(v_coulomb_beta_diff, v_coulomb_beta_cols, &
-                                      v_coulomb_beta_packed)
-            call self%history_columns(v_exchange_diff, v_exchange_cols, &
-                                      v_exchange_packed)
-            deallocate(v_coulomb_alpha_diff, v_coulomb_beta_diff)
+            allocate(v_coulomb_alpha_cols, v_coulomb_beta_cols, mold=v_coulomb_cols)
+            v_coulomb_alpha_cols(history_rows(1, 1):history_rows(2, 1), :) = &
+                v_coulomb_cols(history_rows(1, 1):history_rows(2, 1), :)
+            v_coulomb_alpha_cols(history_rows(1, 2):history_rows(2, 2), :) = &
+                v_coulomb_cols(history_rows(1, 1):history_rows(2, 1), :)
+            v_coulomb_beta_cols(history_rows(1, 1):history_rows(2, 1), :) = &
+                v_coulomb_cols(history_rows(1, 2):history_rows(2, 2), :)
+            v_coulomb_beta_cols(history_rows(1, 2):history_rows(2, 2), :) = &
+                v_coulomb_cols(history_rows(1, 2):history_rows(2, 2), :)
+            deallocate(v_coulomb_cols)
+            call self%pack_differences(v_coulomb_alpha_cols, partition, &
+                                       v_coulomb_alpha_packed)
+            call self%pack_differences(v_coulomb_beta_cols, partition, &
+                                       v_coulomb_beta_packed)
+            call self%difference_columns(v_exchange=v_exchange_cols)
+            call self%pack_differences(v_exchange_cols, partition, v_exchange_packed)
         else
-            v_same_spin_diff = v_coulomb_diff - v_exchange_diff
-            v_opposite_spin_diff = v_coulomb_diff(:, :, [2, 1], :)
-            call self%history_columns(v_same_spin_diff, v_same_spin_cols, &
-                                      v_same_spin_packed)
-            call self%history_columns(v_opposite_spin_diff, v_opposite_spin_cols, &
-                                      v_opposite_spin_packed)
-            deallocate(v_same_spin_diff, v_opposite_spin_diff)
+            allocate(v_opposite_spin_cols, mold=v_coulomb_cols)
+            v_opposite_spin_cols(history_rows(1, 1):history_rows(2, 1), :) = &
+                v_coulomb_cols(history_rows(1, 2):history_rows(2, 2), :)
+            v_opposite_spin_cols(history_rows(1, 2):history_rows(2, 2), :) = &
+                v_coulomb_cols(history_rows(1, 1):history_rows(2, 1), :)
+            deallocate(v_coulomb_cols)
+            call self%pack_differences(v_opposite_spin_cols, partition, &
+                                       v_opposite_spin_packed)
+            call self%difference_columns(v_linear=v_same_spin_cols)
+            call self%pack_differences(v_same_spin_cols, partition, v_same_spin_packed)
         end if
-        deallocate(v_coulomb_diff, v_exchange_diff)
-        history_rows = self%history_channel_rows()
-        packed_rows = self%packed_channel_rows()
 
         ! copy the rows of the individual spin channels for the density matrix
         ! differences, which are factorized per channel
@@ -1194,16 +1221,24 @@ contains
         n_dirs = size(self%expansion_dirs, 2)
 
         ! rotate both sets of directions into the same eigenbasis, once for every model
-        ! and eigendecomposition
+        ! and eigendecomposition, and the projection directions only where they differ
+        ! from the expansion directions, as they do for standard ARH alone
         if (.not. allocated(self%rotated_expansion_dirs)) then
-            allocate(self%rotated_expansion_dirs(n_param, n_dirs), &
-                     self%rotated_projection_dirs(n_param, n_dirs))
+            allocate(self%rotated_expansion_dirs(n_param, n_dirs))
             do i = 1, n_dirs
                 self%rotated_expansion_dirs(:, i) = &
                     self%orbitals%rotate_to_hess_eigenbasis(self%expansion_dirs(:, i))
-                self%rotated_projection_dirs(:, i) = &
-                    self%orbitals%rotate_to_hess_eigenbasis(self%projection_dirs(:, i))
             end do
+            if (all(self%projection_dirs == self%expansion_dirs)) then
+                self%rotated_projection_dirs = self%rotated_expansion_dirs
+            else
+                allocate(self%rotated_projection_dirs(n_param, n_dirs))
+                do i = 1, n_dirs
+                    self%rotated_projection_dirs(:, i) = &
+                        self%orbitals%rotate_to_hess_eigenbasis( &
+                            self%projection_dirs(:, i))
+                end do
+            end if
         end if
 
         ! projected_x = P^T D^-1 x
@@ -1309,6 +1344,9 @@ contains
         type(mo_type), intent(in), target :: mo
         type(density_qn_mo_type) :: density_qn
 
+        integer(ip) :: n_ao
+        external :: dgemm
+
         ! point to the orbitals, whose parameters are those of the object, which
         ! performs every role but the projection itself
         density_qn%orbitals => mo
@@ -1321,6 +1359,19 @@ contains
         if (associated(mo%mo_coeff)) density_qn%mo_coeff => mo%mo_coeff
         if (allocated(mo%ao_overlap)) density_qn%ao_overlap => mo%ao_overlap
         if (allocated(mo%mo_channels)) density_qn%mo_channels => mo%mo_channels
+
+        ! keep the current MOs of the first particle channel, which span the MOs of
+        ! every channel, as the history basis, together with their product with the AO
+        ! overlap matrix, which takes density matrices and orbitals to it
+        if (associated(mo%mo_coeff) .and. allocated(mo%ao_overlap)) then
+            n_ao = size(mo%mo_coeff, 1, kind=ip)
+            density_qn%n_hist = size(mo%mo_coeff, 2, kind=ip)
+            density_qn%history_coeff = mo%mo_coeff(:, :, 1)
+            allocate(density_qn%history_ovlp_coeff, mold=density_qn%history_coeff)
+            call dgemm("N", "N", n_ao, density_qn%n_hist, n_ao, 1.0_rp, mo%ao_overlap, &
+                       n_ao, density_qn%history_coeff, n_ao, 0.0_rp, &
+                       density_qn%history_ovlp_coeff, n_ao)
+        end if
 
     end function construct_density_qn_mo
 
@@ -1338,6 +1389,7 @@ contains
         ! performs every role but the projection itself
         density_qn%orbitals => oao
         density_qn%n_param = oao%n_param
+        density_qn%n_hist = oao%n_ao
         density_qn%provides = provided_roles_type( &
             update_orbs=.true., obj_func=.true., hess_x=.true., precond=.true., &
             precond_pd=.true., get_extra_trial_vectors=.true.)
@@ -1353,9 +1405,11 @@ contains
     subroutine rotate_trial_density_qn_mo(self, kappa, rot_dm_ao, rot_dm_hist, error)
         !
         ! this subroutine returns the density matrix rotated by kappa in the AO basis
-        ! and in the history basis (S D S) without moving the current orbitals
+        ! and in the history basis (C_h^T S D S C_h, with C_h the coefficients of the
+        ! history basis), the latter from the rotated occupied orbitals, without moving
+        ! the current orbitals
         !
-        use otr_mo, only: rotate_mo_coeff, mo_transform
+        use otr_mo, only: rotate_mo_coeff
 
         class(density_qn_mo_type), intent(in) :: self
         real(rp), intent(in) :: kappa(:)
@@ -1363,7 +1417,6 @@ contains
         integer(ip), intent(out) :: error
 
         real(rp), allocatable :: rot_mo_coeff(:, :, :)
-        integer(ip) :: i
 
         ! rotate MO coefficients and construct the density matrix
         allocate(rot_mo_coeff, mold=self%mo_coeff)
@@ -1372,10 +1425,8 @@ contains
         call add_error_origin(error, self%error_origin, self%settings)
         if (error /= 0) return
 
-        ! multiply the density matrix by the AO overlap matrix from both sides
-        do i = 1, self%orbitals%n_particle
-            rot_dm_hist(:, :, i) = mo_transform(self%ao_overlap, rot_dm_ao(:, :, i))
-        end do
+        ! density matrix in the history basis from the rotated occupied orbitals
+        rot_dm_hist = self%dm_from_orbitals(rot_mo_coeff)
 
     end subroutine rotate_trial_density_qn_mo
 
@@ -1400,23 +1451,14 @@ contains
 
     function history_dm_density_qn_mo(self) result(dm)
         !
-        ! this function returns the current density matrix in the history basis (the
-        ! density matrix in the AO basis multiplied by the AO overlap matrix from both
-        ! sides, S D S) which unlike D transforms to the MO basis like the potentials,
-        ! as C^T M C
+        ! this function returns the current density matrix in the history basis, C_h^T
+        ! S D S C_h with C_h the coefficients of the history basis, which transforms to
+        ! the current MO basis like the potentials, from the current occupied orbitals
         !
-        use otr_mo, only: mo_transform
-
         class(density_qn_mo_type), intent(in) :: self
         real(rp), allocatable :: dm(:, :, :)
 
-        integer(ip) :: i
-
-        ! multiply the density matrix by the AO overlap matrix from both sides
-        allocate(dm, mold=self%orbitals%dm_ao)
-        do i = 1, self%orbitals%n_particle
-            dm(:, :, i) = mo_transform(self%ao_overlap, self%orbitals%dm_ao(:, :, i))
-        end do
+        dm = self%dm_from_orbitals(self%mo_coeff)
 
     end function history_dm_density_qn_mo
 
@@ -1432,10 +1474,10 @@ contains
 
     end function history_dm_density_qn_oao
 
-    function to_history_basis_density_qn_mo(self, matrix_ao) result(matrix)
+    function to_orbital_basis_density_qn_mo(self, matrix_ao) result(matrix)
         !
-        ! this function transforms a potential given in the AO basis to the history
-        ! basis, which for the MO basis, since it changes with every orbital update, is
+        ! this function transforms a matrix given in the AO basis to the basis the
+        ! orbital object represents its density matrix in, which for the MO basis is
         ! the AO basis itself
         !
         class(density_qn_mo_type), intent(in) :: self
@@ -1444,12 +1486,13 @@ contains
 
         matrix = matrix_ao
 
-    end function to_history_basis_density_qn_mo
+    end function to_orbital_basis_density_qn_mo
 
-    function to_history_basis_density_qn_oao(self, matrix_ao) result(matrix)
+    function to_orbital_basis_density_qn_oao(self, matrix_ao) result(matrix)
         !
-        ! this function transforms a potential given in the AO basis to the history
-        ! basis (the OAO basis)
+        ! this function transforms a matrix given in the AO basis to the basis the
+        ! orbital object represents its density matrix in, the OAO basis, which is also
+        ! the history basis
         !
         use otr_oao, only: symmetric_transformation
 
@@ -1459,117 +1502,177 @@ contains
 
         matrix = symmetric_transformation(self%s_inv_sqrt, matrix_ao)
 
-    end function to_history_basis_density_qn_oao
+    end function to_orbital_basis_density_qn_oao
 
-    subroutine history_columns_density_qn_mo(self, diff, cols, packed)
+    function to_history_basis_density_qn_mo(self, matrix_ao) result(matrix)
         !
-        ! this subroutine expresses a history of difference matrices in the AO basis,
-        ! with density matrices stored as S D S, as history columns (the full
-        ! difference matrices in the current MO basis whose inner products define the
-        ! approximate Hessian) and as packed columns (the parameters of their
-        ! occupied-virtual blocks)
+        ! this function transforms a potential given in the AO basis to the history
+        ! basis, C_h^T V C_h with C_h the coefficients of the history basis
         !
-        use otr_mo, only: mo_transform, pack_ov
+        use otr_mo, only: mo_transform
 
         class(density_qn_mo_type), intent(in) :: self
-        real(rp), intent(in) :: diff(:, :, :, :)
-        real(rp), intent(out), allocatable :: cols(:, :), packed(:, :)
+        real(rp), intent(in) :: matrix_ao(:, :, :)
+        real(rp), allocatable :: matrix(:, :, :)
 
-        integer(ip) :: n_list, n_mo, n_occ, k, i
-        integer(ip), allocatable :: history_rows(:, :), packed_rows(:, :)
-        real(rp), allocatable :: diff_mo(:, :)
+        integer(ip) :: i
 
-        ! number of history entries and MOs
-        n_list = size(diff, 4, kind=ip)
-        n_mo = size(self%mo_coeff, 2, kind=ip)
-
-        ! rows of every particle channel in the history and packed columns
-        history_rows = self%history_channel_rows()
-        packed_rows = self%packed_channel_rows()
-
-        ! transform every difference matrix to the current MO basis, keep it in full as
-        ! history column and retain the parameters of its occupied-virtual block as
-        ! packed column
-        allocate(cols(history_rows(2, self%orbitals%n_particle), n_list), &
-                 packed(self%orbitals%n_param, n_list))
-        do i = 1, self%orbitals%n_particle
-            n_occ = self%mo_channels(i)%n_occ
-            do k = 1, n_list
-                diff_mo = mo_transform(self%mo_coeff(:, :, i), diff(:, :, i, k))
-                cols(history_rows(1, i):history_rows(2, i), k) = reshape(diff_mo, &
-                                                                         [n_mo * n_mo])
-                packed(packed_rows(1, i):packed_rows(2, i), k) = &
-                    pack_ov(diff_mo(:n_occ, n_occ + 1:), self%mo_channels(i))
-            end do
+        allocate(matrix(self%n_hist, self%n_hist, size(matrix_ao, 3)))
+        do i = 1, size(matrix_ao, 3, kind=ip)
+            matrix(:, :, i) = mo_transform(self%history_coeff, matrix_ao(:, :, i))
         end do
 
-    end subroutine history_columns_density_qn_mo
+    end function to_history_basis_density_qn_mo
 
-    subroutine history_columns_density_qn_oao(self, diff, cols, packed)
+    subroutine ov_partition_density_qn_mo(self, partition, error)
         !
-        ! this subroutine expresses a history of difference matrices in the OAO basis
-        ! as history columns (the flattened difference matrices whose inner products
-        ! define the approximate Hessian) and as packed columns (their projections onto
-        ! the non-redundant parameter space)
+        ! this subroutine returns the partition of the current point into occupied and
+        ! virtual space in the history basis (for the MO basis the current MOs of every
+        ! particle channel in it, C_h^T S C with C_h the coefficients of the history
+        ! basis) and returns an error if they do not span the space of the history
+        ! basis, as they do as long as only the orbital updates rotate them
+        !
+        use opentrustregion_core, only: verbosity_error
+
+        class(density_qn_mo_type), intent(in) :: self
+        real(rp), intent(out), allocatable :: partition(:, :, :)
+        integer(ip), intent(out) :: error
+
+        integer(ip) :: n_ao, i
+        character(len=300) :: msg
+        external :: dgemm
+
+        ! initialize error flag
+        error = 0
+
+        ! number of AOs
+        n_ao = size(self%mo_coeff, 1, kind=ip)
+
+        ! transform the MOs of every particle channel to the history basis
+        allocate(partition(self%n_hist, self%n_hist, self%orbitals%n_particle))
+        do i = 1, self%orbitals%n_particle
+            call dgemm("T", "N", self%n_hist, self%n_hist, n_ao, 1.0_rp, &
+                       self%history_ovlp_coeff, n_ao, self%mo_coeff(:, :, i), n_ao, &
+                       0.0_rp, partition(:, :, i), self%n_hist)
+
+            ! an orthonormal MO keeps its full norm in the history basis only if it
+            ! lies in it, which every column of the partition has to show to within
+            ! the threshold
+            if (.not. all(abs(sum(partition(:, :, i)**2, dim=1) - 1.0_rp) <= &
+                          history_span_thresh)) then
+                write(msg, '(A, I0, A)') "The MOs of particle channel ", i, " do "// &
+                    "not span the same space as those the density QN object was "// &
+                    "constructed with."
+                call self%settings%log(msg, verbosity_error, .true.)
+                error = 1
+                return
+            end if
+        end do
+
+    end subroutine ov_partition_density_qn_mo
+
+    subroutine ov_partition_density_qn_oao(self, partition, error)
+        !
+        ! this subroutine returns the partition of the current point into occupied and
+        ! virtual space in the history basis (for the OAO basis the density matrix,
+        ! the projector onto the occupied space)
+        !
+        class(density_qn_oao_type), intent(in) :: self
+        real(rp), intent(out), allocatable :: partition(:, :, :)
+        integer(ip), intent(out) :: error
+
+        ! initialize error flag
+        error = 0
+
+        partition = self%dm_oao
+
+    end subroutine ov_partition_density_qn_oao
+
+    subroutine pack_differences_density_qn_mo(self, cols, partition, packed)
+        !
+        ! this subroutine expresses history columns, the flattened difference matrices
+        ! in the history basis of every particle channel, as packed columns, their
+        ! parameters, for the MO basis the same-irrep entries of their occupied-virtual
+        ! blocks between the current MOs in the history basis (the partition), which
+        ! take two products with the occupied MOs, rather than a transformation of
+        ! every difference matrix as a whole
+        !
+        use otr_mo, only: pack_ov
+
+        class(density_qn_mo_type), intent(in) :: self
+        real(rp), intent(in), contiguous, target :: cols(:, :)
+        real(rp), intent(in) :: partition(:, :, :)
+        real(rp), intent(out), allocatable :: packed(:, :)
+
+        integer(ip) :: n_hist, n_occ, n_virt, i, k
+        integer(ip), allocatable :: history_rows(:, :), packed_rows(:, :)
+        real(rp), allocatable :: occ_diff(:, :), ov_block(:, :)
+        real(rp), pointer, contiguous :: diff(:, :)
+        external :: dgemm
+
+        ! dimension of the history basis
+        n_hist = self%n_hist
+
+        ! pack the occupied-virtual block between the MOs of every particle channel of
+        ! every difference matrix, a view of the rows of the channel in the column; a
+        ! channel without occupied orbitals has an empty block, for which BLAS still
+        ! needs a leading dimension of at least one
+        history_rows = self%history_channel_rows()
+        packed_rows = self%packed_channel_rows()
+        allocate(packed(self%orbitals%n_param, size(cols, 2)))
+        do i = 1, self%orbitals%n_particle
+            n_occ = self%mo_channels(i)%n_occ
+            n_virt = n_hist - n_occ
+            allocate(occ_diff(n_occ, n_hist), ov_block(n_occ, n_virt))
+            do k = 1, size(cols, 2, kind=ip)
+                diff(1:n_hist, 1:n_hist) => &
+                    cols(history_rows(1, i):history_rows(2, i), k)
+                call dgemm("T", "N", n_occ, n_hist, n_hist, 1.0_rp, &
+                           partition(:, :, i), n_hist, diff, n_hist, 0.0_rp, occ_diff, &
+                           max(1_ip, n_occ))
+                call dgemm("N", "N", n_occ, n_virt, n_hist, 1.0_rp, occ_diff, &
+                           max(1_ip, n_occ), partition(:, n_occ + 1:, i), n_hist, &
+                           0.0_rp, ov_block, max(1_ip, n_occ))
+                packed(packed_rows(1, i):packed_rows(2, i), k) = &
+                    pack_ov(ov_block, self%mo_channels(i))
+            end do
+            deallocate(occ_diff, ov_block)
+        end do
+
+    end subroutine pack_differences_density_qn_mo
+
+    subroutine pack_differences_density_qn_oao(self, cols, partition, packed)
+        !
+        ! this subroutine expresses history columns, the flattened difference matrices
+        ! in the history basis of every particle channel, as packed columns, their
+        ! parameters, for the OAO basis the packed antisymmetric projections
+        ! D M (I - D) - (I - D) M D onto the occupied-virtual and virtual-occupied
+        ! subspace of the current density matrix D (the partition), which only take
+        ! products with it
         !
         use otr_oao, only: project_asymm, pack_asymm
 
         class(density_qn_oao_type), intent(in) :: self
-        real(rp), intent(in) :: diff(:, :, :, :)
-        real(rp), intent(out), allocatable :: cols(:, :), packed(:, :)
+        real(rp), intent(in), contiguous, target :: cols(:, :)
+        real(rp), intent(in) :: partition(:, :, :)
+        real(rp), intent(out), allocatable :: packed(:, :)
 
-        integer(ip) :: n_list, k
+        integer(ip) :: n_ao, k
+        real(rp), pointer, contiguous :: diff(:, :, :)
 
-        ! number of history entries
-        n_list = size(diff, 4, kind=ip)
+        ! number of AOs
+        n_ao = self%n_hist
 
-        ! flatten every difference matrix into a history column
-        cols = reshape(diff, [size(diff, 1, kind=ip) * size(diff, 2, kind=ip) * &
-                              size(diff, 3, kind=ip), n_list])
-
-        ! project every difference matrix onto the occupied-virtual and
-        ! virtual-occupied subspace and pack it
-        allocate(packed(self%orbitals%n_param, n_list))
-        do k = 1, n_list
-            packed(:, k) = pack_asymm(project_asymm(diff(:, :, :, k), self%dm_oao), &
+        ! project and pack every difference matrix, a view of its column as a matrix of
+        ! every particle channel
+        allocate(packed(self%orbitals%n_param, size(cols, 2)))
+        do k = 1, size(cols, 2, kind=ip)
+            diff(1:n_ao, 1:n_ao, 1:self%orbitals%n_particle) => cols(:, k)
+            packed(:, k) = pack_asymm(project_asymm(diff, partition), &
                                       self%orbitals%n_param)
         end do
 
-    end subroutine history_columns_density_qn_oao
-
-    function history_channel_rows_density_qn_mo(self) result(rows)
-        !
-        ! this function returns the rows every particle channel occupies in a history
-        ! column, which holds the full difference matrix of every channel in the MO
-        ! basis
-        !
-        class(density_qn_mo_type), intent(in) :: self
-        integer(ip), allocatable :: rows(:, :)
-
-        rows = channel_rows(spread(size(self%mo_coeff, 2, kind=ip)**2, 1, &
-                                   self%orbitals%n_particle))
-
-    end function history_channel_rows_density_qn_mo
-
-    function history_channel_rows_density_qn_oao(self) result(rows)
-        !
-        ! this function returns the rows every particle channel occupies in a history
-        ! column, which holds the full difference matrix of every channel in the OAO
-        ! basis
-        !
-        class(density_qn_oao_type), intent(in) :: self
-        integer(ip), allocatable :: rows(:, :)
-
-        integer(ip) :: n_ao, n_particle
-
-        ! number of AOs and number of particles
-        n_ao = self%orbitals%n_ao
-        n_particle = self%orbitals%n_particle
-
-        ! every particle channel holds the same number of rows
-        rows = channel_rows(spread(n_ao**2, 1, n_particle))
-
-    end function history_channel_rows_density_qn_oao
+    end subroutine pack_differences_density_qn_oao
 
     function packed_channel_rows_density_qn_mo(self) result(rows)
         !
@@ -1659,6 +1762,42 @@ contains
         deallocate(x_full, hess_x_full)
 
     end function hess_x_static_density_qn_oao
+
+    function dm_from_orbitals_density_qn_mo(self, coeff) result(dm)
+        !
+        ! this function returns the density matrix of the occupied ones of the given
+        ! MOs of every particle channel in the history basis, C_h^T S C_o C_o^T S C_h
+        ! with C_h the coefficients of the history basis, as W W^T with W = (S C_h)^T
+        ! C_o, which takes products with the occupied MOs only rather than the two
+        ! products of transforming the density matrix
+        !
+        class(density_qn_mo_type), intent(in) :: self
+        real(rp), intent(in) :: coeff(:, :, :)
+        real(rp), allocatable :: dm(:, :, :)
+
+        integer(ip) :: n_ao, n_occ, i
+        real(rp), allocatable :: occ_hist(:, :)
+        external :: dgemm
+
+        ! number of AOs
+        n_ao = size(coeff, 1, kind=ip)
+
+        ! occupied MOs of every particle channel in the history basis and their
+        ! product with themselves
+        allocate(dm(self%n_hist, self%n_hist, self%orbitals%n_particle))
+        do i = 1, self%orbitals%n_particle
+            n_occ = self%mo_channels(i)%n_occ
+            allocate(occ_hist(self%n_hist, n_occ))
+            call dgemm("T", "N", self%n_hist, n_occ, n_ao, 1.0_rp, &
+                       self%history_ovlp_coeff, n_ao, coeff(:, :, i), n_ao, 0.0_rp, &
+                       occ_hist, self%n_hist)
+            call dgemm("N", "T", self%n_hist, self%n_hist, n_occ, 1.0_rp, occ_hist, &
+                       self%n_hist, occ_hist, self%n_hist, 0.0_rp, dm(:, :, i), &
+                       self%n_hist)
+            deallocate(occ_hist)
+        end do
+
+    end function dm_from_orbitals_density_qn_mo
 
     subroutine cache_channel_split_dirs(packed, rows, map, chol, dirs)
         !
@@ -2633,55 +2772,129 @@ contains
 
     end function spectral_to_dense
 
-    function density_in_history(self, dm) result(in_history)
+    function find_trial(self, kappa) result(i_entry)
         !
-        ! this function reports whether a density is already held in the history of the
-        ! object
+        ! this function returns the history entry of the trial point a step leads to
+        ! among those the objective function added since the orbitals last moved, the
+        ! entries holding a step, by comparing the step with theirs exactly, and zero
+        ! if it leads to none of them
         !
-        use opentrustregion_core, only: numerical_zero
-
         class(density_qn_type), intent(in) :: self
-        real(rp), intent(in) :: dm(:, :, :)
-        logical :: in_history
+        real(rp), intent(in) :: kappa(:)
+        integer(ip) :: i_entry
 
-        integer(ip) :: i
-        real(rp) :: dm_scale
+        do i_entry = 1, size(self%history, kind=ip)
+            if (.not. allocated(self%history(i_entry)%step)) cycle
+            if (all(self%history(i_entry)%step == kappa)) return
+        end do
+        i_entry = 0
 
-        in_history = .false.
-        if (.not. allocated(self%dm_list)) return
+    end function find_trial
 
-        ! judge the difference against the size of the density, so that the test is a
-        ! relative one
-        dm_scale = max(maxval(abs(dm)), numerical_zero)
-        do i = 1, size(self%dm_list, 4)
-            if (maxval(abs(self%dm_list(:, :, :, i) - dm)) <= &
-                numerical_zero * dm_scale) then
-                in_history = .true.
-                return
-            end if
+    subroutine difference_columns(self, dm, v_coulomb, v_exchange, v_nonlinear, &
+                                  v_linear)
+        !
+        ! this subroutine returns the history columns of the requested quantities, the
+        ! flattened differences of the history entries from the current point, the
+        ! newest first, of the density matrix, the Coulomb, exact-exchange and
+        ! non-linear potentials and the linear potential, the Coulomb minus the
+        ! exact-exchange potential; every difference is written into its column directly
+        !
+        class(density_qn_type), intent(in) :: self
+        real(rp), intent(out), allocatable, target, optional :: &
+            dm(:, :), v_coulomb(:, :), v_exchange(:, :), v_nonlinear(:, :), &
+            v_linear(:, :)
+
+        integer(ip) :: n_hist, n_particle, n_rows, n_list, i
+        real(rp), pointer, contiguous :: col(:, :, :)
+
+        ! dimensions of the history basis, number of particle channels, and number of
+        ! rows and columns
+        n_hist = self%n_hist
+        n_particle = self%orbitals%n_particle
+        n_rows = n_hist**2 * n_particle
+        n_list = size(self%history, kind=ip)
+
+        ! allocate the requested columns
+        if (present(dm)) allocate(dm(n_rows, n_list))
+        if (present(v_coulomb)) allocate(v_coulomb(n_rows, n_list))
+        if (present(v_exchange)) allocate(v_exchange(n_rows, n_list))
+        if (present(v_nonlinear)) allocate(v_nonlinear(n_rows, n_list))
+        if (present(v_linear)) allocate(v_linear(n_rows, n_list))
+
+        ! write every difference into its column through a view of the column as a
+        ! matrix of every particle channel
+        do i = 1, n_list
+            associate (point => self%history(i))
+                if (present(dm)) then
+                    col(1:n_hist, 1:n_hist, 1:n_particle) => dm(:, i)
+                    col = point%dm - self%dm_current
+                end if
+                if (present(v_coulomb)) then
+                    col(1:n_hist, 1:n_hist, 1:n_particle) => v_coulomb(:, i)
+                    col = point%v_coulomb - self%v_coulomb
+                end if
+                if (present(v_exchange)) then
+                    col(1:n_hist, 1:n_hist, 1:n_particle) => v_exchange(:, i)
+                    col = point%v_exchange - self%v_exchange
+                end if
+                if (present(v_nonlinear)) then
+                    col(1:n_hist, 1:n_hist, 1:n_particle) => v_nonlinear(:, i)
+                    col = point%v_nonlinear - self%v_nonlinear
+                end if
+                if (present(v_linear)) then
+                    col(1:n_hist, 1:n_hist, 1:n_particle) => v_linear(:, i)
+                    col = (point%v_coulomb - point%v_exchange) - &
+                          (self%v_coulomb - self%v_exchange)
+                end if
+            end associate
         end do
 
-    end function density_in_history
+    end subroutine difference_columns
 
-    subroutine prepend(list, new_array)
+    function history_channel_rows(self) result(rows)
         !
-        ! this subroutine prepends an array to a list of arrays of equal dimension
+        ! this function returns the rows every particle channel occupies in a history
+        ! column, which holds the full difference matrix of every channel in the
+        ! history basis
         !
-        real(rp), intent(inout), allocatable :: list(:, :, :, :)
-        real(rp), intent(in) :: new_array(:, :, :)
+        class(density_qn_type), intent(in) :: self
+        integer(ip), allocatable :: rows(:, :)
 
-        integer(ip) :: n1, n2, n3
-        real(rp), allocatable :: temp(:, :, :, :)
+        rows = channel_rows(spread(self%n_hist**2, 1, self%orbitals%n_particle))
 
-        n1 = size(new_array, 1)
-        n2 = size(new_array, 2)
-        n3 = size(new_array, 3)
+    end function history_channel_rows
 
-        allocate(temp(n1, n2, n3, size(list, 4) + 1))
-        temp(:, :, :, 1) = new_array
-        temp(:, :, :, 2:size(list, 4) + 1) = list
-        deallocate(list)
-        list = temp
+    subroutine prepend(history, dm, v_coulomb, v_exchange, v_nonlinear, step)
+        !
+        ! this subroutine prepends an entry of a density matrix and its potentials and,
+        ! for a trial point, the step leading to it to a history, whose existing
+        ! entries are moved rather than copied, so that adding an entry only copies the
+        ! new matrices
+        !
+        type(history_entry_type), intent(inout), allocatable :: history(:)
+        real(rp), intent(in) :: dm(:, :, :), v_coulomb(:, :, :), v_exchange(:, :, :), &
+                                v_nonlinear(:, :, :)
+        real(rp), intent(in), optional :: step(:)
+
+        integer(ip) :: i
+        type(history_entry_type), allocatable :: extended(:)
+
+        ! new entry first, followed by the existing entries in their order
+        allocate(extended(size(history) + 1))
+        extended(1)%dm = dm
+        extended(1)%v_coulomb = v_coulomb
+        extended(1)%v_exchange = v_exchange
+        extended(1)%v_nonlinear = v_nonlinear
+        if (present(step)) extended(1)%step = step
+        do i = 1, size(history, kind=ip)
+            call move_alloc(history(i)%dm, extended(i + 1)%dm)
+            call move_alloc(history(i)%v_coulomb, extended(i + 1)%v_coulomb)
+            call move_alloc(history(i)%v_exchange, extended(i + 1)%v_exchange)
+            call move_alloc(history(i)%v_nonlinear, extended(i + 1)%v_nonlinear)
+            call move_alloc(history(i)%step, extended(i + 1)%step)
+        end do
+        call move_alloc(extended, history)
 
     end subroutine prepend
 

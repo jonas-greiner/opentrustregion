@@ -10,7 +10,7 @@ module otr_density_qn_unit_tests
     use test_reference, only: tol, is_close, is_at_most, is_at_least
     use otr_common_unit_tests, only: mock_orbital_basis_type
     use otr_density_qn, only: density_qn_mo_type
-    use, intrinsic :: iso_c_binding, only: c_bool
+    use, intrinsic :: iso_c_binding, only: c_bool, c_loc, c_associated, c_ptr
 
     implicit none
 
@@ -357,6 +357,31 @@ contains
 
     end function generate_random_psd_matrix
 
+    function generate_random_shared_mo_coeff(ao_overlap, n_mo, n_particle) &
+        result(mo_coeff)
+        !
+        ! this function generates random MO coefficients, orthonormal with respect to
+        ! the AO overlap matrix, whose MOs span the same space for every particle
+        ! channel, as they do in practice, as random rotations among the MOs of the
+        ! first channel
+        !
+        use otr_common_unit_tests, only: generate_random_orthogonal_matrix
+        use otr_mo_unit_tests, only: generate_random_mo_coeff
+
+        real(rp), intent(in) :: ao_overlap(:, :)
+        integer(ip), intent(in) :: n_mo, n_particle
+        real(rp) :: mo_coeff(size(ao_overlap, 1), n_mo, n_particle)
+
+        integer(ip) :: j
+
+        mo_coeff = generate_random_mo_coeff(ao_overlap, n_mo, n_particle)
+        do j = 2, n_particle
+            mo_coeff(:, :, j) = matmul(mo_coeff(:, :, 1), &
+                                       generate_random_orthogonal_matrix(n_mo))
+        end do
+
+    end function generate_random_shared_mo_coeff
+
     subroutine setup_density_qn_and_mo_objects(density_qn, mo, mo_coeff, ao_overlap, &
                                                n_occ, context)
         !
@@ -448,16 +473,13 @@ contains
         class(density_qn_type), intent(inout) :: density_qn
         integer(ip), intent(in) :: n_particle
 
-        integer(ip) :: n_ao
+        integer(ip) :: n_hist
 
-        n_ao = density_qn%orbitals%n_ao
-        allocate(density_qn%dm_list(n_ao, n_ao, n_particle, 0), &
-                 density_qn%v_coulomb_list(n_ao, n_ao, n_particle, 0), &
-                 density_qn%v_exchange_list(n_ao, n_ao, n_particle, 0), &
-                 density_qn%v_nonlinear_list(n_ao, n_ao, n_particle, 0))
-        allocate(density_qn%v_coulomb(n_ao, n_ao, n_particle), &
-                 density_qn%v_exchange(n_ao, n_ao, n_particle), &
-                 density_qn%v_nonlinear(n_ao, n_ao, n_particle))
+        n_hist = density_qn%n_hist
+        allocate(density_qn%history(0))
+        allocate(density_qn%v_coulomb(n_hist, n_hist, n_particle), &
+                 density_qn%v_exchange(n_hist, n_hist, n_particle), &
+                 density_qn%v_nonlinear(n_hist, n_hist, n_particle))
         density_qn%v_coulomb = 0.0_rp
         density_qn%v_exchange = 0.0_rp
         density_qn%v_nonlinear = 0.0_rp
@@ -468,6 +490,29 @@ contains
         end if
 
     end subroutine setup_empty_history
+
+    function history_entries(dms, v_coulomb, v_exchange, v_nonlinear) result(history)
+        !
+        ! this function returns history entries of the given density matrices and
+        ! potentials, whose last dimension runs over the entries
+        !
+        use otr_density_qn, only: history_entry_type
+
+        real(rp), intent(in) :: dms(:, :, :, :), v_coulomb(:, :, :, :), &
+                                v_exchange(:, :, :, :), v_nonlinear(:, :, :, :)
+        type(history_entry_type), allocatable :: history(:)
+
+        integer(ip) :: k
+
+        allocate(history(size(dms, 4)))
+        do k = 1, size(dms, 4, kind=ip)
+            history(k)%dm = dms(:, :, :, k)
+            history(k)%v_coulomb = v_coulomb(:, :, :, k)
+            history(k)%v_exchange = v_exchange(:, :, :, k)
+            history(k)%v_nonlinear = v_nonlinear(:, :, :, k)
+        end do
+
+    end function history_entries
 
     function stacked_potentials(density_qn, k) result(potentials)
         !
@@ -486,10 +531,10 @@ contains
                 [density_qn%v_coulomb, density_qn%v_exchange, density_qn%v_nonlinear], &
                 [shape(density_qn%v_nonlinear), 3])
         else
-            potentials = reshape([density_qn%v_coulomb_list(:, :, :, k), &
-                                  density_qn%v_exchange_list(:, :, :, k), &
-                                  density_qn%v_nonlinear_list(:, :, :, k)], &
-                                 [shape(density_qn%v_nonlinear_list(:, :, :, k)), 3])
+            potentials = reshape( &
+                [density_qn%history(k)%v_coulomb, density_qn%history(k)%v_exchange, &
+                 density_qn%history(k)%v_nonlinear], &
+                [shape(density_qn%history(k)%v_nonlinear), 3])
         end if
 
     end function stacked_potentials
@@ -798,8 +843,7 @@ contains
         use otr_common_unit_tests, only: mock_requests, &
                                          generate_random_density_matrix, &
                                          generate_random_orthogonal_matrix
-        use otr_mo_unit_tests, only: generate_random_ao_overlap, &
-                                     generate_random_mo_coeff, ref_mo_transform, &
+        use otr_mo_unit_tests, only: generate_random_ao_overlap, ref_mo_transform, &
                                      ref_pack_ov, ref_unpack_ov
 
         type(test_context_type), target :: context
@@ -822,7 +866,7 @@ contains
                     dm_step(n_ao, n_ao), dm_hist(n_ao, n_ao, n_particle)
         real(rp), allocatable :: steps(:, :), orth(:, :), response(:), &
                                  dm_list(:, :, :, :), current(:, :, :, :), &
-                                 lists(:, :, :, :, :)
+                                 lists(:, :, :, :, :), history_coeff(:, :)
         integer(ip) :: n_pot, n_list, n_linear, n_nonlinear, n_systems, n_terms, i, j, &
                        k, i_case, i_method, error
         logical :: built
@@ -839,11 +883,11 @@ contains
         ! set up the density QN object in the MO basis at random orbitals, whose MOs
         ! span the same space for both channels as they do in practice, so that the
         ! history inner product of the two channels agrees and a Coulomb kernel acting
-        ! on both channels is symmetric
+        ! on both channels is symmetric; the object keeps its history in the basis of
+        ! the MOs of the first channel it is constructed with
         ao_overlap = generate_random_ao_overlap(n_ao)
-        mo_coeff = generate_random_mo_coeff(ao_overlap, n_mo, n_particle)
-        if (n_particle == 2) mo_coeff(:, :, 2) = &
-            matmul(mo_coeff(:, :, 1), generate_random_orthogonal_matrix(n_mo))
+        mo_coeff = generate_random_shared_mo_coeff(ao_overlap, n_mo, n_particle)
+        history_coeff = mo_coeff(:, :, 1)
         call setup_density_qn_and_mo_objects(density_qn, mo, mo_coeff, ao_overlap, &
                                              n_occ(:n_particle), context)
 
@@ -955,7 +999,7 @@ contains
                 end if
             end do
         end do
-        deallocate(density_qn, mo, dm_list, current, lists)
+        deallocate(density_qn, mo, dm_list, current, lists, history_coeff)
 
         ! set up the OAO object with an orthonormal AO basis, so that the AO and the
         ! OAO basis coincide
@@ -1050,7 +1094,7 @@ contains
                     passed = .false.
                 end if
                 do k = 1, n_list
-                    if (.not. is_at_most(norm2(density_qn%dm_list(:, :, :, k) - &
+                    if (.not. is_at_most(norm2(density_qn%history(k)%dm - &
                                                dm_list(:, :, :, k)), tol) .or. &
                         .not. is_at_most(norm2(stacked_potentials(density_qn, k) - &
                                                lists(:, :, :, k, :)), tol)) then
@@ -1176,23 +1220,29 @@ contains
         subroutine build_from_history()
             !
             ! this subroutine hands the history, the current density matrix and the
-            ! current potentials to the density QN object, marks its model stale and
-            ! builds the model for the shell
+            ! current potentials to the density QN object, in the MO basis transformed
+            ! to its history basis, marks its model stale and builds the model for the
+            ! shell
             !
+            real(rp), allocatable :: point_hist(:, :, :, :)
+
             ! history, current density matrix and current potentials
-            density_qn%dm_list = dm_list
-            density_qn%dm_current = dm_hist
+            density_qn%history = history_entries( &
+                in_history_basis(dm_list), in_history_basis(lists(:, :, :, :, 1)), &
+                in_history_basis(lists(:, :, :, :, 2)), &
+                in_history_basis(lists(:, :, :, :, n_pot)))
+            point_hist = in_history_basis(reshape( &
+                [dm_hist, current(:, :, :, 1), current(:, :, :, 2), &
+                 current(:, :, :, n_pot)], [shape(dm_hist), 4]))
+            density_qn%dm_current = point_hist(:, :, :, 1)
+            density_qn%v_coulomb = point_hist(:, :, :, 2)
+            density_qn%v_exchange = point_hist(:, :, :, 3)
+            density_qn%v_nonlinear = point_hist(:, :, :, 4)
             if (n_particle == 1) then
                 density_qn%evaluate_dm_cs => mock_evaluate_dm_cs
             else
                 density_qn%evaluate_dm_os => mock_evaluate_dm_os
             end if
-            density_qn%v_coulomb = current(:, :, :, 1)
-            density_qn%v_coulomb_list = lists(:, :, :, :, 1)
-            density_qn%v_exchange = current(:, :, :, 2)
-            density_qn%v_exchange_list = lists(:, :, :, :, 2)
-            density_qn%v_nonlinear = current(:, :, :, n_pot)
-            density_qn%v_nonlinear_list = lists(:, :, :, :, n_pot)
             density_qn%model_stale = .true.
 
             ! build the model
@@ -1204,6 +1254,32 @@ contains
             end if
 
         end subroutine build_from_history
+
+        function in_history_basis(matrices) result(transformed)
+            !
+            ! this function transforms matrices given in the AO basis, density
+            ! matrices as S D S, to the history basis of a density QN object in the MO
+            ! basis, and returns those for one in the OAO basis unchanged, since they
+            ! are given in its history basis already
+            !
+            real(rp), intent(in) :: matrices(:, :, :, :)
+            real(rp), allocatable :: transformed(:, :, :, :)
+
+            integer(ip) :: i_part, i_list
+
+            if (.not. allocated(history_coeff)) then
+                transformed = matrices
+                return
+            end if
+            allocate(transformed(n_mo, n_mo, size(matrices, 3), size(matrices, 4)))
+            do i_list = 1, size(matrices, 4, kind=ip)
+                do i_part = 1, size(matrices, 3, kind=ip)
+                    transformed(:, :, i_part, i_list) = &
+                        ref_mo_transform(history_coeff, matrices(:, :, i_part, i_list))
+                end do
+            end do
+
+        end function in_history_basis
 
     end function check_build_hess_model
 
@@ -1938,7 +2014,7 @@ contains
                                                          dm_ao, dm_oao, context)
             call setup_empty_history(density_qn, n_particle)
             call arm_host_context(density_qn%settings, context)
-            deallocate(density_qn%dm_list)
+            deallocate(density_qn%history)
 
             ! call routine with an orbital rotation before the history exists and
             ! determine if the potentials the shell keeps are requested and nothing is
@@ -1961,7 +2037,7 @@ contains
                     "from density matrix evaluating function."
                 passed = .false.
             end if
-            if (allocated(density_qn%dm_list)) then
+            if (allocated(density_qn%history)) then
                 write(stderr, *) test_name// &
                     " failed: History created by energy evaluation."
                 passed = .false.
@@ -1975,24 +2051,24 @@ contains
             ! call routine again with an empty history and determine if the rotated
             ! density matrix is added together with the potentials evaluated at it in
             ! the history basis, while the current density matrix is left untouched
-            allocate(density_qn%dm_list(n_ao, n_ao, n_particle, 0))
+            allocate(density_qn%history(0))
             mock_requests = [integer(ip) :: ]
             energy = density_qn%obj_func(kappa, error, level_context(density_qn, 1_ip))
             if (error /= 0) then
                 write(stderr, *) test_name//" failed: Produced error with history."
                 passed = .false.
-            else if (size(density_qn%dm_list, 4) /= 1) then
+            else if (size(density_qn%history) /= 1) then
                 write(stderr, *) test_name// &
                     " failed: Evaluated point not added to history."
                 passed = .false.
             else
-                if (.not. is_close( &
-                    energy, basis_scale**2 * sum(density_qn%dm_list(:, :, :, 1)))) then
+                if (.not. is_close(energy, &
+                                   basis_scale**2 * sum(density_qn%history(1)%dm))) then
                     write(stderr, *) test_name//" failed: Incorrect energy."
                     passed = .false.
                 end if
-                if (.not. is_at_least(norm2(density_qn%dm_list(:, :, :, 1) - dm_oao), &
-                                      tol)) then
+                if (.not. is_at_least(norm2(density_qn%history(1)%dm - dm_oao), tol)) &
+                    then
                     write(stderr, *) test_name// &
                         " failed: Incorrect density matrix history."
                     passed = .false.
@@ -2001,13 +2077,22 @@ contains
                 do k = 1, size(mock_potential_factors)
                     if (.not. is_at_most(norm2( &
                         potentials(:, :, :, k) - basis_scale**4 * mock_potential( &
-                            mock_potential_factors(k), &
-                            density_qn%dm_list(:, :, :, 1))), tol)) then
+                            mock_potential_factors(k), density_qn%history(1)%dm)), &
+                        tol)) then
                         write(stderr, *) test_name// &
                             " failed: Incorrect potential history."
                         passed = .false.
                     end if
                 end do
+                if (.not. allocated(density_qn%history(1)%step)) then
+                    write(stderr, *) test_name// &
+                        " failed: Step of the evaluated point not recorded."
+                    passed = .false.
+                else if (.not. all(is_close(density_qn%history(1)%step, kappa, &
+                                            0.0_rp))) then
+                    write(stderr, *) test_name//" failed: Incorrect step recorded."
+                    passed = .false.
+                end if
             end if
             if (.not. is_at_most(norm2(oao%dm_oao - dm_oao), tol) .or. &
                 .not. is_at_most(norm2(density_qn%orbitals%dm_ao - &
@@ -2022,8 +2107,8 @@ contains
                 passed = .false.
             end if
 
-            ! call routine at the same point and determine if it is not added twice and
-            ! leaves the Hessian model untouched
+            ! call routine at the same point, which the same step identifies, and
+            ! determine if it is not added twice and leaves the Hessian model untouched
             density_qn%model_stale = .false.
             energy = density_qn%obj_func(kappa, error, level_context(density_qn, 1_ip))
             if (error /= 0) then
@@ -2031,7 +2116,7 @@ contains
                     " failed: Produced error for a point the history already holds."
                 passed = .false.
             end if
-            if (size(density_qn%dm_list, 4) /= 1) then
+            if (size(density_qn%history) /= 1) then
                 write(stderr, *) test_name// &
                     " failed: History extended for a point it already holds."
                 passed = .false.
@@ -2039,6 +2124,22 @@ contains
             if (density_qn%model_stale) then
                 write(stderr, *) test_name//" failed: Hessian model marked stale "// &
                     "for a point the history already holds."
+                passed = .false.
+            end if
+
+            ! call routine without a step, at the current point, which the orbital
+            ! update adds once the orbitals leave it, and determine if it is evaluated
+            ! without adding it to the history
+            mock_requests = [integer(ip) :: ]
+            energy = density_qn%obj_func(0.0_rp * kappa, error, &
+                                         level_context(density_qn, 1_ip))
+            if (error /= 0 .or. size(mock_requests) /= 1) then
+                write(stderr, *) test_name//" failed: Current point not evaluated."
+                passed = .false.
+            end if
+            if (size(density_qn%history) /= 1 .or. density_qn%model_stale) then
+                write(stderr, *) test_name// &
+                    " failed: Current point added to the history."
                 passed = .false.
             end if
 
@@ -2052,7 +2153,7 @@ contains
                     "evaluating function not passed on."
                 passed = .false.
             end if
-            if (size(density_qn%dm_list, 4) /= 1 .or. density_qn%model_stale) then
+            if (size(density_qn%history) /= 1 .or. density_qn%model_stale) then
                 write(stderr, *) test_name// &
                     " failed: Point of a failed evaluation added to the history."
                 passed = .false.
@@ -2072,7 +2173,7 @@ contains
                     "not returned as a positive infinite value."
                 passed = .false.
             end if
-            if (size(density_qn%dm_list, 4) /= 1 .or. density_qn%model_stale) then
+            if (size(density_qn%history) /= 1 .or. density_qn%model_stale) then
                 write(stderr, *) test_name//" failed: Point with an energy that is "// &
                     "not a number added to the history."
                 passed = .false.
@@ -2091,7 +2192,7 @@ contains
                     "not reported with the origin of the object."
                 passed = .false.
             end if
-            if (size(density_qn%dm_list, 4) /= 1 .or. density_qn%model_stale) then
+            if (size(density_qn%history) /= 1 .or. density_qn%model_stale) then
                 write(stderr, *) test_name//" failed: Point with a potential that "// &
                     "is not finite added to the history."
                 passed = .false.
@@ -2107,7 +2208,7 @@ contains
             mock_requests = [integer(ip) :: ]
             energy = density_qn%obj_func(kappa, error, level_context(density_qn, 1_ip))
             if (error /= 0 .or. .not. energy > huge(energy) .or. &
-                size(mock_requests) /= 0 .or. size(density_qn%dm_list, 4) /= 1) then
+                size(mock_requests) /= 0 .or. size(density_qn%history) /= 1) then
                 write(stderr, *) test_name//" failed: Step rotating orbitals by "// &
                     "more than pi / 4 not rejected without evaluation."
                 passed = .false.
@@ -2179,7 +2280,7 @@ contains
             real(rp), target :: dm_ao(n_ao, n_ao, n_particle)
             real(rp) :: dm_oao(n_ao, n_ao, n_particle), fock(n_ao, n_ao, n_particle), &
                         dm_saved(n_ao, n_ao, n_particle, 2), complement(n_ao, n_ao), &
-                        func
+                        func, trial_point(n_ao, n_ao, n_particle, 1, 4)
             real(rp), allocatable :: kappa(:), grad(:), h_diag(:), &
                                      potentials(:, :, :, :), &
                                      potentials_saved(:, :, :, :, :)
@@ -2267,7 +2368,7 @@ contains
 
                 ! determine if the history is initialized empty and the approximate
                 ! Hessian model is assembled from it
-                if (size(density_qn%dm_list, 4) /= 0) then
+                if (size(density_qn%history) /= 0) then
                     write(stderr, *) test_name// &
                         " failed: Density matrix history not initialized empty."
                     passed = .false.
@@ -2304,7 +2405,7 @@ contains
                         " failed: Quantities recomputed without an orbital rotation."
                     passed = .false.
                 end if
-                if (size(density_qn%dm_list, 4) /= 0) then
+                if (size(density_qn%history) /= 0) then
                     write(stderr, *) test_name// &
                         " failed: History extended without an orbital rotation."
                     passed = .false.
@@ -2337,14 +2438,14 @@ contains
                         exit checks
                     end if
                 end do
-                if (size(density_qn%dm_list, 4) /= 2) then
+                if (size(density_qn%history) /= 2) then
                     write(stderr, *) test_name// &
                         " failed: History not extended to two entries."
                     passed = .false.
                     exit checks
                 end if
                 do k = 1, 2
-                    if (.not. is_at_most(norm2(density_qn%dm_list(:, :, :, k) - &
+                    if (.not. is_at_most(norm2(density_qn%history(k)%dm - &
                                                dm_saved(:, :, :, k)), tol)) then
                         write(stderr, *) test_name// &
                             " failed: Incorrect density matrix history."
@@ -2379,19 +2480,66 @@ contains
                     passed = .false.
                 end if
 
-                ! determine if a rotation starting from a density matrix which the
-                ! history already holds, as after the energy evaluation of an accepted
-                ! trial point, does not add that density matrix a second time
-                density_qn%dm_list(:, :, :, 1) = oao%dm_oao
+                ! add a trial point with its step to the history, as the objective
+                ! function does, with random potentials, which differ from evaluated
+                ! ones, rotate to it, as after its acceptance, and determine if the
+                ! history holds it and the point left behind once each, if the new
+                ! current point takes its potentials from its entry and if no entry
+                ! keeps a step once the orbitals moved, while the new current point is
+                ! marked as in the history
+                n_list = size(density_qn%history, kind=ip)
+                call random_number(trial_point)
+                density_qn%history = [history_entries( &
+                    trial_point(:, :, :, :, 1), trial_point(:, :, :, :, 2), &
+                    trial_point(:, :, :, :, 3), trial_point(:, :, :, :, 4)), &
+                    density_qn%history]
+                density_qn%history(1)%step = kappa
+                call density_qn%update_orbs(kappa, func, grad, h_diag, hess_x_funptr, &
+                                            error, level_context(density_qn, 1_ip))
+                if (error /= 0) then
+                    write(stderr, *) test_name// &
+                        " failed: Produced error for an accepted trial point."
+                    passed = .false.
+                else if (size(density_qn%history) /= n_list + 2) then
+                    write(stderr, *) test_name//" failed: Accepted trial point or "// &
+                        "point rotated away from not held once each in the history."
+                    passed = .false.
+                else if (.not. all(is_close(stacked_potentials(density_qn, 0_ip), &
+                                            trial_point(:, :, :, 1, 2:), 0.0_rp))) then
+                    write(stderr, *) test_name//" failed: Potentials of the "// &
+                        "accepted trial point not taken from its history entry."
+                    passed = .false.
+                end if
+                if (any([(allocated(density_qn%history(k)%step), k=1, &
+                          size(density_qn%history))])) then
+                    write(stderr, *) test_name//" failed: Step of a trial point "// &
+                        "kept after the orbitals moved."
+                    passed = .false.
+                end if
+                if (.not. density_qn%current_in_history) then
+                    write(stderr, *) test_name//" failed: Current point not marked "// &
+                        "as in the history after an accepted trial point."
+                    passed = .false.
+                end if
+
+                ! rotate on from the accepted trial point and determine if it is not
+                ! added to the history a second time and the new current point, which
+                ! no trial point led to, is not marked as in the history
+                n_list = size(density_qn%history, kind=ip)
                 call density_qn%update_orbs(kappa, func, grad, h_diag, hess_x_funptr, &
                                             error, level_context(density_qn, 1_ip))
                 if (error /= 0) then
                     write(stderr, *) test_name//" failed: Produced error for a "// &
-                        "density matrix already held in the history."
+                        "rotation from an accepted trial point."
                     passed = .false.
-                else if (size(density_qn%dm_list, 4) /= 2) then
-                    write(stderr, *) test_name//" failed: History extended for a "// &
-                        "density matrix it already holds."
+                else if (size(density_qn%history) /= n_list) then
+                    write(stderr, *) test_name//" failed: History extended by an "// &
+                        "accepted trial point it already holds."
+                    passed = .false.
+                end if
+                if (density_qn%current_in_history) then
+                    write(stderr, *) test_name//" failed: Current point marked as "// &
+                        "in the history without a trial point."
                     passed = .false.
                 end if
 
@@ -2413,7 +2561,7 @@ contains
                     passed = .false.
                 end if
                 context%mock_error = 0
-                n_list = size(density_qn%dm_list, 4, kind=ip)
+                n_list = size(density_qn%history, kind=ip)
                 kappa = 0.0_rp
                 call density_qn%update_orbs(kappa, func, grad, h_diag, hess_x_funptr, &
                                             error, level_context(density_qn, 1_ip))
@@ -2427,7 +2575,7 @@ contains
                         "stale after a failed evaluation was recovered."
                     passed = .false.
                 end if
-                if (size(density_qn%dm_list, 4) /= n_list) then
+                if (size(density_qn%history) /= n_list) then
                     write(stderr, *) test_name//" failed: History extended by a "// &
                         "density matrix which has not been evaluated."
                     passed = .false.
@@ -2550,7 +2698,6 @@ contains
         use otr_mo_test_reference, only: n_mo
         use otr_common_test_reference, only: n_ao, n_occ, n_particle
         use otr_mo_unit_tests, only: generate_random_ao_overlap, &
-                                     generate_random_mo_coeff, &
                                      setup_random_mo_channels, ref_hess_x_static_mo
         use opentrustregion_unit_tests, only: test_context_type
 
@@ -2571,7 +2718,7 @@ contains
         ! set up the density QN object in the MO basis with random Fock matrix blocks
         ! of the differently occupied spin channels
         ao_overlap = generate_random_ao_overlap(n_ao)
-        mo_coeff = generate_random_mo_coeff(ao_overlap, n_mo, n_particle)
+        mo_coeff = generate_random_shared_mo_coeff(ao_overlap, n_mo, n_particle)
         call setup_density_qn_and_mo_objects(density_qn, mo, mo_coeff, ao_overlap, &
                                              n_occ, context)
         call setup_random_mo_channels(mo, n_occ, n_mo)
@@ -2803,7 +2950,7 @@ contains
             ! bounded away from zero
             if (mo_basis) then
                 ao_overlap = generate_random_ao_overlap(n_ao)
-                mo_coeff = generate_random_mo_coeff(ao_overlap, n_mo, n_particle)
+                mo_coeff = generate_random_shared_mo_coeff(ao_overlap, n_mo, n_particle)
                 call setup_density_qn_and_mo_objects( &
                     density_qn, mo, mo_coeff, ao_overlap, n_occ(:n_particle), context)
                 call setup_random_mo_channels(mo, n_occ(:n_particle), n_mo)
@@ -2898,6 +3045,24 @@ contains
                        allocated(density_qn%rotated_projection_dirs))) then
                 write(stderr, *) "test_inv_hess_x_density_qn failed: Directions "// &
                     "rotated into the eigenbasis not kept for the "//case_name//" case."
+                passed = .false.
+            end if
+
+            ! check the inverse for projection directions which equal the expansion
+            ! directions, as for every QN method but standard ARH, whose rotated
+            ! directions have to be rotated anew for the new directions
+            density_qn%projection_dirs = density_qn%expansion_dirs
+            deallocate(density_qn%rotated_expansion_dirs, &
+                       density_qn%rotated_projection_dirs)
+            hess = static_hess + matmul(density_qn%expansion_dirs, matmul( &
+                density_qn%coupling_matrix, transpose(density_qn%projection_dirs)))
+            call check_inv_hess_x_density_qn(hess, dirs(:, 2 * n_dirs + 1), mu, &
+                                             "equal-directions "//case_name, passed)
+            if (.not. (allocated(density_qn%rotated_expansion_dirs) .and. &
+                       allocated(density_qn%rotated_projection_dirs))) then
+                write(stderr, *) "test_inv_hess_x_density_qn failed: Directions "// &
+                    "rotated into the eigenbasis not kept for equal directions for "// &
+                    "the "//case_name//" case."
                 passed = .false.
             end if
 
@@ -3136,6 +3301,36 @@ contains
             test_construct_density_qn_mo = .false.
         end if
 
+        ! determine if the MOs of the first channel are kept as the history basis, as a
+        ! copy, which the orbital updates do not move, together with their product with
+        ! the AO overlap matrix
+        if (density_qn%n_hist /= n_mo) then
+            write(stderr, *) "test_construct_density_qn_mo failed: Dimension of "// &
+                "the history basis not the number of MOs."
+            test_construct_density_qn_mo = .false.
+        end if
+        if (.not. (allocated(density_qn%history_coeff) .and. &
+                   allocated(density_qn%history_ovlp_coeff))) then
+            write(stderr, *) "test_construct_density_qn_mo failed: History basis "// &
+                "not kept."
+            test_construct_density_qn_mo = .false.
+        else
+            mo_coeff(:, :, 1) = 2.0_rp * mo_coeff(:, :, 1)
+            if (.not. is_at_most( &
+                norm2(density_qn%history_coeff - 0.5_rp * mo_coeff(:, :, 1)), tol)) then
+                write(stderr, *) "test_construct_density_qn_mo failed: History "// &
+                    "basis not a copy of the MOs of the first channel."
+                test_construct_density_qn_mo = .false.
+            end if
+            if (.not. is_at_most(norm2(density_qn%history_ovlp_coeff - 0.5_rp * &
+                                       matmul(ao_overlap, mo_coeff(:, :, 1))), tol)) &
+                then
+                write(stderr, *) "test_construct_density_qn_mo failed: Incorrect "// &
+                    "product of the AO overlap matrix and the history basis."
+                test_construct_density_qn_mo = .false.
+            end if
+        end if
+
         ! determine if the number of parameters is taken over and the roles the object
         ! performs itself are set, without a projection
         if (density_qn%n_param /= mo%n_param) then
@@ -3170,6 +3365,12 @@ contains
                 "quantities associated for an empty MO object."
             test_construct_density_qn_mo = .false.
         end if
+        if (allocated(density_qn%history_coeff) .or. &
+            allocated(density_qn%history_ovlp_coeff)) then
+            write(stderr, *) "test_construct_density_qn_mo failed: History basis "// &
+                "kept for an empty MO object."
+            test_construct_density_qn_mo = .false.
+        end if
 
         ! deallocate MO object
         deallocate(mo)
@@ -3195,6 +3396,7 @@ contains
         ! set up an OAO object whose basis-specific quantities are allocated except for
         ! the Fock matrix blocks
         allocate(oao)
+        oao%n_ao = n_ao
         oao%n_param = n_param
         allocate(oao%s_inv_sqrt(n_ao, n_ao), oao%dm_oao(n_ao, n_ao, n_particle))
 
@@ -3222,11 +3424,17 @@ contains
             test_construct_density_qn_oao = .false.
         end if
 
-        ! determine if the number of parameters is taken over and the roles the object
-        ! performs itself are set, without a projection
+        ! determine if the number of parameters and the dimension of the history basis,
+        ! the OAO basis, are taken over and the roles the object performs itself are
+        ! set, without a projection
         if (density_qn%n_param /= n_param) then
             write(stderr, *) "test_construct_density_qn_oao failed: Number of "// &
                 "parameters not taken over."
+            test_construct_density_qn_oao = .false.
+        end if
+        if (density_qn%n_hist /= n_ao) then
+            write(stderr, *) "test_construct_density_qn_oao failed: Dimension of "// &
+                "the history basis not the number of AOs."
             test_construct_density_qn_oao = .false.
         end if
         if (.not. all([density_qn%provides%update_orbs, density_qn%provides%obj_func, &
@@ -3247,8 +3455,9 @@ contains
     logical(c_bool) function test_rotate_trial_density_qn_mo() bind(C)
         !
         ! this function tests the subroutine which returns the density matrix rotated
-        ! by an orbital rotation in the AO basis and in the history basis, S D S, for
-        ! the MO basis without moving the current orbitals
+        ! by an orbital rotation in the AO basis and in the history basis, C_h^T S D S
+        ! C_h with C_h the MOs the object was constructed with, for the MO basis
+        ! without moving the current orbitals
         !
         use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan
         use otr_density_qn, only: density_qn_mo_type, error_density_qn
@@ -3258,7 +3467,7 @@ contains
         use otr_common_test_reference, only: n_ao, n_occ, n_particle
         use otr_mo_unit_tests, only: generate_random_ao_overlap, &
                                      generate_random_mo_coeff, setup_mo_object, &
-                                     ref_rotate_mo_coeff
+                                     ref_rotate_mo_coeff, ref_mo_transform
 
         type(test_context_type), target :: context
         type(mo_type), allocatable, target :: mo
@@ -3267,7 +3476,7 @@ contains
         real(rp) :: ao_overlap(n_ao, n_ao), mo_coeff_before(n_ao, n_mo, n_particle), &
                     expected(n_ao, n_mo, n_particle), kappa(n_param), &
                     rot_dm_ao(n_ao, n_ao, n_particle), &
-                    rot_dm_hist(n_ao, n_ao, n_particle), expected_dm(n_ao, n_ao)
+                    rot_dm_hist(n_mo, n_mo, n_particle), expected_dm(n_ao, n_ao)
         integer(ip) :: error, k
 
         ! assume tests pass
@@ -3283,7 +3492,8 @@ contains
         call setup_settings(density_qn%settings, context)
 
         ! call routine and determine if the density matrix of the independently rotated
-        ! orbitals is returned in the AO basis and multiplied by the AO overlap matrix
+        ! orbitals is returned in the AO basis and in the basis of the MOs of the first
+        ! channel the object was constructed with, multiplied by the AO overlap matrix
         ! from both sides, while the current orbitals are left untouched
         call random_number(kappa)
         kappa = 0.2_rp * (kappa - 0.5_rp)
@@ -3301,8 +3511,9 @@ contains
                     "Incorrect rotated density matrix in the AO basis."
                 test_rotate_trial_density_qn_mo = .false.
             end if
-            if (.not. is_at_most(norm2(rot_dm_hist(:, :, k) - matmul( &
-                ao_overlap, matmul(expected_dm, ao_overlap))), tol)) then
+            if (.not. is_at_most(norm2(rot_dm_hist(:, :, k) - ref_mo_transform( &
+                mo_coeff_before(:, :, 1), &
+                matmul(ao_overlap, matmul(expected_dm, ao_overlap)))), tol)) then
                 write(stderr, *) "test_rotate_trial_density_qn_mo failed: "// &
                     "Incorrect rotated density matrix in the history basis."
                 test_rotate_trial_density_qn_mo = .false.
@@ -3460,30 +3671,42 @@ contains
         use otr_mo, only: mo_type
         use otr_mo_test_reference, only: n_mo
         use otr_common_test_reference, only: n_ao, n_occ, n_particle
-        use otr_mo_unit_tests, only: generate_random_ao_overlap, &
-                                     generate_random_mo_coeff, setup_mo_object
+        use otr_mo_unit_tests, only: generate_random_ao_overlap, setup_mo_object, &
+                                     ref_mo_transform
+        use otr_common_unit_tests, only: generate_random_orthogonal_matrix
 
         type(mo_type), allocatable, target :: mo
         type(density_qn_mo_type) :: density_qn
         real(rp), target :: mo_coeff(n_ao, n_mo, n_particle)
-        real(rp) :: ao_overlap(n_ao, n_ao), dm(n_ao, n_ao, n_particle)
+        real(rp) :: ao_overlap(n_ao, n_ao), history_coeff(n_ao, n_mo), &
+                    dm(n_mo, n_mo, n_particle)
         integer(ip) :: k
 
         ! assume tests pass
         test_history_dm_density_qn_mo = .true.
 
-        ! set up the MO object with random orthonormal MO coefficients
+        ! set up the MO object with random orthonormal MO coefficients, construct the
+        ! density QN object, whose history basis these are, and rotate the MOs among
+        ! each other as the orbital updates do
         ao_overlap = generate_random_ao_overlap(n_ao)
-        mo_coeff = generate_random_mo_coeff(ao_overlap, n_mo, n_particle)
+        mo_coeff = generate_random_shared_mo_coeff(ao_overlap, n_mo, n_particle)
+        history_coeff = mo_coeff(:, :, 1)
         call setup_mo_object(mo, mo_coeff, ao_overlap, n_occ)
         density_qn = density_qn_mo_type(mo)
+        do k = 1, n_particle
+            mo_coeff(:, :, k) = matmul(mo_coeff(:, :, k), &
+                                       generate_random_orthogonal_matrix(n_mo))
+            mo%dm_ao(:, :, k) = matmul(mo_coeff(:, :n_occ(k), k), &
+                                       transpose(mo_coeff(:, :n_occ(k), k)))
+        end do
 
         ! call routine and determine if the density matrix multiplied by the AO overlap
-        ! matrix from both sides is returned
+        ! matrix from both sides is returned in the history basis
         dm = density_qn%history_dm()
         do k = 1, n_particle
-            if (.not. is_at_most(norm2(dm(:, :, k) - matmul( &
-                ao_overlap, matmul(mo%dm_ao(:, :, k), ao_overlap))), tol)) then
+            if (.not. is_at_most(norm2(dm(:, :, k) - ref_mo_transform( &
+                history_coeff, &
+                matmul(ao_overlap, matmul(mo%dm_ao(:, :, k), ao_overlap)))), tol)) then
                 write(stderr, *) "test_history_dm_density_qn_mo failed: Incorrect "// &
                     "density matrix."
                 test_history_dm_density_qn_mo = .false.
@@ -3529,10 +3752,11 @@ contains
 
     end function test_history_dm_density_qn_oao
 
-    logical(c_bool) function test_to_history_basis_density_qn_mo() bind(C)
+    logical(c_bool) function test_to_orbital_basis_density_qn_mo() bind(C)
         !
-        ! this function tests the function which transforms a potential from the AO
-        ! basis to the history basis for the MO basis
+        ! this function tests the function which transforms a matrix from the AO basis
+        ! to the basis the orbital object represents its density matrix in for the MO
+        ! basis
         !
         use otr_density_qn, only: density_qn_mo_type
         use otr_mo, only: mo_type
@@ -3549,10 +3773,10 @@ contains
         integer(ip) :: k
 
         ! assume tests pass
-        test_to_history_basis_density_qn_mo = .true.
+        test_to_orbital_basis_density_qn_mo = .true.
 
         ! set up the MO object with random orthonormal MO coefficients and generate
-        ! random potentials
+        ! random matrices
         ao_overlap = generate_random_ao_overlap(n_ao)
         mo_coeff = generate_random_mo_coeff(ao_overlap, n_mo, n_particle)
         call setup_mo_object(mo, mo_coeff, ao_overlap, n_occ)
@@ -3561,23 +3785,24 @@ contains
             matrix(:, :, k) = generate_random_symm_matrix(n_ao)
         end do
 
-        ! call routine and determine if the potentials are kept in the AO basis
-        if (.not. is_at_most(norm2(density_qn%to_history_basis(matrix) - matrix), &
+        ! call routine and determine if the matrices are kept in the AO basis
+        if (.not. is_at_most(norm2(density_qn%to_orbital_basis(matrix) - matrix), &
                              tol)) then
-            write(stderr, *) "test_to_history_basis_density_qn_mo failed: "// &
-                "Incorrect potential."
-            test_to_history_basis_density_qn_mo = .false.
+            write(stderr, *) "test_to_orbital_basis_density_qn_mo failed: "// &
+                "Incorrect matrix."
+            test_to_orbital_basis_density_qn_mo = .false.
         end if
 
         ! deallocate MO object
         deallocate(mo)
 
-    end function test_to_history_basis_density_qn_mo
+    end function test_to_orbital_basis_density_qn_mo
 
-    logical(c_bool) function test_to_history_basis_density_qn_oao() bind(C)
+    logical(c_bool) function test_to_orbital_basis_density_qn_oao() bind(C)
         !
-        ! this function tests the function which transforms a potential from the AO
-        ! basis to the history basis for the OAO basis
+        ! this function tests the function which transforms a matrix from the AO basis
+        ! to the basis the orbital object represents its density matrix in, which is
+        ! also the history basis, for the OAO basis
         !
         use otr_density_qn, only: density_qn_oao_type
         use otr_oao, only: oao_type
@@ -3591,10 +3816,10 @@ contains
         integer(ip) :: k
 
         ! assume tests pass
-        test_to_history_basis_density_qn_oao = .true.
+        test_to_orbital_basis_density_qn_oao = .true.
 
         ! set up the OAO object with a random inverse square root of the overlap matrix
-        ! and independently transform random potentials
+        ! and independently transform random matrices
         s_inv_sqrt = generate_random_symm_matrix(n_ao)
         do k = 1, n_particle
             matrix(:, :, k) = generate_random_symm_matrix(n_ao)
@@ -3604,25 +3829,254 @@ contains
         oao%s_inv_sqrt = s_inv_sqrt
         density_qn = density_qn_oao_type(oao)
 
-        ! call routine and determine if the potentials are transformed with the inverse
-        ! square root of the overlap matrix
+        ! call routine and determine if the matrices are transformed with the inverse
+        ! square root of the overlap matrix, both to the orbital and the history basis
+        if (.not. is_at_most(norm2(density_qn%to_orbital_basis(matrix) - expected), &
+                             tol)) then
+            write(stderr, *) "test_to_orbital_basis_density_qn_oao failed: "// &
+                "Incorrect matrix."
+            test_to_orbital_basis_density_qn_oao = .false.
+        end if
         if (.not. is_at_most(norm2(density_qn%to_history_basis(matrix) - expected), &
                              tol)) then
-            write(stderr, *) "test_to_history_basis_density_qn_oao failed: "// &
-                "Incorrect potential."
-            test_to_history_basis_density_qn_oao = .false.
+            write(stderr, *) "test_to_orbital_basis_density_qn_oao failed: "// &
+                "Incorrect matrix in the history basis."
+            test_to_orbital_basis_density_qn_oao = .false.
         end if
 
         ! deallocate OAO object
         deallocate(oao)
 
-    end function test_to_history_basis_density_qn_oao
+    end function test_to_orbital_basis_density_qn_oao
 
-    logical(c_bool) function test_history_columns_density_qn_mo() bind(C)
+    logical(c_bool) function test_to_history_basis_density_qn_mo() bind(C)
         !
-        ! this function tests the subroutine which expresses a history of difference
-        ! matrices as history columns and as packed columns in the non-redundant
-        ! parameter space for the MO basis
+        ! this function tests the function which transforms a potential from the AO
+        ! basis to the history basis for the MO basis
+        !
+        use otr_density_qn, only: density_qn_mo_type
+        use otr_mo, only: mo_type
+        use otr_mo_test_reference, only: n_mo
+        use otr_common_test_reference, only: n_ao, n_occ, n_particle
+        use opentrustregion_unit_tests, only: generate_random_symm_matrix
+        use otr_mo_unit_tests, only: generate_random_ao_overlap, &
+                                     generate_random_mo_coeff, setup_mo_object, &
+                                     ref_mo_transform
+
+        type(mo_type), allocatable, target :: mo
+        type(density_qn_mo_type) :: density_qn
+        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle)
+        real(rp) :: ao_overlap(n_ao, n_ao), history_coeff(n_ao, n_mo), &
+                    matrix(n_ao, n_ao, n_particle)
+        real(rp), allocatable :: transformed(:, :, :)
+        integer(ip) :: k
+
+        ! assume tests pass
+        test_to_history_basis_density_qn_mo = .true.
+
+        ! set up the MO object with random orthonormal MO coefficients, construct the
+        ! density QN object, whose history basis the MOs of the first channel are, move
+        ! the MOs and generate random potentials
+        ao_overlap = generate_random_ao_overlap(n_ao)
+        mo_coeff = generate_random_mo_coeff(ao_overlap, n_mo, n_particle)
+        history_coeff = mo_coeff(:, :, 1)
+        call setup_mo_object(mo, mo_coeff, ao_overlap, n_occ)
+        density_qn = density_qn_mo_type(mo)
+        mo_coeff = generate_random_mo_coeff(ao_overlap, n_mo, n_particle)
+        do k = 1, n_particle
+            matrix(:, :, k) = generate_random_symm_matrix(n_ao)
+        end do
+
+        ! call routine and determine if the potentials are transformed to the basis of
+        ! the MOs the object was constructed with
+        transformed = density_qn%to_history_basis(matrix)
+        if (any(shape(transformed) /= [n_mo, n_mo, n_particle])) then
+            write(stderr, *) "test_to_history_basis_density_qn_mo failed: "// &
+                "Incorrect dimensions of the potential."
+            test_to_history_basis_density_qn_mo = .false.
+        else
+            do k = 1, n_particle
+                if (.not. is_at_most(norm2(transformed(:, :, k) - ref_mo_transform( &
+                    history_coeff, matrix(:, :, k))), tol)) then
+                    write(stderr, *) "test_to_history_basis_density_qn_mo failed: "// &
+                        "Incorrect potential."
+                    test_to_history_basis_density_qn_mo = .false.
+                end if
+            end do
+        end if
+
+        ! deallocate MO object
+        deallocate(mo)
+
+    end function test_to_history_basis_density_qn_mo
+
+    logical(c_bool) function test_ov_partition_density_qn_mo() bind(C)
+        !
+        ! this function tests the subroutine which returns the partition of the current
+        ! point into occupied and virtual space, the current MOs in the history basis,
+        ! for the MO basis
+        !
+        use otr_density_qn, only: density_qn_mo_type, history_span_thresh
+        use otr_mo, only: mo_type
+        use otr_mo_test_reference, only: n_mo
+        use otr_common_test_reference, only: n_ao, n_occ, n_particle_ref => n_particle
+        use opentrustregion_unit_tests, only: test_context_type, setup_settings, &
+                                              setup_error_logging, identity_matrix
+        use otr_common_unit_tests, only: generate_random_orthogonal_matrix
+        use otr_mo_unit_tests, only: generate_random_ao_overlap, setup_mo_object
+
+        type(test_context_type), target :: context
+        type(mo_type), allocatable, target :: mo
+        type(density_qn_mo_type) :: density_qn
+        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle_ref)
+        real(rp) :: ao_overlap(n_ao, n_ao), history_coeff(n_ao, n_mo), outside(n_ao), &
+                    tilted(n_ao), weight
+        real(rp), allocatable :: partition(:, :, :)
+        integer(ip) :: n_particle, k, error
+
+        ! assume tests pass
+        test_ov_partition_density_qn_mo = .true.
+
+        do n_particle = 1, n_particle_ref
+            ! set up the MO object with random orthonormal MO coefficients spanning the
+            ! same space for every channel, construct the density QN object, whose
+            ! history basis the MOs of the first channel are, and rotate the MOs among
+            ! each other as the orbital updates do
+            ao_overlap = generate_random_ao_overlap(n_ao)
+            mo_coeff(:, :, :n_particle) = &
+                generate_random_shared_mo_coeff(ao_overlap, n_mo, n_particle)
+            history_coeff = mo_coeff(:, :, 1)
+            call setup_mo_object(mo, mo_coeff(:, :, :n_particle), ao_overlap, &
+                                 n_occ(:n_particle))
+            density_qn = density_qn_mo_type(mo)
+            call setup_settings(density_qn%settings, context)
+            do k = 1, n_particle
+                mo_coeff(:, :, k) = matmul(mo_coeff(:, :, k), &
+                                           generate_random_orthogonal_matrix(n_mo))
+            end do
+
+            ! call routine and determine if the partition expands the current MOs in
+            ! the history basis orthonormally
+            call density_qn%ov_partition(partition, error)
+            if (error /= 0) then
+                write(stderr, *) "test_ov_partition_density_qn_mo failed: Produced "// &
+                    "error."
+                test_ov_partition_density_qn_mo = .false.
+            else if (any(shape(partition) /= [n_mo, n_mo, n_particle])) then
+                write(stderr, *) "test_ov_partition_density_qn_mo failed: "// &
+                    "Incorrect dimensions."
+                test_ov_partition_density_qn_mo = .false.
+            else
+                do k = 1, n_particle
+                    if (.not. is_at_most(norm2( &
+                        matmul(history_coeff, partition(:, :, k)) - &
+                        mo_coeff(:, :, k)), tol) .or. .not. is_at_most(norm2(matmul( &
+                            transpose(partition(:, :, k)), partition(:, :, k)) - &
+                            identity_matrix(n_mo)), tol)) then
+                        write(stderr, *) "test_ov_partition_density_qn_mo failed: "// &
+                            "Partition does not expand the current MOs orthonormally."
+                        test_ov_partition_density_qn_mo = .false.
+                    end if
+                end do
+            end if
+
+            ! tilt the first MO of the last channel towards a direction outside the
+            ! history basis, so that it keeps all but half and all but twice the
+            ! threshold of its squared norm in it, while the other MOs keep all of it,
+            ! and determine if only the latter returns an error with an error message,
+            ! which a check of the sum over all MOs would let pass
+            call random_number(outside)
+            outside = outside - matmul(history_coeff, matmul( &
+                transpose(history_coeff), matmul(ao_overlap, outside)))
+            outside = outside / sqrt(dot_product(outside, matmul(ao_overlap, outside)))
+            tilted = mo_coeff(:, 1, n_particle)
+            do k = 1, 2
+                weight = merge(0.5_rp, 2.0_rp, k == 1) * history_span_thresh
+                mo_coeff(:, 1, n_particle) = sqrt(1.0_rp - weight) * tilted + &
+                                             sqrt(weight) * outside
+                call setup_error_logging(density_qn%settings, context)
+                call density_qn%ov_partition(partition, error)
+                if (k == 1) then
+                    if (error /= 0) then
+                        write(stderr, *) "test_ov_partition_density_qn_mo failed: "// &
+                            "Error for an MO within the threshold."
+                        test_ov_partition_density_qn_mo = .false.
+                    end if
+                else
+                    if (error /= 1) then
+                        write(stderr, *) "test_ov_partition_density_qn_mo failed: "// &
+                            "No error for an MO beyond the threshold."
+                        test_ov_partition_density_qn_mo = .false.
+                    end if
+                    if (len_trim(context%log_message) == 0) then
+                        write(stderr, *) "test_ov_partition_density_qn_mo failed: "// &
+                            "No error message for an MO beyond the threshold."
+                        test_ov_partition_density_qn_mo = .false.
+                    end if
+                end if
+            end do
+            deallocate(mo)
+        end do
+
+    end function test_ov_partition_density_qn_mo
+
+    logical(c_bool) function test_ov_partition_density_qn_oao() bind(C)
+        !
+        ! this function tests the subroutine which returns the partition of the current
+        ! point into occupied and virtual space, the density matrix, for the OAO basis
+        !
+        use otr_density_qn, only: density_qn_oao_type
+        use otr_oao, only: oao_type
+        use otr_oao_test_reference, only: n_param
+        use otr_common_test_reference, only: n_ao, n_occ, n_particle
+        use otr_common_unit_tests, only: generate_random_density_matrix
+
+        type(oao_type), allocatable, target :: oao
+        type(density_qn_oao_type) :: density_qn
+        real(rp), allocatable :: partition(:, :, :)
+        integer(ip) :: k, error
+
+        ! assume tests pass
+        test_ov_partition_density_qn_oao = .true.
+
+        ! set up the OAO object with random density matrices of the differently
+        ! occupied channels
+        allocate(oao)
+        oao%n_ao = n_ao
+        oao%n_particle = n_particle
+        oao%n_param = n_param
+        allocate(oao%dm_oao(n_ao, n_ao, n_particle))
+        do k = 1, n_particle
+            oao%dm_oao(:, :, k) = generate_random_density_matrix(n_ao, n_occ(k))
+        end do
+        density_qn = density_qn_oao_type(oao)
+
+        ! call routine and determine if the partition is the density matrix
+        call density_qn%ov_partition(partition, error)
+        if (error /= 0) then
+            write(stderr, *) "test_ov_partition_density_qn_oao failed: Produced error."
+            test_ov_partition_density_qn_oao = .false.
+        else if (any(shape(partition) /= [n_ao, n_ao, n_particle])) then
+            write(stderr, *) "test_ov_partition_density_qn_oao failed: Incorrect "// &
+                "dimensions."
+            test_ov_partition_density_qn_oao = .false.
+        else if (.not. all(is_close(partition, oao%dm_oao, 0.0_rp))) then
+            write(stderr, *) "test_ov_partition_density_qn_oao failed: Partition "// &
+                "is not the density matrix."
+            test_ov_partition_density_qn_oao = .false.
+        end if
+
+        ! deallocate OAO object
+        deallocate(oao)
+
+    end function test_ov_partition_density_qn_oao
+
+    logical(c_bool) function test_pack_differences_density_qn_mo() bind(C)
+        !
+        ! this function tests the subroutine which expresses history columns as packed
+        ! columns, the same-irrep entries of the occupied-virtual blocks of the
+        ! difference matrices between the current MOs in the history basis, for the MO
+        ! basis
         !
         use otr_density_qn, only: density_qn_mo_type
         use otr_mo, only: mo_type
@@ -3630,9 +4084,10 @@ contains
                                          case_irreps, case_names
         use otr_common_test_reference, only: n_ao, n_particle
         use opentrustregion_unit_tests, only: generate_random_symm_matrix
+        use otr_common_unit_tests, only: generate_random_orthogonal_matrix
         use otr_mo_unit_tests, only: generate_random_ao_overlap, &
                                      generate_random_mo_coeff, setup_mo_object, &
-                                     ref_mo_transform, ref_pack_ov
+                                     ref_pack_ov
 
         integer(ip), parameter :: n_list = 2
 
@@ -3640,80 +4095,70 @@ contains
         type(density_qn_mo_type) :: density_qn
         real(rp), target :: mo_coeff(n_ao, n_mo, n_particle)
         real(rp) :: ao_overlap(n_ao, n_ao)
-        real(rp), allocatable :: diff(:, :, :, :), diff_mo(:, :, :), cols(:, :), &
-                                 packed(:, :), expected_cols(:, :), &
-                                 expected_packed(:, :)
+        real(rp), allocatable :: diff(:, :, :, :), partition(:, :, :), full(:, :, :), &
+                                 packed(:, :), expected(:, :)
         integer(ip), allocatable :: n_occ(:)
         integer(ip) :: i_case, n_part, j, k
         character(len=:), allocatable :: case_name
 
         ! assume tests pass
-        test_history_columns_density_qn_mo = .true.
+        test_pack_differences_density_qn_mo = .true.
 
-        ! loop over every occupation case: the history columns are the full difference
-        ! matrices in the current MO basis and the packed columns the entries of their
-        ! occupied-virtual blocks between orbitals of the same irrep
+        ! loop over every occupation case, with and without symmetry, including
+        ! channels without occupied and without virtual orbitals
         do i_case = 1, n_cases
             case_name = trim(case_names(i_case))
             n_part = case_n_particle(i_case)
             n_occ = case_n_occ(:n_part, i_case)
+
+            ! set up the MO and density QN objects, a random orthonormal partition of
+            ! every channel and random difference matrices, whose occupied-virtual
+            ! blocks between the partition are independently packed
             ao_overlap = generate_random_ao_overlap(n_ao)
             mo_coeff = generate_random_mo_coeff(ao_overlap, n_mo, n_particle)
             call setup_mo_object(mo, mo_coeff(:, :, :n_part), ao_overlap, n_occ, &
                                  case_irreps(:, :n_part, i_case))
             density_qn = density_qn_mo_type(mo)
-            allocate(diff(n_ao, n_ao, n_part, n_list), diff_mo(n_mo, n_mo, n_part), &
-                     expected_cols(n_part * n_mo**2, n_list), &
-                     expected_packed(mo%n_param, n_list))
+            allocate(diff(n_mo, n_mo, n_part, n_list), partition(n_mo, n_mo, n_part), &
+                     full(n_mo, n_mo, n_part), expected(mo%n_param, n_list))
             do j = 1, n_part
+                partition(:, :, j) = generate_random_orthogonal_matrix(n_mo)
                 do k = 1, n_list
-                    diff(:, :, j, k) = generate_random_symm_matrix(n_ao)
+                    diff(:, :, j, k) = generate_random_symm_matrix(n_mo)
                 end do
             end do
-
-            ! independently transform the difference matrices
             do k = 1, n_list
                 do j = 1, n_part
-                    diff_mo(:, :, j) = ref_mo_transform(mo_coeff(:, :, j), &
-                                                        diff(:, :, j, k))
-                    expected_cols((j - 1) * n_mo**2 + 1:j * n_mo**2, k) = &
-                        reshape(diff_mo(:, :, j), [n_mo**2])
+                    full(:, :, j) = matmul(transpose(partition(:, :, j)), &
+                                           matmul(diff(:, :, j, k), partition(:, :, j)))
                 end do
-                expected_packed(:, k) = ref_pack_ov(diff_mo, mo%mo_channels)
+                expected(:, k) = ref_pack_ov(full, mo%mo_channels)
             end do
 
-            ! call routine and determine if both sets of columns are correct
-            call density_qn%history_columns(diff, cols, packed)
-            if (any(shape(cols) /= shape(expected_cols))) then
-                write(stderr, *) "test_history_columns_density_qn_mo failed: "// &
-                    "Incorrect dimensions of history columns in the "//case_name// &
-                    " case."
-                test_history_columns_density_qn_mo = .false.
-            else if (.not. is_at_most(norm2(cols - expected_cols), tol)) then
-                write(stderr, *) "test_history_columns_density_qn_mo failed: "// &
-                    "Incorrect history columns in the "//case_name//" case."
-                test_history_columns_density_qn_mo = .false.
-            end if
-            if (any(shape(packed) /= shape(expected_packed))) then
-                write(stderr, *) "test_history_columns_density_qn_mo failed: "// &
-                    "Incorrect dimensions of packed columns in the "//case_name// &
-                    " case."
-                test_history_columns_density_qn_mo = .false.
-            else if (.not. is_at_most(norm2(packed - expected_packed), tol)) then
-                write(stderr, *) "test_history_columns_density_qn_mo failed: "// &
+            ! call routine for the flattened difference matrices and determine if the
+            ! packed columns are correct
+            call density_qn%pack_differences( &
+                reshape(diff, [n_part * n_mo**2, n_list]), partition, packed)
+            if (any(shape(packed) /= shape(expected))) then
+                write(stderr, *) "test_pack_differences_density_qn_mo failed: "// &
+                    "Incorrect dimensions in the "//case_name//" case."
+                test_pack_differences_density_qn_mo = .false.
+            else if (.not. is_at_most(norm2(packed - expected), tol)) then
+                write(stderr, *) "test_pack_differences_density_qn_mo failed: "// &
                     "Incorrect packed columns in the "//case_name//" case."
-                test_history_columns_density_qn_mo = .false.
+                test_pack_differences_density_qn_mo = .false.
             end if
-            deallocate(diff, diff_mo, expected_cols, expected_packed, mo)
+            deallocate(diff, partition, full, expected, mo)
         end do
 
-    end function test_history_columns_density_qn_mo
+    end function test_pack_differences_density_qn_mo
 
-    logical(c_bool) function test_history_columns_density_qn_oao() bind(C)
+    logical(c_bool) function test_pack_differences_density_qn_oao() bind(C)
         !
-        ! this function tests the subroutine which expresses a history of difference
-        ! matrices as history columns and as packed columns in the non-redundant
-        ! parameter space for the OAO basis
+        ! this function tests the subroutine which expresses history columns as packed
+        ! columns, the packed projections of the difference matrices onto the
+        ! occupied-virtual and virtual-occupied subspace of the density matrix, for the
+        ! OAO basis
         !
         use otr_density_qn, only: density_qn_oao_type
         use otr_oao, only: oao_type
@@ -3721,171 +4166,57 @@ contains
         use otr_common_test_reference, only: n_ao, n_particle, n_occ
         use opentrustregion_unit_tests, only: generate_random_symm_matrix
         use otr_common_unit_tests, only: generate_random_density_matrix
+        use otr_oao_unit_tests, only: ref_project_asymm, ref_pack_asymm
 
         integer(ip), parameter :: n_list = 2
 
         type(oao_type), allocatable, target :: oao
         type(density_qn_oao_type) :: density_qn
-        real(rp) :: dm_oao(n_ao, n_ao, n_particle), diff(n_ao, n_ao, n_particle, n_list)
-        real(rp), allocatable :: cols(:, :), packed(:, :)
+        real(rp) :: dm_oao(n_ao, n_ao, n_particle), &
+                    diff(n_ao, n_ao, n_particle, n_list), expected(n_param, n_list)
+        real(rp), allocatable :: packed(:, :)
         integer(ip) :: j, k
 
         ! assume tests pass
-        test_history_columns_density_qn_oao = .true.
+        test_pack_differences_density_qn_oao = .true.
 
-        ! set up the OAO object with a random density matrix, which the packed columns
-        ! are projected with, and generate random history entries
+        ! set up the OAO and density QN objects, random density matrices, the
+        ! partition, and random difference matrices, whose projections are
+        ! independently packed
         do j = 1, n_particle
             dm_oao(:, :, j) = generate_random_density_matrix(n_ao, n_occ(j))
             do k = 1, n_list
                 diff(:, :, j, k) = generate_random_symm_matrix(n_ao)
             end do
         end do
+        do k = 1, n_list
+            expected(:, k) = &
+                ref_pack_asymm(ref_project_asymm(diff(:, :, :, k), dm_oao), n_param)
+        end do
         allocate(oao)
         oao%n_ao = n_ao
         oao%n_particle = n_particle
         oao%n_param = n_param
-        oao%dm_oao = dm_oao
         density_qn = density_qn_oao_type(oao)
 
-        ! call routine and determine if the history columns are the flattened
-        ! difference matrices and the packed columns their independently reproduced
-        ! projections
-        call density_qn%history_columns(diff, cols, packed)
-        if (size(cols, 1) /= n_ao * n_ao * n_particle .or. size(cols, 2) /= n_list) then
-            write(stderr, *) "test_history_columns_density_qn_oao failed: "// &
-                "Incorrect dimensions of history columns."
-            test_history_columns_density_qn_oao = .false.
-        else if (.not. is_at_most( &
-            norm2(cols - reshape(diff, [n_ao * n_ao * n_particle, n_list])), tol)) then
-            write(stderr, *) "test_history_columns_density_qn_oao failed: History "// &
-                "columns are not the flattened difference matrices."
-            test_history_columns_density_qn_oao = .false.
-        end if
-        if (size(packed, 1) /= n_param .or. size(packed, 2) /= n_list) then
-            write(stderr, *) "test_history_columns_density_qn_oao failed: "// &
-                "Incorrect dimensions of packed columns."
-            test_history_columns_density_qn_oao = .false.
-        else if (.not. is_at_most(norm2(packed - ref_packed_columns(diff)), tol)) then
-            write(stderr, *) "test_history_columns_density_qn_oao failed: Packed "// &
-                "columns are not the projected and packed difference matrices."
-            test_history_columns_density_qn_oao = .false.
+        ! call routine for the flattened difference matrices and determine if the
+        ! packed columns are correct
+        call density_qn%pack_differences( &
+            reshape(diff, [n_particle * n_ao**2, n_list]), dm_oao, packed)
+        if (any(shape(packed) /= [n_param, n_list])) then
+            write(stderr, *) "test_pack_differences_density_qn_oao failed: "// &
+                "Incorrect dimensions."
+            test_pack_differences_density_qn_oao = .false.
+        else if (.not. is_at_most(norm2(packed - expected), tol)) then
+            write(stderr, *) "test_pack_differences_density_qn_oao failed: "// &
+                "Incorrect packed columns."
+            test_pack_differences_density_qn_oao = .false.
         end if
 
         ! deallocate OAO object
         deallocate(oao)
 
-    contains
-
-        function ref_packed_columns(v_diff) result(dirs)
-            !
-            ! this function independently projects and packs every column of a
-            ! history-difference array into the non-redundant subspace of the current
-            ! density matrix
-            !
-            use otr_oao_unit_tests, only: ref_project_asymm, ref_pack_asymm
-
-            real(rp), intent(in) :: v_diff(:, :, :, :)
-            real(rp) :: dirs(n_param, size(v_diff, 4))
-
-            integer(ip) :: col
-
-            do col = 1, size(v_diff, 4, kind=ip)
-                dirs(:, col) = ref_pack_asymm( &
-                    ref_project_asymm(v_diff(:, :, :, col), dm_oao), n_param)
-            end do
-
-        end function ref_packed_columns
-
-    end function test_history_columns_density_qn_oao
-
-    logical(c_bool) function test_history_channel_rows_density_qn_mo() bind(C)
-        !
-        ! this function tests the function which returns the rows every particle
-        ! channel occupies in a history column for the MO basis
-        !
-        use otr_density_qn, only: density_qn_mo_type
-        use otr_mo, only: mo_type
-        use otr_mo_test_reference, only: n_mo
-        use otr_common_test_reference, only: n_ao, n_particle
-
-        type(mo_type), allocatable, target :: mo
-        type(density_qn_mo_type) :: density_qn
-        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle)
-        integer(ip), allocatable :: rows(:, :)
-        integer(ip) :: k
-
-        ! assume tests pass
-        test_history_channel_rows_density_qn_mo = .true.
-
-        ! set up the MO object with the number of particle channels and the MO
-        ! coefficients, whose shape is all the routine reads of them
-        allocate(mo)
-        mo%n_particle = n_particle
-        mo%mo_coeff => mo_coeff
-        density_qn = density_qn_mo_type(mo)
-
-        ! call routine and determine if every channel holds the full difference matrix
-        ! in the MO basis
-        rows = density_qn%history_channel_rows()
-        if (any(shape(rows) /= [2_ip, n_particle])) then
-            write(stderr, *) "test_history_channel_rows_density_qn_mo failed: "// &
-                "Incorrect dimensions."
-            test_history_channel_rows_density_qn_mo = .false.
-        else if (any( &
-            rows /= reshape([([(k - 1) * n_mo**2 + 1, k * n_mo**2], k=1, n_particle)], &
-                            [2_ip, n_particle]))) then
-            write(stderr, *) "test_history_channel_rows_density_qn_mo failed: "// &
-                "Incorrect rows."
-            test_history_channel_rows_density_qn_mo = .false.
-        end if
-
-        ! deallocate MO object
-        deallocate(mo)
-
-    end function test_history_channel_rows_density_qn_mo
-
-    logical(c_bool) function test_history_channel_rows_density_qn_oao() bind(C)
-        !
-        ! this function tests the function which returns the rows every particle
-        ! channel occupies in a history column for the OAO basis
-        !
-        use otr_density_qn, only: density_qn_oao_type
-        use otr_oao, only: oao_type
-        use otr_common_test_reference, only: n_ao, n_particle
-
-        type(oao_type), allocatable, target :: oao
-        type(density_qn_oao_type) :: density_qn
-        integer(ip), allocatable :: rows(:, :)
-        integer(ip) :: j
-
-        ! assume tests pass
-        test_history_channel_rows_density_qn_oao = .true.
-
-        ! set up the OAO object with the dimensions the routine reads
-        allocate(oao)
-        oao%n_ao = n_ao
-        oao%n_particle = n_particle
-        density_qn = density_qn_oao_type(oao)
-
-        ! call routine and determine if every channel holds a full difference matrix
-        rows = density_qn%history_channel_rows()
-        if (any(shape(rows) /= [2_ip, n_particle])) then
-            write(stderr, *) "test_history_channel_rows_density_qn_oao failed: "// &
-                "Incorrect dimensions."
-            test_history_channel_rows_density_qn_oao = .false.
-        else if (any(rows /= &
-                     reshape([((j - 1) * n_ao**2 + 1, j * n_ao**2, j=1, n_particle)], &
-                             [2_ip, n_particle]))) then
-            write(stderr, *) "test_history_channel_rows_density_qn_oao failed: "// &
-                "Incorrect rows."
-            test_history_channel_rows_density_qn_oao = .false.
-        end if
-
-        ! deallocate OAO object
-        deallocate(oao)
-
-    end function test_history_channel_rows_density_qn_oao
+    end function test_pack_differences_density_qn_oao
 
     logical(c_bool) function test_packed_channel_rows_density_qn_mo() bind(C)
         !
@@ -4080,6 +4411,76 @@ contains
         end do
 
     end function test_hess_x_static_density_qn_oao
+
+    logical(c_bool) function test_dm_from_orbitals_density_qn_mo() bind(C)
+        !
+        ! this function tests the function which returns the density matrix of the
+        ! occupied ones of given MOs in the history basis for the MO basis
+        !
+        use otr_density_qn, only: density_qn_mo_type
+        use otr_mo, only: mo_type
+        use otr_mo_test_reference, only: n_mo, n_cases, case_n_particle, case_n_occ, &
+                                         case_names
+        use otr_common_test_reference, only: n_ao, n_particle
+        use otr_mo_unit_tests, only: generate_random_ao_overlap, &
+                                     generate_random_mo_coeff, setup_mo_object, &
+                                     ref_mo_transform
+
+        type(mo_type), allocatable, target :: mo
+        type(density_qn_mo_type) :: density_qn
+        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle)
+        real(rp) :: ao_overlap(n_ao, n_ao), history_coeff(n_ao, n_mo), &
+                    coeff(n_ao, n_mo, n_particle), occ_dm(n_ao, n_ao)
+        real(rp), allocatable :: dm(:, :, :)
+        integer(ip), allocatable :: n_occ(:)
+        integer(ip) :: i_case, n_part, k
+        character(len=:), allocatable :: case_name
+
+        ! assume tests pass
+        test_dm_from_orbitals_density_qn_mo = .true.
+
+        ! loop over every occupation case, including channels without occupied and
+        ! without virtual orbitals
+        do i_case = 1, n_cases
+            case_name = trim(case_names(i_case))
+            n_part = case_n_particle(i_case)
+            n_occ = case_n_occ(:n_part, i_case)
+
+            ! set up the MO and density QN objects, whose history basis are the MOs of
+            ! the first channel, and other random MOs
+            ao_overlap = generate_random_ao_overlap(n_ao)
+            mo_coeff = generate_random_mo_coeff(ao_overlap, n_mo, n_particle)
+            history_coeff = mo_coeff(:, :, 1)
+            call setup_mo_object(mo, mo_coeff(:, :, :n_part), ao_overlap, n_occ)
+            density_qn = density_qn_mo_type(mo)
+            coeff = generate_random_mo_coeff(ao_overlap, n_mo, n_particle)
+
+            ! call routine and determine if the density matrix of the occupied MOs,
+            ! multiplied by the AO overlap matrix from both sides, is returned in the
+            ! history basis
+            dm = density_qn%dm_from_orbitals(coeff(:, :, :n_part))
+            if (any(shape(dm) /= [n_mo, n_mo, n_part])) then
+                write(stderr, *) "test_dm_from_orbitals_density_qn_mo failed: "// &
+                    "Incorrect dimensions in the "//case_name//" case."
+                test_dm_from_orbitals_density_qn_mo = .false.
+            else
+                do k = 1, n_part
+                    occ_dm = matmul(coeff(:, :n_occ(k), k), &
+                                    transpose(coeff(:, :n_occ(k), k)))
+                    if (.not. is_at_most(norm2(dm(:, :, k) - ref_mo_transform( &
+                        history_coeff, &
+                        matmul(ao_overlap, matmul(occ_dm, ao_overlap)))), tol)) then
+                        write(stderr, *) "test_dm_from_orbitals_density_qn_mo "// &
+                            "failed: Incorrect density matrix in the "//case_name// &
+                            " case."
+                        test_dm_from_orbitals_density_qn_mo = .false.
+                    end if
+                end do
+            end if
+            deallocate(mo)
+        end do
+
+    end function test_dm_from_orbitals_density_qn_mo
 
     logical(c_bool) function test_cache_channel_split_dirs() bind(C)
         !
@@ -5707,135 +6108,266 @@ contains
 
     end function test_spectral_to_dense
 
-    logical(c_bool) function test_density_in_history() bind(C)
+    logical(c_bool) function test_find_trial() bind(C)
         !
-        ! this function tests the function which reports whether a density is already
-        ! held in the history
+        ! this function tests the function which returns the history entry of the
+        ! trial point a step leads to among the entries holding a step, by comparing
+        ! the steps exactly
         !
-        use opentrustregion_core, only: numerical_zero
-        use otr_density_qn, only: density_qn_type, density_qn_oao_type
-        use otr_common_test_reference, only: n_ao, n_particle
+        integer(ip), parameter :: n_param_trial = 4, n_entries = 3
 
-        real(rp), parameter :: scale = 1e6_rp
-
-        class(density_qn_type), allocatable :: density_qn
-        real(rp) :: dm(n_ao, n_ao, n_particle), other(n_ao, n_ao, n_particle)
+        type(recording_density_qn_type) :: density_qn
+        real(rp) :: steps(n_param_trial, n_entries)
+        integer(ip) :: i
 
         ! assume tests pass
-        test_density_in_history = .true.
+        test_find_trial = .true.
 
-        ! generate two different densities
-        call random_number(dm)
-        call random_number(other)
-        other = other + 1.0_rp
+        ! set up a history whose odd entries hold random steps, while the even one,
+        ! like a point the orbital update added, holds none
+        call random_number(steps)
+        allocate(density_qn%history(n_entries))
+        do i = 1, n_entries, 2
+            density_qn%history(i)%step = steps(:, i)
+        end do
 
-        ! determine if no density is reported before the history exists
-        allocate(density_qn_oao_type :: density_qn)
-        if (density_qn%density_in_history(dm)) then
-            write(stderr, *) "test_density_in_history failed: Density matrix "// &
-                "reported without a history."
-            test_density_in_history = .false.
+        ! determine if the step of every entry holding one is found at its entry, while
+        ! a step differing from it by rounding and the step of the entry holding none
+        ! are not
+        do i = 1, n_entries, 2
+            if (density_qn%find_trial(steps(:, i)) /= i) then
+                write(stderr, *) "test_find_trial failed: Step not found at its "// &
+                    "history entry."
+                test_find_trial = .false.
+            end if
+        end do
+        if (density_qn%find_trial(steps(:, 1) * (1.0_rp + epsilon(1.0_rp))) /= 0) then
+            write(stderr, *) "test_find_trial failed: Step differing by rounding found."
+            test_find_trial = .false.
+        end if
+        if (density_qn%find_trial(steps(:, 2)) /= 0) then
+            write(stderr, *) "test_find_trial failed: Step of an entry holding "// &
+                "none found."
+            test_find_trial = .false.
         end if
 
-        ! determine if a density is found in a history holding it besides another one,
-        ! also when it differs by much less than numerical zero relative to its size,
-        ! but not when it differs by much more
-        allocate(density_qn%dm_list(n_ao, n_ao, n_particle, 2))
-        density_qn%dm_list(:, :, :, 1) = other
-        density_qn%dm_list(:, :, :, 2) = dm
-        if (.not. density_qn%density_in_history(dm)) then
-            write(stderr, *) "test_density_in_history failed: Density matrix held "// &
-                "in history not found."
-            test_density_in_history = .false.
-        end if
-        if (.not. density_qn%density_in_history(dm + 0.1_rp * numerical_zero)) then
-            write(stderr, *) "test_density_in_history failed: Density matrix "// &
-                "differing by much less than numerical zero not found."
-            test_density_in_history = .false.
-        end if
-        if (density_qn%density_in_history(dm + 10.0_rp * numerical_zero)) then
-            write(stderr, *) "test_density_in_history failed: Density matrix "// &
-                "differing by much more than numerical zero found."
-            test_density_in_history = .false.
+    end function test_find_trial
+
+    logical(c_bool) function test_difference_columns() bind(C)
+        !
+        ! this function tests the subroutine which returns the history columns of the
+        ! requested quantities, the flattened differences of the history entries from
+        ! the current point in their order
+        !
+        use otr_common_test_reference, only: n_particle
+
+        integer(ip), parameter :: n_hist = 3, n_list = 2
+
+        type(mock_orbital_basis_type), target :: basis
+        type(recording_density_qn_type) :: density_qn
+        real(rp) :: entries(n_hist, n_hist, n_particle, n_list, 4), &
+                    current(n_hist, n_hist, n_particle, 4), &
+                    expected(n_hist, n_hist, n_particle, n_list, 5)
+        real(rp), allocatable :: dm_cols(:, :), v_coulomb_cols(:, :), &
+                                 v_exchange_cols(:, :), v_nonlinear_cols(:, :), &
+                                 v_linear_cols(:, :)
+        integer(ip) :: k
+
+        ! assume tests pass
+        test_difference_columns = .true.
+
+        ! set up the density QN object for orbitals of every particle channel with a
+        ! random history and random current density matrix and potentials, and
+        ! independently form the differences of every quantity, the last of the linear
+        ! potential, the Coulomb minus the exact-exchange potential
+        call random_number(entries)
+        call random_number(current)
+        basis%n_particle = n_particle
+        density_qn%orbitals => basis
+        density_qn%n_hist = n_hist
+        density_qn%history = history_entries( &
+            entries(:, :, :, :, 1), entries(:, :, :, :, 2), entries(:, :, :, :, 3), &
+            entries(:, :, :, :, 4))
+        density_qn%dm_current = current(:, :, :, 1)
+        density_qn%v_coulomb = current(:, :, :, 2)
+        density_qn%v_exchange = current(:, :, :, 3)
+        density_qn%v_nonlinear = current(:, :, :, 4)
+        do k = 1, n_list
+            expected(:, :, :, k, :4) = entries(:, :, :, k, :) - current
+            expected(:, :, :, k, 5) = expected(:, :, :, k, 2) - expected(:, :, :, k, 3)
+        end do
+
+        ! call routine for every quantity and determine if the columns are the
+        ! flattened differences
+        call density_qn%difference_columns( &
+            dm=dm_cols, v_coulomb=v_coulomb_cols, v_exchange=v_exchange_cols, &
+            v_nonlinear=v_nonlinear_cols, v_linear=v_linear_cols)
+        call check_columns(dm_cols, 1_ip, "density matrix")
+        call check_columns(v_coulomb_cols, 2_ip, "Coulomb potential")
+        call check_columns(v_exchange_cols, 3_ip, "exact-exchange potential")
+        call check_columns(v_nonlinear_cols, 4_ip, "non-linear potential")
+        call check_columns(v_linear_cols, 5_ip, "linear potential")
+
+        ! call routine for the linear potential alone, as the ARH family does, and
+        ! determine if its columns are returned without the other quantities
+        deallocate(v_linear_cols)
+        call density_qn%difference_columns(v_linear=v_linear_cols)
+        call check_columns(v_linear_cols, 5_ip, "linear potential alone")
+
+    contains
+
+        subroutine check_columns(cols, i_quantity, quantity_name)
+            !
+            ! this subroutine checks the columns returned for a quantity against its
+            ! flattened differences
+            !
+            real(rp), intent(in), allocatable :: cols(:, :)
+            integer(ip), intent(in) :: i_quantity
+            character(len=*), intent(in) :: quantity_name
+
+            if (.not. allocated(cols)) then
+                write(stderr, *) "test_difference_columns failed: No columns "// &
+                    "returned for the "//quantity_name//"."
+                test_difference_columns = .false.
+            else if (any(shape(cols) /= [n_hist**2 * n_particle, n_list])) then
+                write(stderr, *) "test_difference_columns failed: Incorrect "// &
+                    "dimensions for the "//quantity_name//"."
+                test_difference_columns = .false.
+            else if (.not. is_at_most(norm2(cols - reshape( &
+                expected(:, :, :, :, i_quantity), [n_hist**2 * n_particle, n_list])), &
+                                      tol)) then
+                write(stderr, *) "test_difference_columns failed: Incorrect "// &
+                    "columns for the "//quantity_name//"."
+                test_difference_columns = .false.
+            end if
+
+        end subroutine check_columns
+
+    end function test_difference_columns
+
+    logical(c_bool) function test_history_channel_rows() bind(C)
+        !
+        ! this function tests the function which returns the rows every particle
+        ! channel occupies in a history column
+        !
+        use otr_common_test_reference, only: n_particle
+
+        integer(ip), parameter :: n_hist = 3
+
+        type(mock_orbital_basis_type), target :: basis
+        type(recording_density_qn_type) :: density_qn
+        integer(ip), allocatable :: rows(:, :)
+        integer(ip) :: j
+
+        ! assume tests pass
+        test_history_channel_rows = .true.
+
+        ! set up the density QN object for orbitals of every particle channel and a
+        ! history basis of its own dimension
+        basis%n_particle = n_particle
+        density_qn%orbitals => basis
+        density_qn%n_hist = n_hist
+
+        ! call routine and determine if every channel holds a full difference matrix
+        rows = density_qn%history_channel_rows()
+        if (any(shape(rows) /= [2_ip, n_particle])) then
+            write(stderr, *) "test_history_channel_rows failed: Incorrect dimensions."
+            test_history_channel_rows = .false.
+        else if (any(rows /= reshape( &
+            [((j - 1) * n_hist**2 + 1, j * n_hist**2, j=1, n_particle)], &
+            [2_ip, n_particle]))) then
+            write(stderr, *) "test_history_channel_rows failed: Incorrect rows."
+            test_history_channel_rows = .false.
         end if
 
-        ! determine if the comparison is relative to the size of the density, where the
-        ! densities are scaled after perturbing them so that the differences scale with
-        ! them instead of vanishing in their precision
-        density_qn%dm_list(:, :, :, 2) = scale * dm
-        if (.not. density_qn%density_in_history(scale * &
-                                                (dm + 0.1_rp * numerical_zero))) then
-            write(stderr, *) "test_density_in_history failed: Large density matrix "// &
-                "differing by much less than numerical zero relative to its size "// &
-                "not found."
-            test_density_in_history = .false.
-        end if
-        if (density_qn%density_in_history(scale * (dm + 10.0_rp * numerical_zero))) then
-            write(stderr, *) "test_density_in_history failed: Large density matrix "// &
-                "differing by much more than numerical zero relative to its size found."
-            test_density_in_history = .false.
-        end if
-
-        ! deallocate density QN object
-        deallocate(density_qn)
-
-    end function test_density_in_history
+    end function test_history_channel_rows
 
     logical(c_bool) function test_prepend() bind(C)
         !
-        ! this function tests the subroutine which prepends an array to a list of arrays
+        ! this function tests the subroutine which prepends an entry of a density
+        ! matrix and its potentials and, for a trial point, its step to a history,
+        ! which has to move the existing entries rather than copy them
         !
-        use otr_density_qn, only: prepend
+        use otr_density_qn, only: prepend, history_entry_type
 
-        real(rp), allocatable :: list(:, :, :, :)
-        real(rp) :: new_array(2, 1, 1), new_arrays(2, 1, 1, 2), expected(2, 1, 1, 3)
+        integer(ip), parameter :: n_entries = 3, n_param_entry = 2
+
+        type(history_entry_type), allocatable, target :: history(:)
+        real(rp) :: matrices(2, 2, 1, 4, n_entries), steps(n_param_entry, n_entries)
+        type(c_ptr) :: storage(5)
+        integer(ip) :: k
 
         ! assume tests pass
         test_prepend = .true.
 
-        ! allocate empty list and initialize random arrays to be prepended
-        allocate(list(2, 1, 1, 0))
-        call random_number(new_array)
-        call random_number(new_arrays)
+        ! prepend random entries to an empty history, the latest first, all but the
+        ! last with a step, as for trial points, and keep the storage of the first
+        ! entry before the last call
+        allocate(history(0))
+        call random_number(matrices)
+        call random_number(steps)
+        do k = 1, n_entries
+            if (k < n_entries) then
+                call prepend(history, matrices(:, :, :, 1, k), &
+                             matrices(:, :, :, 2, k), matrices(:, :, :, 3, k), &
+                             matrices(:, :, :, 4, k), steps(:, k))
+            else
+                storage = [c_loc(history(1)%dm), c_loc(history(1)%v_coulomb), &
+                           c_loc(history(1)%v_exchange), &
+                           c_loc(history(1)%v_nonlinear), c_loc(history(1)%step)]
+                call prepend(history, matrices(:, :, :, 1, k), &
+                             matrices(:, :, :, 2, k), matrices(:, :, :, 3, k), &
+                             matrices(:, :, :, 4, k))
+            end if
+        end do
 
-        ! prepend array to empty list and determine if dimensions and values of
-        ! resulting list match
-        call prepend(list, new_array)
-        if (size(list, 4) /= 1) then
-            write(stderr, *) "test_prepend failed: Incorrect list dimensions after "// &
-                "prepending to empty list."
+        ! determine if the history holds the entries in this order, with the steps of
+        ! the entries given one
+        if (size(history) /= n_entries) then
+            write(stderr, *) "test_prepend failed: Incorrect number of entries."
+            test_prepend = .false.
+            return
+        end if
+        do k = 1, n_entries
+            associate (point => history(n_entries + 1 - k))
+                if (.not. ( &
+                    all(is_close(point%dm, matrices(:, :, :, 1, k), 0.0_rp)) .and. &
+                    all(is_close(point%v_coulomb, matrices(:, :, :, 2, k), &
+                                 0.0_rp)) .and. &
+                    all(is_close(point%v_exchange, matrices(:, :, :, 3, k), &
+                                 0.0_rp)) .and. &
+                    all(is_close(point%v_nonlinear, matrices(:, :, :, 4, k), &
+                                 0.0_rp)))) then
+                    write(stderr, *) "test_prepend failed: Incorrect entries or order."
+                    test_prepend = .false.
+                end if
+                if (k == n_entries) then
+                    if (allocated(point%step)) then
+                        write(stderr, *) "test_prepend failed: Step held by an "// &
+                            "entry given none."
+                        test_prepend = .false.
+                    end if
+                else if (.not. allocated(point%step)) then
+                    write(stderr, *) "test_prepend failed: Step not held."
+                    test_prepend = .false.
+                else if (.not. all(is_close(point%step, steps(:, k), 0.0_rp))) then
+                    write(stderr, *) "test_prepend failed: Incorrect step."
+                    test_prepend = .false.
+                end if
+            end associate
+        end do
+
+        ! determine if the entry which was the first before the last call kept its
+        ! storage, so that it was moved rather than copied
+        if (.not. (c_associated(storage(1), c_loc(history(2)%dm)) .and. &
+                   c_associated(storage(2), c_loc(history(2)%v_coulomb)) .and. &
+                   c_associated(storage(3), c_loc(history(2)%v_exchange)) .and. &
+                   c_associated(storage(4), c_loc(history(2)%v_nonlinear)) .and. &
+                   c_associated(storage(5), c_loc(history(2)%step)))) then
+            write(stderr, *) "test_prepend failed: Existing entry copied rather "// &
+                "than moved."
             test_prepend = .false.
         end if
-        if (.not. is_at_most(norm2(list(:, :, :, 1) - new_array), tol)) then
-            write(stderr, *) "test_prepend failed: Incorrect list values after "// &
-                "prepending to empty list."
-            test_prepend = .false.
-        end if
-
-        ! initialize expected list after prepending two further arrays, the latest
-        ! first
-        expected(:, :, :, 1) = new_arrays(:, :, :, 2)
-        expected(:, :, :, 2) = new_arrays(:, :, :, 1)
-        expected(:, :, :, 3) = new_array
-
-        ! prepend two further arrays and determine if dimensions and values of
-        ! resulting list match, so that new arrays are added at the front while the
-        ! order of the existing arrays is retained
-        call prepend(list, new_arrays(:, :, :, 1))
-        call prepend(list, new_arrays(:, :, :, 2))
-        if (size(list, 4) /= 3) then
-            write(stderr, *) "test_prepend failed: Incorrect list dimensions after "// &
-                "prepending to non-empty list."
-            test_prepend = .false.
-        end if
-        if (.not. is_at_most(norm2(list - expected), tol)) then
-            write(stderr, *) "test_prepend failed: Incorrect list values after "// &
-                "prepending to non-empty list."
-            test_prepend = .false.
-        end if
-
-        ! deallocate list
-        deallocate(list)
 
     end function test_prepend
 

@@ -2718,9 +2718,11 @@ contains
         ! orbital rotation, reorthonormalizes them and returns the resulting density
         ! matrix
         !
+        use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan
         use otr_common, only: orbital_settings_type
         use otr_mo, only: rotate_mo_coeff, mo_channel_type
-        use opentrustregion_unit_tests, only: test_context_type, setup_settings
+        use opentrustregion_unit_tests, only: test_context_type, setup_settings, &
+                                              setup_error_logging
         use otr_mo_test_reference, only: n_mo, n_cases, case_n_particle, case_n_occ, &
                                          case_irreps, case_names
         use otr_common_test_reference, only: n_ao, n_occ_ref => n_occ, &
@@ -2814,6 +2816,24 @@ contains
                              tol)) then
             write(stderr, *) "test_rotate_mo_coeff failed: MO coefficients not "// &
                 "symmetrically reorthonormalized."
+            test_rotate_mo_coeff = .false.
+        end if
+
+        ! call routine with a rotation that is not finite and determine if it is
+        ! refused with an error message
+        call setup_error_logging(settings, context)
+        kappa(1) = ieee_value(1.0_rp, ieee_quiet_nan)
+        call rotate_mo_coeff(kappa, mo_coeff(:, :, :1), ao_overlap, mo_channels, &
+                             rot_mo_coeff(:, :, :1), rot_dm_ao(:, :, :1), settings, &
+                             error)
+        if (error /= 1) then
+            write(stderr, *) "test_rotate_mo_coeff failed: No error returned for a "// &
+                "rotation that is not finite."
+            test_rotate_mo_coeff = .false.
+        end if
+        if (len_trim(context%log_message) == 0) then
+            write(stderr, *) "test_rotate_mo_coeff failed: No error message "// &
+                "printed for a rotation that is not finite."
             test_rotate_mo_coeff = .false.
         end if
 
