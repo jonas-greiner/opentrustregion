@@ -1197,7 +1197,10 @@ contains
         !     (D + E C P^T)^-1 = D^-1 - D^-1 E (I + C P^T D^-1 E)^-1 C P^T D^-1
         !
         ! with E the expansion directions, P the projection directions and C the
-        ! coupling matrix
+        ! coupling matrix, applied in the eigenbasis of the static part; for the
+        ! diagonal approximation of the static part, D is its diagonal, whose
+        ! eigenbasis is the parameter basis itself, so that the inverse is that of the
+        ! approximate Hessian with the static part replaced by its diagonal
         !
         use opentrustregion_core, only: verbosity_error, level_shifted_divisors
 
@@ -1207,15 +1210,9 @@ contains
         integer(ip), intent(out) :: error
         real(rp), intent(in), optional :: level_shift
 
-        integer(ip) :: n_param, n_dirs, i, info
+        integer(ip) :: n_param, n_dirs, i
         real(rp) :: mu
-        character(len=300) :: msg
-        real(rp), allocatable :: rotated_x(:), divisors(:), scaled_x(:), &
-                                 weighted_projection(:, :), dirs_overlap(:, :), &
-                                 bracket_matrix(:, :), projected_x(:), bracket_rhs(:), &
-                                 bracket_solution(:), correction(:)
-        integer(ip), allocatable :: ipiv(:)
-        external :: dgemv, dgemm, dgesv
+        real(rp), allocatable :: rotated_x(:), divisors(:), scaled_x(:), correction(:)
 
         ! initialize error flag
         error = 0
@@ -1229,7 +1226,8 @@ contains
         if (present(level_shift)) mu = level_shift
 
         ! refresh the eigendecomposition if the static Hessian part has changed, which
-        ! discards the directions rotated into the previous eigenbasis
+        ! discards the directions rotated into the previous eigenbasis (none for the
+        ! diagonal approximation)
         if (self%orbitals%hess_eigen_stale .and. &
             allocated(self%rotated_expansion_dirs)) &
             deallocate(self%rotated_expansion_dirs, self%rotated_projection_dirs)
@@ -1252,72 +1250,105 @@ contains
         n_param = size(x)
         n_dirs = size(self%expansion_dirs, 2)
 
-        ! rotate both sets of directions into the same eigenbasis, once for every model
-        ! and eigendecomposition, and the projection directions only where they differ
-        ! from the expansion directions, as they do for standard ARH alone
-        if (.not. allocated(self%rotated_expansion_dirs)) then
-            allocate(self%rotated_expansion_dirs(n_param, n_dirs))
-            do i = 1, n_dirs
-                self%rotated_expansion_dirs(:, i) = &
-                    self%orbitals%rotate_to_hess_eigenbasis(self%expansion_dirs(:, i))
-            end do
-            if (all(self%projection_dirs == self%expansion_dirs)) then
-                self%rotated_projection_dirs = self%rotated_expansion_dirs
-            else
-                allocate(self%rotated_projection_dirs(n_param, n_dirs))
+        ! apply the low-rank correction with both sets of directions in the eigenbasis
+        ! of the static part: those of the diagonal approximation are used as they are,
+        ! without copying them, while those of the exact static part are rotated into
+        ! its eigenbasis once for every model and eigendecomposition, the projection
+        ! directions only where they differ from the expansion directions, as they do
+        ! for standard ARH alone
+        if (self%orbitals%settings%static_hess_eigen == "diagonal") then
+            call apply_correction(self%expansion_dirs, self%projection_dirs)
+        else
+            if (.not. allocated(self%rotated_expansion_dirs)) then
+                allocate(self%rotated_expansion_dirs(n_param, n_dirs))
                 do i = 1, n_dirs
-                    self%rotated_projection_dirs(:, i) = &
+                    self%rotated_expansion_dirs(:, i) = &
                         self%orbitals%rotate_to_hess_eigenbasis( &
-                            self%projection_dirs(:, i))
+                            self%expansion_dirs(:, i))
                 end do
+                if (all(self%projection_dirs == self%expansion_dirs)) then
+                    self%rotated_projection_dirs = self%rotated_expansion_dirs
+                else
+                    allocate(self%rotated_projection_dirs(n_param, n_dirs))
+                    do i = 1, n_dirs
+                        self%rotated_projection_dirs(:, i) = &
+                            self%orbitals%rotate_to_hess_eigenbasis( &
+                                self%projection_dirs(:, i))
+                    end do
+                end if
             end if
+            call apply_correction(self%rotated_expansion_dirs, &
+                                  self%rotated_projection_dirs)
         end if
+        if (error /= 0) return
 
-        ! projected_x = P^T D^-1 x
-        allocate(projected_x(n_dirs))
-        call dgemv("T", n_param, n_dirs, 1.0_rp, self%rotated_projection_dirs, &
-                   n_param, scaled_x, 1_ip, 0.0_rp, projected_x, 1_ip)
-
-        ! dirs_overlap = P^T D^-1 E
-        allocate(weighted_projection(n_param, n_dirs))
-        do i = 1, n_param
-            weighted_projection(i, :) = self%rotated_projection_dirs(i, :) / divisors(i)
-        end do
-        allocate(dirs_overlap(n_dirs, n_dirs))
-        call dgemm("T", "N", n_dirs, n_dirs, n_param, 1.0_rp, weighted_projection, &
-                   n_param, self%rotated_expansion_dirs, n_param, 0.0_rp, &
-                   dirs_overlap, n_dirs)
-        deallocate(weighted_projection)
-
-        ! solve (I + C * P^T D^-1 E) bracket_solution = C * projected_x
-        allocate(bracket_matrix(n_dirs, n_dirs))
-        call dgemm("N", "N", n_dirs, n_dirs, n_dirs, 1.0_rp, self%coupling_matrix, &
-                   n_dirs, dirs_overlap, n_dirs, 0.0_rp, bracket_matrix, n_dirs)
-        do i = 1, n_dirs
-            bracket_matrix(i, i) = bracket_matrix(i, i) + 1.0_rp
-        end do
-        allocate(bracket_rhs(n_dirs))
-        call dgemv("N", n_dirs, n_dirs, 1.0_rp, self%coupling_matrix, n_dirs, &
-                   projected_x, 1_ip, 0.0_rp, bracket_rhs, 1_ip)
-        allocate(bracket_solution(n_dirs), ipiv(n_dirs))
-        bracket_solution = bracket_rhs
-        call dgesv(n_dirs, 1_ip, bracket_matrix, n_dirs, ipiv, bracket_solution, &
-                   n_dirs, info)
-        if (info /= 0) then
-            write(msg, '(A, I0)') "Level-shifted approximate Hessian is singular: "// &
-                "Error in DGESV, info = ", info
-            call self%settings%log(msg, verbosity_error, .true.)
-            error = 1
-            call add_error_origin(error, self%error_origin, self%settings)
-            return
-        end if
-
-        ! correction = D^-1 E bracket_solution, result = D^-1 x - correction
-        allocate(correction(n_param))
-        call dgemv("N", n_param, n_dirs, 1.0_rp, self%rotated_expansion_dirs, n_param, &
-                   bracket_solution, 1_ip, 0.0_rp, correction, 1_ip)
-        correction = correction / divisors
+        ! result = D^-1 x - correction, rotated back out of the eigenbasis
         inv_hess_x = self%orbitals%rotate_from_hess_eigenbasis(scaled_x - correction)
+
+    contains
+
+        subroutine apply_correction(eig_expansion_dirs, eig_projection_dirs)
+            !
+            ! this subroutine computes the low-rank correction D^-1 E (I + C P^T D^-1
+            ! E)^-1 C P^T D^-1 x from the expansion and projection directions in the
+            ! eigenbasis of the static part
+            !
+            real(rp), intent(in) :: eig_expansion_dirs(:, :), eig_projection_dirs(:, :)
+
+            integer(ip) :: j, info
+            character(len=300) :: msg
+            real(rp), allocatable :: weighted_projection(:, :), dirs_overlap(:, :), &
+                                     bracket_matrix(:, :), projected_x(:), &
+                                     bracket_rhs(:), bracket_solution(:)
+            integer(ip), allocatable :: ipiv(:)
+            external :: dgemv, dgemm, dgesv
+
+            ! projected_x = P^T D^-1 x
+            allocate(projected_x(n_dirs))
+            call dgemv("T", n_param, n_dirs, 1.0_rp, eig_projection_dirs, n_param, &
+                       scaled_x, 1_ip, 0.0_rp, projected_x, 1_ip)
+
+            ! dirs_overlap = P^T D^-1 E
+            allocate(weighted_projection(n_param, n_dirs))
+            do j = 1, n_param
+                weighted_projection(j, :) = eig_projection_dirs(j, :) / divisors(j)
+            end do
+            allocate(dirs_overlap(n_dirs, n_dirs))
+            call dgemm("T", "N", n_dirs, n_dirs, n_param, 1.0_rp, weighted_projection, &
+                       n_param, eig_expansion_dirs, n_param, 0.0_rp, dirs_overlap, &
+                       n_dirs)
+            deallocate(weighted_projection)
+
+            ! solve (I + C * P^T D^-1 E) bracket_solution = C * projected_x
+            allocate(bracket_matrix(n_dirs, n_dirs))
+            call dgemm("N", "N", n_dirs, n_dirs, n_dirs, 1.0_rp, self%coupling_matrix, &
+                       n_dirs, dirs_overlap, n_dirs, 0.0_rp, bracket_matrix, n_dirs)
+            do j = 1, n_dirs
+                bracket_matrix(j, j) = bracket_matrix(j, j) + 1.0_rp
+            end do
+            allocate(bracket_rhs(n_dirs))
+            call dgemv("N", n_dirs, n_dirs, 1.0_rp, self%coupling_matrix, n_dirs, &
+                       projected_x, 1_ip, 0.0_rp, bracket_rhs, 1_ip)
+            allocate(bracket_solution(n_dirs), ipiv(n_dirs))
+            bracket_solution = bracket_rhs
+            call dgesv(n_dirs, 1_ip, bracket_matrix, n_dirs, ipiv, bracket_solution, &
+                       n_dirs, info)
+            if (info /= 0) then
+                write(msg, '(A, I0)') "Level-shifted approximate Hessian is "// &
+                    "singular: Error in DGESV, info = ", info
+                call self%settings%log(msg, verbosity_error, .true.)
+                error = 1
+                call add_error_origin(error, self%error_origin, self%settings)
+                return
+            end if
+
+            ! correction = D^-1 E bracket_solution
+            allocate(correction(n_param))
+            call dgemv("N", n_param, n_dirs, 1.0_rp, eig_expansion_dirs, n_param, &
+                       bracket_solution, 1_ip, 0.0_rp, correction, 1_ip)
+            correction = correction / divisors
+
+        end subroutine apply_correction
 
     end subroutine inv_hess_x_density_qn
 

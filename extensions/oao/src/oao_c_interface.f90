@@ -6,13 +6,13 @@
 
 module otr_oao_c_interface
 
-    use opentrustregion_core, only: ip, rp, obj_func_type, update_orbs_type
+    use opentrustregion_core, only: ip, rp, kw_len, obj_func_type, update_orbs_type
     use c_interface, only: c_ip, c_rp
     use otr_oao, only: standard_oao_factory_cs => oao_factory_cs, &
                        standard_oao_factory_os => oao_factory_os
     use, intrinsic :: iso_c_binding, only: &
         c_size_t, c_sizeof, c_bool, c_ptr, c_funptr, c_loc, c_f_pointer, &
-        c_f_procpointer, c_associated, c_null_funptr, c_null_ptr
+        c_f_procpointer, c_associated, c_char, c_null_funptr, c_null_ptr
 
     implicit none
 
@@ -21,6 +21,7 @@ module otr_oao_c_interface
         type(c_funptr) :: logger
         logical(c_bool) :: initialized
         integer(c_ip) :: verbose
+        character(kind=c_char) :: static_hess_eigen(kw_len + 1)
         type(c_ptr) :: context
     end type
 
@@ -193,7 +194,7 @@ contains
         ! this subroutine converts OAO settings from C to Fortran
         !
         use otr_oao, only: oao_settings_type, default_oao_settings
-        use c_interface, only: logger_f_wrapper
+        use c_interface, only: character_from_c, logger_f_wrapper
 
         type(oao_settings_type), intent(out) :: settings
         type(oao_settings_type_c), intent(in) :: settings_c
@@ -208,6 +209,9 @@ contains
 
             ! convert integers
             settings%verbose = int(settings_c%verbose, kind=ip)
+
+            ! convert characters
+            settings%static_hess_eigen = character_from_c(settings_c%static_hess_eigen)
         else
             ! C settings that were not initialized hold no values and are converted
             ! as the default settings
@@ -221,6 +225,7 @@ contains
         ! this subroutine converts OAO settings from Fortran to C
         !
         use otr_oao, only: oao_settings_type
+        use c_interface, only: character_to_c
 
         type(oao_settings_type_c), intent(out) :: settings_c
         type(oao_settings_type), intent(in) :: settings
@@ -230,6 +235,9 @@ contains
 
         ! convert integers
         settings_c%verbose = int(settings%verbose, kind=c_ip)
+
+        ! convert characters
+        settings_c%static_hess_eigen = character_to_c(settings%static_hess_eigen)
 
         ! the host context cannot be converted
         settings_c%context = c_null_ptr

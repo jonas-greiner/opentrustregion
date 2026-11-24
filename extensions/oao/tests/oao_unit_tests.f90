@@ -326,6 +326,20 @@ contains
             passed = .false.
         end if
 
+        ! call routine for the diagonal approximation of the static part, whose
+        ! eigenbasis is the OAO basis, and determine if the vector is returned unchanged
+        oao%settings%static_hess_eigen = "diagonal"
+        if (to_eigenbasis) then
+            rotated = oao%rotate_to_hess_eigenbasis(vector)
+        else
+            rotated = oao%rotate_from_hess_eigenbasis(vector)
+        end if
+        if (.not. is_at_most(norm2(rotated - vector), 0.0_rp)) then
+            write(stderr, *) test_name// &
+                " failed: Vector changed for the diagonal approximation."
+            passed = .false.
+        end if
+
     end function check_rotate_hess_eigenbasis_oao
 
     logical(c_bool) function test_oao_factory_cs() bind(C)
@@ -423,7 +437,7 @@ contains
                         "state not passed on."
                     test_oao_factory_cs = .false.
                 end if
-                if (.not. (oao%settings == settings%orbital_settings_type)) then
+                if (.not. (oao%settings == settings%orbital_basis_settings_type)) then
                     write(stderr, *) "test_oao_factory_cs failed: Settings not "// &
                         "passed on."
                     test_oao_factory_cs = .false.
@@ -539,7 +553,7 @@ contains
                         "state not passed on."
                     test_oao_factory_os = .false.
                 end if
-                if (.not. (oao%settings == settings%orbital_settings_type)) then
+                if (.not. (oao%settings == settings%orbital_basis_settings_type)) then
                     write(stderr, *) "test_oao_factory_os failed: Settings not "// &
                         "passed on."
                     test_oao_factory_os = .false.
@@ -635,16 +649,18 @@ contains
             dm_ao(:, :, i) = generate_random_density_matrix(n_ao, n_occ(i))
         end do
 
-        ! create objects for either shell, for no settings and without a density matrix
-        ! evaluating function, which prints a warning at the verbosity of warnings,
-        ! each of which has to be an OAO object
-        ! set up for the density matrix of the caller with the settings and the density
-        ! matrix evaluating function and to wire the solver settings, which own it,
-        ! with the record of the state
+        ! create objects for either shell, the open shell with the diagonal
+        ! approximation of the static Hessian part, for no settings and without a
+        ! density matrix evaluating function, which prints a warning at the verbosity
+        ! of warnings, each of which has to be an OAO object set up for the density
+        ! matrix of the caller with the settings and the density matrix evaluating
+        ! function and to wire the solver settings, which own it, with the record of
+        ! the state
         do i_case = 1, size(case_names)
             allocate(solver_settings)
             n_particle = merge(2_ip, 1_ip, i_case == 2)
             call setup_settings(settings, context)
+            if (i_case == 2) settings%static_hess_eigen = "diagonal"
             if (i_case == 4) settings%verbose = verbosity_warning
             expected_settings = settings
             if (i_case == 3) expected_settings = default_oao_settings
@@ -779,7 +795,8 @@ contains
                         test_oao_factory_common = .false.
                     end if
                     if (.not. ( &
-                        oao%settings == expected_settings%orbital_settings_type .and. &
+                        oao%settings == &
+                        expected_settings%orbital_basis_settings_type .and. &
                         same_logger_and_context(oao%settings, expected_settings))) then
                         write(stderr, *) "test_oao_factory_common failed: Settings "// &
                             "not stored "//trim(case_names(i_case))//"."
@@ -891,7 +908,7 @@ contains
     logical(c_bool) function test_oao_sanity_check() bind(C)
         !
         ! this function tests the subroutine which performs a sanity check for the
-        ! dimensions of orbitals parameterized in the OAO basis
+        ! dimensions of orbitals parameterized in the OAO basis and for its settings
         !
         use otr_oao, only: oao_settings_type, oao_sanity_check
         use opentrustregion_unit_tests, only: test_context_type, setup_error_logging
@@ -961,6 +978,24 @@ contains
                 end if
             end if
         end do
+
+        ! call routine for valid dimensions with an unknown option of the
+        ! eigendecomposition of the static part of the Hessian and determine if it is
+        ! rejected with an error message
+        call setup_error_logging(settings, context)
+        settings%static_hess_eigen = "unknown"
+        call oao_sanity_check(settings, [3_ip, 3_ip, 1_ip], [3_ip, 3_ip], 1_ip, 3_ip, &
+                              error)
+        if (error /= 1) then
+            write(stderr, *) "test_oao_sanity_check failed: No error returned for "// &
+                "an unknown static Hessian part eigendecomposition option."
+            test_oao_sanity_check = .false.
+        end if
+        if (context%log_message == "") then
+            write(stderr, *) "test_oao_sanity_check failed: No error message "// &
+                "printed for an unknown static Hessian part eigendecomposition option."
+            test_oao_sanity_check = .false.
+        end if
 
     end function test_oao_sanity_check
 
@@ -2107,7 +2142,8 @@ contains
     logical(c_bool) function test_refresh_hess_eigen_oao() bind(C)
         !
         ! this function tests the subroutine that diagonalizes the static part of the
-        ! Hessian and caches the result if the static part has changed
+        ! Hessian and caches the result if the static part has changed, which the
+        ! diagonal approximation of the static part never needs
         !
         use otr_oao, only: oao_type
         use opentrustregion_unit_tests, only: test_context_type, setup_settings, &
@@ -2203,6 +2239,23 @@ contains
             test_refresh_hess_eigen_oao = .false.
         end if
 
+        ! mark the eigendecomposition stale for the diagonal approximation of the
+        ! static part and determine if it is left as it is
+        oao%settings%static_hess_eigen = "diagonal"
+        oao%fock_vv = fock_vv
+        oao%hess_eigen_stale = .true.
+        call oao%refresh_hess_eigen(error)
+        if (error /= 0) then
+            write(stderr, *) "test_refresh_hess_eigen_oao failed: Produced error "// &
+                "for the diagonal approximation."
+            test_refresh_hess_eigen_oao = .false.
+        end if
+        if (.not. is_at_most(norm2(oao%hess_eigvals - expected_eigvals), tol)) then
+            write(stderr, *) "test_refresh_hess_eigen_oao failed: "// &
+                "Eigendecomposition computed for the diagonal approximation."
+            test_refresh_hess_eigen_oao = .false.
+        end if
+
     end function test_refresh_hess_eigen_oao
 
     logical(c_bool) function test_rotate_to_hess_eigenbasis_oao() bind(C)
@@ -2226,8 +2279,9 @@ contains
     logical(c_bool) function test_get_hess_eigval_pairs_oao() bind(C)
         !
         ! this function tests the function that returns the pairwise sums of the cached
-        ! static Hessian part eigenvalues; the closed-shell and open-shell cases apply
-        ! different scaling factors
+        ! static Hessian part eigenvalues, or the Hessian diagonal for its diagonal
+        ! approximation; the closed-shell and open-shell cases apply different scaling
+        ! factors
         !
         use otr_oao, only: oao_type
         use otr_common_test_reference, only: n_ao, n_particle_ref => n_particle, &
@@ -2266,12 +2320,25 @@ contains
             deallocate(eigvals)
         end do
 
+        ! call routine for the diagonal approximation of the static part with a random
+        ! Hessian diagonal and determine if it is returned
+        oao%settings%static_hess_eigen = "diagonal"
+        allocate(oao%h_diag(oao%n_param))
+        call random_number(oao%h_diag)
+        eigval_pairs = oao%get_hess_eigval_pairs()
+        if (.not. is_at_most(norm2(eigval_pairs - oao%h_diag), 0.0_rp)) then
+            write(stderr, *) "test_get_hess_eigval_pairs_oao failed: Hessian "// &
+                "diagonal not returned for the diagonal approximation."
+            test_get_hess_eigval_pairs_oao = .false.
+        end if
+
     end function test_get_hess_eigval_pairs_oao
 
     logical(c_bool) function test_get_extra_trial_vectors_oao() bind(C)
         !
         ! this function tests the subroutine which returns curvature-informed extra
-        ! trial vectors, for the closed-shell and the open-shell case
+        ! trial vectors, for the closed-shell and the open-shell case and for the
+        ! diagonal approximation of the static Hessian part
         !
         use otr_oao, only: oao_type
         use opentrustregion_unit_tests, only: test_context_type, setup_settings, &
@@ -2397,6 +2464,53 @@ contains
             end if
             deallocate(eigvals, eigvecs, dm_oao, trial_vectors, unit_vector, expected)
         end do
+
+        ! set up the OAO object for the diagonal approximation of the static part
+        ! without an eigendecomposition, Fock matrix blocks or an idempotent density
+        ! matrix, whose diagonal assigns the first and the third OAO to the occupied
+        ! space, so that the most negative Hessian diagonal element, at the redundant
+        ! pair (1, 3) at packed index 2, is excluded and the pairs (1, 2) and (2, 3) at
+        ! indices 1 and 3 remain, while the trailing slot stays empty
+        oao%settings%static_hess_eigen = "diagonal"
+        oao%n_particle = 1
+        oao%n_param = n_ao * (n_ao - 1) / 2
+        deallocate(oao%hess_eigvecs, oao%hess_eigvals, oao%fock_oo, oao%fock_vv, &
+                   oao%dm_oao)
+        oao%hess_eigen_stale = .true.
+        allocate(oao%dm_oao(n_ao, n_ao, 1))
+        call random_number(oao%dm_oao)
+        oao%dm_oao(1, 1, 1) = 0.9_rp
+        oao%dm_oao(2, 2, 1) = 0.2_rp
+        oao%dm_oao(3, 3, 1) = 0.6_rp
+        oao%h_diag = [-1.0_rp, -3.0_rp, -0.5_rp]
+        ref_idx = [1_ip, 3_ip]
+
+        ! call routine and determine if the unit vectors at the expected packed
+        ! indices, ordered by increasing Hessian diagonal element, are returned and the
+        ! trailing slot vanishes
+        allocate(trial_vectors(oao%n_param, size(ref_idx) + 1), &
+                 unit_vector(oao%n_param))
+        call oao%get_extra_trial_vectors(trial_vectors, error, level_context(oao, 1_ip))
+        if (error /= 0) then
+            write(stderr, *) "test_get_extra_trial_vectors_oao failed: Produced "// &
+                "error for the diagonal approximation."
+            test_get_extra_trial_vectors_oao = .false.
+        end if
+        do i = 1, size(ref_idx, kind=ip)
+            unit_vector = 0.0_rp
+            unit_vector(ref_idx(i)) = 1.0_rp
+            if (.not. is_at_most(norm2(trial_vectors(:, i) - unit_vector), tol)) then
+                write(stderr, *) "test_get_extra_trial_vectors_oao failed: "// &
+                    "Incorrect extra trial vector for the diagonal approximation."
+                test_get_extra_trial_vectors_oao = .false.
+            end if
+        end do
+        if (.not. is_at_most(norm2(trial_vectors(:, size(ref_idx) + 1)), tol)) then
+            write(stderr, *) "test_get_extra_trial_vectors_oao failed: Slot "// &
+                "without a negative Hessian diagonal element does not vanish for "// &
+                "the diagonal approximation."
+            test_get_extra_trial_vectors_oao = .false.
+        end if
 
     end function test_get_extra_trial_vectors_oao
 

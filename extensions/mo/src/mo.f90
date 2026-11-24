@@ -9,15 +9,15 @@ module otr_mo
     use opentrustregion_core, only: rp, ip, settings_type, obj_func_type, &
                                     update_orbs_type, hess_x_type, solver_state_type, &
                                     add_error_origin
-    use otr_common, only: orbital_settings_type, orbital_basis_type, channel_rows, &
-                          evaluate_dm_cs_type, evaluate_dm_os_type, &
-                          extension_solver_settings_type, invoke_evaluate_dm_cs, &
-                          invoke_evaluate_dm_os, invoke_get_response_cs, &
-                          invoke_get_response_os, max_orbital_rotation
+    use otr_common, only: &
+        orbital_basis_settings_type, orbital_basis_type, channel_rows, &
+        check_static_hess_eigen, evaluate_dm_cs_type, evaluate_dm_os_type, &
+        extension_solver_settings_type, invoke_evaluate_dm_cs, invoke_evaluate_dm_os, &
+        invoke_get_response_cs, invoke_get_response_os, max_orbital_rotation
 
     implicit none
 
-    type, extends(orbital_settings_type) :: mo_settings_type
+    type, extends(orbital_basis_settings_type) :: mo_settings_type
     end type
 
     type(mo_settings_type), parameter :: default_mo_settings = mo_settings_type()
@@ -229,7 +229,7 @@ contains
                 update_orbs=.true., obj_func=.true., hess_x=.true., precond=.true., &
                 precond_pd=.true., get_extra_trial_vectors=.true.)
             object%error_origin = error_mo
-            object%settings = local_settings%orbital_settings_type
+            object%settings = local_settings%orbital_basis_settings_type
             object%evaluate_dm_cs => evaluate_dm_cs
             object%evaluate_dm_os => evaluate_dm_os
 
@@ -296,11 +296,11 @@ contains
         ! parameterized in the MO basis, given the shapes of the MO coefficients (with
         ! the particle channels along the last dimension) and of the AO overlap matrix,
         ! the number of particle channels of the factory and, if given, the irreps of
-        ! the MOs of every particle channel
+        ! the MOs of every particle channel, and the settings
         !
         use opentrustregion_core, only: verbosity_error
 
-        class(orbital_settings_type), intent(in) :: settings
+        type(mo_settings_type), intent(inout) :: settings
         integer(ip), intent(in) :: mo_coeff_shape(3), ao_overlap_shape(2), n_occ(:), &
                                    n_particle, n_ao, n_mo
         integer(ip), intent(out) :: error
@@ -386,6 +386,10 @@ contains
             error = 1
             return
         end if
+
+        ! convert the option of the eigendecomposition of the static part of the
+        ! Hessian to lowercase and check it
+        call check_static_hess_eigen(settings, error)
 
     end subroutine mo_sanity_check
 
@@ -701,7 +705,8 @@ contains
         ! Hessian in the MO basis, if the static part has changed since it was last
         ! computed, by diagonalizing, per irrep, the occupied-occupied and
         ! virtual-virtual blocks of the Fock matrix of every particle channel, whose
-        ! eigenvectors diagonalize the static part
+        ! eigenvectors diagonalize the static part; the diagonal approximation of the
+        ! static part needs no eigendecomposition, since its eigenbasis is the MO basis
         !
         class(mo_type), intent(inout) :: self
         integer(ip), intent(out) :: error
@@ -711,8 +716,10 @@ contains
         ! initialize error flag
         error = 0
 
-        ! nothing to do if the cached eigendecomposition is up to date
-        if (.not. self%hess_eigen_stale) return
+        ! nothing to do for the diagonal approximation or if the cached
+        ! eigendecomposition is up to date
+        if (self%settings%static_hess_eigen == "diagonal" .or. &
+            .not. self%hess_eigen_stale) return
 
         do i = 1, self%n_particle
             associate (channel => self%mo_channels(i))
@@ -750,7 +757,8 @@ contains
         !
         ! this function rotates a parameter vector in the MO basis into the eigenbasis
         ! of the cached static Hessian part by rotating the occupied-virtual block of
-        ! every particle channel as U_o^T X U_v
+        ! every particle channel as U_o^T X U_v and returns it unchanged for the
+        ! diagonal approximation of the static part, whose eigenbasis is the MO basis
         !
         class(mo_type), intent(in) :: self
         real(rp), intent(in) :: vector(:)
@@ -759,6 +767,12 @@ contains
         integer(ip) :: n_occ, n_virt, i, rows(2, self%n_particle)
         real(rp), allocatable :: ov_block(:, :), temp(:, :)
         external :: dgemm
+
+        ! the diagonal approximation is diagonal in the MO basis
+        if (self%settings%static_hess_eigen == "diagonal") then
+            rotated = vector
+            return
+        end if
 
         ! rows of every particle channel in the parameter vector
         rows = mo_param_rows(self%mo_channels)
@@ -787,7 +801,9 @@ contains
         !
         ! this function rotates a parameter vector in the MO basis out of the
         ! eigenbasis of the cached static Hessian part by rotating the occupied-virtual
-        ! block of every particle channel as U_o X U_v^T
+        ! block of every particle channel as U_o X U_v^T and returns it unchanged for
+        ! the diagonal approximation of the static part, whose eigenbasis is the MO
+        ! basis
         !
         class(mo_type), intent(in) :: self
         real(rp), intent(in) :: vector(:)
@@ -796,6 +812,12 @@ contains
         integer(ip) :: n_occ, n_virt, i, rows(2, self%n_particle)
         real(rp), allocatable :: ov_block(:, :), temp(:, :)
         external :: dgemm
+
+        ! the diagonal approximation is diagonal in the MO basis
+        if (self%settings%static_hess_eigen == "diagonal") then
+            rotated = vector
+            return
+        end if
 
         ! rows of every particle channel in the parameter vector
         rows = mo_param_rows(self%mo_channels)
@@ -824,7 +846,8 @@ contains
         !
         ! this function returns the eigenvalues of the cached static Hessian part in
         ! the MO basis, the scaled differences of virtual and occupied Fock matrix
-        ! block eigenvalues of the same irrep, packed in the same order as h_diag
+        ! block eigenvalues of the same irrep, packed in the same order as h_diag, or
+        ! h_diag itself for the diagonal approximation of the static part
         !
         class(mo_type), intent(in) :: self
         real(rp), allocatable :: eigval_pairs(:)
@@ -832,6 +855,12 @@ contains
         integer(ip) :: i, j, k, rows(2, self%n_particle)
         real(rp) :: shell_scale
         real(rp), allocatable :: eigval_diff(:, :)
+
+        ! the diagonal approximation is its own eigenvalues
+        if (self%settings%static_hess_eigen == "diagonal") then
+            eigval_pairs = self%h_diag
+            return
+        end if
 
         ! set scaling factor for closed- and open-shell systems
         shell_scale = merge(4.0_rp, 2.0_rp, self%n_particle == 1)

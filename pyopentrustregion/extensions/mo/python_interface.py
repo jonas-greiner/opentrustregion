@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import operator
 import numpy as np
-from ctypes import POINTER, byref, c_bool, c_void_p, Structure
+from ctypes import POINTER, byref, c_bool, c_char, c_void_p, Structure
 from typing import TYPE_CHECKING
 from pyopentrustregion.python_interface import (
     check_struct_sizes,
+    kw_len,
     lib,
     c_int,
     c_real,
@@ -48,6 +49,7 @@ class MOSettingsC(Structure):
         ("logger", c_void_p),
         ("initialized", c_bool),
         ("verbose", c_int),
+        ("static_hess_eigen", c_char * (kw_len + 1)),
         ("context", c_void_p),
     ]
 

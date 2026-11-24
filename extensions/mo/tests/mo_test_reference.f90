@@ -9,7 +9,7 @@ module otr_mo_test_reference
     use opentrustregion_core, only: ip, kw_len
     use c_interface, only: c_ip, c_rp
     use otr_mo, only: mo_settings_type, mo_settings_uninitialized_warning_msg
-    use otr_common_test_reference, only: n_particle, n_occ, ref_orbital_settings
+    use otr_common_test_reference, only: n_particle, n_occ, ref_orbital_basis_settings
     use, intrinsic :: iso_c_binding, only: c_bool, c_char, c_intptr_t, c_null_char, &
                                            c_null_funptr, c_null_ptr, c_associated, &
                                            c_int8_t, c_sizeof
@@ -56,7 +56,7 @@ module otr_mo_test_reference
 
     ! reference MO settings, those shared by the orbital bases
     type(mo_settings_type), parameter :: ref_mo_settings = &
-        mo_settings_type(orbital_settings_type=ref_orbital_settings)
+        mo_settings_type(orbital_basis_settings_type=ref_orbital_basis_settings)
 
     ! warning the C factory prints for MO settings that were not initialized, as a
     ! null-terminated string for the C integration tests
@@ -109,6 +109,7 @@ contains
         ! function and the host context are set to distinct addresses
         !
         use otr_mo_c_interface, only: mo_settings_type_c
+        use test_reference, only: ref_character_to_c
 
         type(mo_settings_type_c), intent(inout) :: values_out
 
@@ -119,6 +120,10 @@ contains
         ! set logical and integer
         values_out%initialized = .true.
         values_out%verbose = int(ref_mo_settings%verbose, kind=c_ip)
+
+        ! set keyword
+        values_out%static_hess_eigen = &
+            ref_character_to_c(ref_mo_settings%static_hess_eigen)
 
     end subroutine get_reference_mo_values
 
@@ -155,6 +160,8 @@ contains
             field_value = merge(1.0_c_rp, 0.0_c_rp, values%initialized)
         case ("verbose")
             field_value = values%verbose
+        case ("static_hess_eigen")
+            keyword_c = values%static_hess_eigen
         end select
 
     end subroutine reference_mo_field
@@ -185,7 +192,7 @@ contains
 
         type(mo_settings_type), intent(in) :: lhs, rhs
 
-        equal_mo = lhs%orbital_settings_type == rhs%orbital_settings_type
+        equal_mo = lhs%orbital_basis_settings_type == rhs%orbital_basis_settings_type
 
     end function equal_mo
 
@@ -207,11 +214,14 @@ contains
         ! under test
         !
         use otr_mo_c_interface, only: mo_settings_type_c
+        use test_reference, only: ref_character_from_c
 
         type(mo_settings_type_c), intent(in) :: lhs_c
         type(mo_settings_type), intent(in) :: rhs
 
-        equal_mo_c = lhs_c%initialized .and. lhs_c%verbose == rhs%verbose
+        equal_mo_c = &
+            lhs_c%initialized .and. lhs_c%verbose == rhs%verbose .and. &
+            ref_character_from_c(lhs_c%static_hess_eigen) == trim(rhs%static_hess_eigen)
 
     end function equal_mo_c
 

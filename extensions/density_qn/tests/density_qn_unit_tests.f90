@@ -2967,9 +2967,10 @@ contains
             !
             ! this function performs the exact-inverse check of the density QN Woodbury
             ! preconditioner for one orbital basis and the current shell with random
-            ! expansion and projection directions and a random coupling matrix, and for
-            ! a stale model on an empty history, which has to be rebuilt without
-            ! low-rank part before it is inverted
+            ! expansion and projection directions and a random coupling matrix, for the
+            ! diagonal approximation of the static part and for a stale model on an
+            ! empty history, which has to be rebuilt without low-rank part before it is
+            ! inverted
             !
             use otr_mo_test_reference, only: n_mo
             use otr_common_test_reference, only: n_ao, n_occ, shell_names
@@ -3121,6 +3122,31 @@ contains
                     "the "//case_name//" case."
                 passed = .false.
             end if
+
+            ! switch the orbital basis to the diagonal approximation of the static
+            ! part, a random Hessian diagonal bounded away from zero, and determine if
+            ! the directions are used without rotating them
+            density_qn%orbitals%settings%static_hess_eigen = "diagonal"
+            deallocate(density_qn%rotated_expansion_dirs, &
+                       density_qn%rotated_projection_dirs)
+            call random_number(e_i)
+            density_qn%orbitals%h_diag = 1.0_rp + e_i
+            hess = matmul(density_qn%expansion_dirs, matmul( &
+                density_qn%coupling_matrix, transpose(density_qn%projection_dirs)))
+            do i = 1, n_param
+                hess(i, i) = hess(i, i) + density_qn%orbitals%h_diag(i)
+            end do
+            call check_inv_hess_x_density_qn(hess, dirs(:, 2 * n_dirs + 1), mu, &
+                                             "diagonal-approximation "//case_name, &
+                                             passed)
+            if (allocated(density_qn%rotated_expansion_dirs) .or. &
+                allocated(density_qn%rotated_projection_dirs)) then
+                write(stderr, *) "test_inv_hess_x_density_qn failed: Directions "// &
+                    "rotated for the diagonal approximation for the "//case_name// &
+                    " case."
+                passed = .false.
+            end if
+            density_qn%orbitals%settings%static_hess_eigen = "exact"
 
             ! mark the model stale on an empty history and determine if it is rebuilt
             ! before it is inverted, which discards the low-rank part and leaves the

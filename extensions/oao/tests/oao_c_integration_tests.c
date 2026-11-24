@@ -91,6 +91,8 @@ bool test_oao_settings_layout(void) {
     ok &= check_settings_field(lookup, (uintptr_t)s.logger, "logger", test_name);
     ok &= check_settings_field(lookup, s.initialized, "initialized", test_name);
     ok &= check_settings_field(lookup, s.verbose, "verbose", test_name);
+    ok &= check_settings_keyword(lookup, s.static_hess_eigen, "static_hess_eigen",
+                                 test_name);
     ok &= check_settings_field(lookup, (uintptr_t)s.context, "context", test_name);
   }
 

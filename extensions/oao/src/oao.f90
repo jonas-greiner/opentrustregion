@@ -9,15 +9,15 @@ module otr_oao
     use opentrustregion_core, only: rp, ip, settings_type, obj_func_type, &
                                     update_orbs_type, hess_x_type, solver_state_type, &
                                     add_error_origin
-    use otr_common, only: orbital_settings_type, orbital_basis_type, &
-                          evaluate_dm_cs_type, evaluate_dm_os_type, &
-                          extension_solver_settings_type, invoke_evaluate_dm_cs, &
-                          invoke_evaluate_dm_os, invoke_get_response_cs, &
-                          invoke_get_response_os, max_orbital_rotation
+    use otr_common, only: &
+        orbital_basis_settings_type, orbital_basis_type, check_static_hess_eigen, &
+        evaluate_dm_cs_type, evaluate_dm_os_type, extension_solver_settings_type, &
+        invoke_evaluate_dm_cs, invoke_evaluate_dm_os, invoke_get_response_cs, &
+        invoke_get_response_os, max_orbital_rotation
 
     implicit none
 
-    type, extends(orbital_settings_type) :: oao_settings_type
+    type, extends(orbital_basis_settings_type) :: oao_settings_type
     end type
 
     type(oao_settings_type), parameter :: default_oao_settings = oao_settings_type()
@@ -194,7 +194,7 @@ contains
                 update_orbs=.true., obj_func=.true., hess_x=.true., precond=.true., &
                 precond_pd=.true., project=.true., get_extra_trial_vectors=.true.)
             object%error_origin = error_oao
-            object%settings = local_settings%orbital_settings_type
+            object%settings = local_settings%orbital_basis_settings_type
             object%evaluate_dm_cs => evaluate_dm_cs
             object%evaluate_dm_os => evaluate_dm_os
 
@@ -240,7 +240,7 @@ contains
         !
         use opentrustregion_core, only: verbosity_error
 
-        class(orbital_settings_type), intent(in) :: settings
+        type(oao_settings_type), intent(inout) :: settings
         integer(ip), intent(in) :: dm_ao_shape(3), ao_overlap_shape(2), n_particle, n_ao
         integer(ip), intent(out) :: error
 
@@ -275,6 +275,10 @@ contains
             error = 1
             return
         end if
+
+        ! convert the option of the eigendecomposition of the static part of the
+        ! Hessian to lowercase and check it
+        call check_static_hess_eigen(settings, error)
 
     end subroutine oao_sanity_check
 
@@ -639,7 +643,8 @@ contains
         ! between the (idempotent) density matrix and its complement, its eigenspaces
         ! coincide with the occupied and virtual subspaces even though
         ! occupied-occupied and virtual-virtual parts of the Fock matrix are not
-        ! individually diagonal in the OAO basis
+        ! individually diagonal in the OAO basis; the diagonal approximation of the
+        ! static part needs no eigendecomposition, since its eigenbasis is the OAO basis
         !
         use opentrustregion_core, only: verbosity_error
 
@@ -656,8 +661,10 @@ contains
         ! initialize error flag
         error = 0
 
-        ! keep the cached eigendecomposition if the static part has not changed
-        if (.not. self%hess_eigen_stale) return
+        ! nothing to do for the diagonal approximation or if the cached
+        ! eigendecomposition is up to date
+        if (self%settings%static_hess_eigen == "diagonal" .or. &
+            .not. self%hess_eigen_stale) return
 
         ! number of AOs and particles
         n_ao = self%n_ao
@@ -709,7 +716,9 @@ contains
     function rotate_to_hess_eigenbasis_oao(self, vector) result(rotated)
         !
         ! this function rotates a packed antisymmetric orbital-rotation vector into the
-        ! eigenbasis of the cached static Hessian part, one particle channel at a time
+        ! eigenbasis of the cached static Hessian part, one particle channel at a time,
+        ! and returns it unchanged for the diagonal approximation of the static part,
+        ! whose eigenbasis is the OAO basis
         !
         class(oao_type), intent(in) :: self
         real(rp), intent(in) :: vector(:)
@@ -718,6 +727,12 @@ contains
         integer(ip) :: n_ao, n_particle, i
         real(rp), allocatable :: full(:, :, :), rotated_full(:, :, :), temp(:, :)
         external :: dgemm
+
+        ! the diagonal approximation is diagonal in the OAO basis
+        if (self%settings%static_hess_eigen == "diagonal") then
+            rotated = vector
+            return
+        end if
 
         ! number of AOs and particles
         n_ao = self%n_ao
@@ -747,7 +762,8 @@ contains
         !
         ! this function rotates a packed antisymmetric orbital-rotation vector out of
         ! the eigenbasis of the cached static Hessian part, one particle channel at a
-        ! time
+        ! time, and returns it unchanged for the diagonal approximation of the static
+        ! part, whose eigenbasis is the OAO basis
         !
         class(oao_type), intent(in) :: self
         real(rp), intent(in) :: vector(:)
@@ -756,6 +772,12 @@ contains
         integer(ip) :: n_ao, n_particle, i
         real(rp), allocatable :: full(:, :, :), rotated_full(:, :, :), temp(:, :)
         external :: dgemm
+
+        ! the diagonal approximation is diagonal in the OAO basis
+        if (self%settings%static_hess_eigen == "diagonal") then
+            rotated = vector
+            return
+        end if
 
         ! number of AOs and particles
         n_ao = self%n_ao
@@ -784,12 +806,19 @@ contains
     function get_hess_eigval_pairs_oao(self) result(eigval_pairs)
         !
         ! this function returns the pairwise sums of the cached static-Hessian-part
-        ! eigenvalues, packed in the same order as h_diag
+        ! eigenvalues, packed in the same order as h_diag, or h_diag itself for the
+        ! diagonal approximation of the static part
         !
         class(oao_type), intent(in) :: self
         real(rp), allocatable :: eigval_pairs(:)
 
         integer(ip) :: n_ao, n_particle, i, j, k, idx
+
+        ! the diagonal approximation is its own eigenvalues
+        if (self%settings%static_hess_eigen == "diagonal") then
+            eigval_pairs = self%h_diag
+            return
+        end if
 
         ! number of AOs and particles
         n_ao = self%n_ao
@@ -846,17 +875,29 @@ contains
 
         ! determine which eigenvectors span the occupied space; the eigenspaces of the
         ! static Hessian part coincide with the occupied and virtual subspaces, so the
-        ! density matrix expectation value of each eigenvector is either one or zero
-        allocate(is_occupied(n_ao, n_particle), dm_eigvecs(n_ao, n_ao))
-        do k = 1, n_particle
-            call dgemm("N", "N", n_ao, n_ao, n_ao, 1.0_rp, self%dm_oao(:, :, k), n_ao, &
-                       self%hess_eigvecs(:, :, k), n_ao, 0.0_rp, dm_eigvecs, n_ao)
-            do i = 1, n_ao
-                is_occupied(i, k) = ddot(n_ao, self%hess_eigvecs(:, i, k), 1_ip, &
-                                         dm_eigvecs(:, i), 1_ip) > 0.5_rp
+        ! density matrix expectation value of each eigenvector is either one or zero,
+        ! while the eigenvectors of the diagonal approximation, the OAOs, are assigned
+        ! to the subspace their density matrix expectation value is closer to
+        allocate(is_occupied(n_ao, n_particle))
+        if (self%settings%static_hess_eigen == "diagonal") then
+            do k = 1, n_particle
+                do i = 1, n_ao
+                    is_occupied(i, k) = self%dm_oao(i, i, k) > 0.5_rp
+                end do
             end do
-        end do
-        deallocate(dm_eigvecs)
+        else
+            allocate(dm_eigvecs(n_ao, n_ao))
+            do k = 1, n_particle
+                call dgemm("N", "N", n_ao, n_ao, n_ao, 1.0_rp, self%dm_oao(:, :, k), &
+                           n_ao, self%hess_eigvecs(:, :, k), n_ao, 0.0_rp, dm_eigvecs, &
+                           n_ao)
+                do i = 1, n_ao
+                    is_occupied(i, k) = ddot(n_ao, self%hess_eigvecs(:, i, k), 1_ip, &
+                                             dm_eigvecs(:, i), 1_ip) > 0.5_rp
+                end do
+            end do
+            deallocate(dm_eigvecs)
+        end if
 
         ! get pairwise sums of eigenvalues and exclude the redundant pairs, which are
         ! the ones whose two eigenvectors lie in the same subspace

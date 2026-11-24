@@ -21,6 +21,7 @@ typedef struct {
   logger_fp logger;
   c_bool initialized;
   c_int verbose;
+  char static_hess_eigen[OTR_KW_LEN + 1];
   void *context;
 } oao_settings_type;
 

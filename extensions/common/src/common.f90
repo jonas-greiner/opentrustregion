@@ -10,14 +10,27 @@ module otr_common
         rp, ip, settings_type, solver_settings_type, stability_settings_type, &
         solver_state_type, update_orbs_type, obj_func_type, hess_x_type, precond_type, &
         precond_pd_type, project_type, get_extra_trial_vectors_type, conv_check_type, &
-        logger_type, add_error_origin
+        logger_type, add_error_origin, kw_len
 
     implicit none
 
-    ! settings shared by the extensions parameterizing the orbitals in an orbital
-    ! basis, which the orbital objects hold
+    ! settings shared by the extensions parameterizing the orbitals in an orbital basis
     type, extends(settings_type) :: orbital_settings_type
     end type
+
+    ! settings of the orbital bases, which the orbital objects hold: the
+    ! eigendecomposition of the static part of the Hessian, on which the
+    ! preconditioners, the extra trial vectors and the inverse of the approximate
+    ! Hessian of density QN are built, is either the exact one ("exact") or that of its
+    ! diagonal approximation ("diagonal"), the parameter basis with the diagonal of the
+    ! Hessian as eigenvalues, which products with the density and Fock matrices give
+    type, extends(orbital_settings_type) :: orbital_basis_settings_type
+        character(len=kw_len) :: static_hess_eigen = "exact"
+    end type
+
+    ! options of the eigendecomposition of the static part of the Hessian
+    character(len=kw_len), parameter :: static_hess_eigens(2) = &
+        [character(len=kw_len) :: "exact", "diagonal"]
 
     ! callback functions and host context a factory found at one level of the solver
     ! settings before it wired its own, to which the callback functions it wired
@@ -221,7 +234,7 @@ module otr_common
     ! eigendecomposition of the static part of the Hessian with the preconditioners and
     ! extra trial vectors built from it
     type, abstract, extends(extension_type) :: orbital_basis_type
-        type(orbital_settings_type) :: settings
+        type(orbital_basis_settings_type) :: settings
         integer(ip) :: n_ao, n_particle
         real(rp) :: energy
         real(rp), pointer, contiguous :: dm_ao(:, :, :) => null()
@@ -1300,6 +1313,34 @@ contains
 
     end subroutine check_evaluate_dm_orbital_basis
 
+    subroutine check_static_hess_eigen(settings, error)
+        !
+        ! this subroutine converts the option of the eigendecomposition of the static
+        ! part of the Hessian of the settings of an orbital basis to lowercase and
+        ! returns an error with a message if it is unknown
+        !
+        use opentrustregion_core, only: verbosity_error, string_to_lowercase
+
+        class(orbital_basis_settings_type), intent(inout) :: settings
+        integer(ip), intent(out) :: error
+
+        ! initialize error flag
+        error = 0
+
+        ! convert string to lowercase
+        settings%static_hess_eigen = string_to_lowercase(settings%static_hess_eigen)
+
+        ! check for character option
+        if (.not. any(settings%static_hess_eigen == static_hess_eigens)) then
+            call settings%log("Static Hessian part eigendecomposition option "// &
+                              "unknown. Possible values are ""exact"" (exact "// &
+                              "eigendecomposition) and ""diagonal"" (that of its "// &
+                              "diagonal approximation).", verbosity_error, .true.)
+            error = 1
+        end if
+
+    end subroutine check_static_hess_eigen
+
     subroutine refresh_response_orbital_basis(self, error)
         !
         ! this subroutine rebuilds the response callbacks at the currently stored
@@ -1334,8 +1375,9 @@ contains
     subroutine precond_orbital_basis(self, residual, mu, precond_residual, error, &
                                      context)
         !
-        ! this subroutine applies a level-shifted preconditioner based on the exact
-        ! eigendecomposition of the static part of the Hessian of the orbital basis
+        ! this subroutine applies a level-shifted preconditioner based on the static
+        ! part of the Hessian of the orbital basis, inverted in its eigenbasis or
+        ! approximated by its diagonal, whose eigenbasis is the parameter basis
         !
         use opentrustregion_core, only: level_shifted_divisors
 
@@ -1373,8 +1415,8 @@ contains
                                         context)
         !
         ! this subroutine applies the positive-definite preconditioner based on the
-        ! exact eigendecomposition of the static part of the Hessian of the orbital
-        ! basis
+        ! static part of the Hessian of the orbital basis, inverted in its eigenbasis
+        ! or approximated by its diagonal, whose eigenbasis is the parameter basis
         !
         class(orbital_basis_type), intent(inout) :: self
         real(rp), intent(in), target :: residual(:)

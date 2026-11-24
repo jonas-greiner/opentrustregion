@@ -3455,6 +3455,56 @@ contains
 
     end function test_check_evaluate_dm_orbital_basis
 
+    logical(c_bool) function test_check_static_hess_eigen() bind(C)
+        !
+        ! this function tests the subroutine which converts the option of the
+        ! eigendecomposition of the static part of the Hessian of the settings of an
+        ! orbital basis to lowercase and returns an error with a message if it is
+        ! unknown
+        !
+        use otr_common, only: orbital_basis_settings_type, check_static_hess_eigen
+        use opentrustregion_unit_tests, only: test_context_type, setup_error_logging
+
+        type(orbital_basis_settings_type) :: settings
+        type(test_context_type), target :: log_context
+        integer(ip) :: error
+
+        ! assume tests pass
+        test_check_static_hess_eigen = .true.
+
+        ! check a known option in uppercase, which has to be accepted without an error
+        ! message and converted to lowercase
+        call setup_error_logging(settings, log_context)
+        settings%static_hess_eigen = "DIAGONAL"
+        call check_static_hess_eigen(settings, error)
+        if (error /= 0 .or. log_context%log_message /= "") then
+            write(stderr, *) "test_check_static_hess_eigen failed: Known option "// &
+                "refused."
+            test_check_static_hess_eigen = .false.
+        end if
+        if (settings%static_hess_eigen /= "diagonal") then
+            write(stderr, *) "test_check_static_hess_eigen failed: Option not "// &
+                "converted to lowercase."
+            test_check_static_hess_eigen = .false.
+        end if
+
+        ! check an unknown option, which has to be refused with an error and an error
+        ! message
+        settings%static_hess_eigen = "unknown"
+        call check_static_hess_eigen(settings, error)
+        if (error /= 1) then
+            write(stderr, *) "test_check_static_hess_eigen failed: No error "// &
+                "returned for an unknown option."
+            test_check_static_hess_eigen = .false.
+        end if
+        if (log_context%log_message == "") then
+            write(stderr, *) "test_check_static_hess_eigen failed: No error "// &
+                "message printed for an unknown option."
+            test_check_static_hess_eigen = .false.
+        end if
+
+    end function test_check_static_hess_eigen
+
     logical(c_bool) function test_refresh_response_orbital_basis() bind(C)
         !
         ! this function tests the subroutine which rebuilds the response callbacks at

@@ -8,7 +8,8 @@ module otr_common_test_reference
 
     use opentrustregion_core, only: ip, rp, stderr
     use c_interface, only: c_ip, c_rp
-    use otr_common, only: orbital_settings_type, evaluate_dm_missing_warning_msg
+    use otr_common, only: orbital_settings_type, orbital_basis_settings_type, &
+                          evaluate_dm_missing_warning_msg
     use test_reference, only: same_callbacks, is_close
     use, intrinsic :: iso_c_binding, only: c_ptr, c_funptr, c_f_procpointer, &
                                            c_associated, c_null_funptr, c_char, &
@@ -27,6 +28,12 @@ module otr_common_test_reference
     ! context differing from its default
     type(orbital_settings_type), parameter :: ref_orbital_settings = &
         orbital_settings_type(logger=null(), verbose=3)
+
+    ! reference values of the settings of the orbital bases, every field but the
+    ! logging function and the host context differing from its default
+    type(orbital_basis_settings_type), parameter :: ref_orbital_basis_settings = &
+        orbital_basis_settings_type(orbital_settings_type=ref_orbital_settings, &
+                                    static_hess_eigen="diagonal")
 
     ! names of the closed-shell and the open-shell case, indexed by the number of
     ! particle channels, for the failure messages of tests covering both
@@ -54,6 +61,7 @@ module otr_common_test_reference
 
     interface operator(==)
         module procedure equal_orbital
+        module procedure equal_orbital_basis
     end interface
 
     ! the comparison of the callback functions of settings and callback bundles,
@@ -778,6 +786,19 @@ contains
         equal_orbital = lhs%verbose == rhs%verbose
 
     end function equal_orbital
+
+    logical function equal_orbital_basis(lhs, rhs)
+        !
+        ! this function overloads the comparison operator to compare the settings of
+        ! the orbital bases
+        !
+        type(orbital_basis_settings_type), intent(in) :: lhs, rhs
+
+        equal_orbital_basis = &
+            lhs%orbital_settings_type == rhs%orbital_settings_type .and. &
+            lhs%static_hess_eigen == rhs%static_hess_eigen
+
+    end function equal_orbital_basis
 
     logical function same_host_record_callbacks(host, expected)
         !

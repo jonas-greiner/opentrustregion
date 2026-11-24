@@ -574,6 +574,22 @@ contains
                     trim(case_names(i_case))//" case."
                 passed = .false.
             end if
+
+            ! call routine for the diagonal approximation of the static part, whose
+            ! eigenbasis is the MO basis, and determine if the vector is returned
+            ! unchanged
+            mo%settings%static_hess_eigen = "diagonal"
+            if (to_eigenbasis) then
+                rotated = mo%rotate_to_hess_eigenbasis(x)
+            else
+                rotated = mo%rotate_from_hess_eigenbasis(x)
+            end if
+            if (.not. is_at_most(norm2(rotated - x), 0.0_rp)) then
+                write(stderr, *) test_name//" failed: Vector changed for the "// &
+                    "diagonal approximation for the "//trim(case_names(i_case))// &
+                    " case."
+                passed = .false.
+            end if
             deallocate(x, mo)
         end do
 
@@ -695,7 +711,7 @@ contains
                         "state not passed on."
                     test_mo_factory_cs = .false.
                 end if
-                if (.not. (mo%settings == settings%orbital_settings_type)) then
+                if (.not. (mo%settings == settings%orbital_basis_settings_type)) then
                     write(stderr, *) "test_mo_factory_cs failed: Settings not "// &
                         "passed on."
                     test_mo_factory_cs = .false.
@@ -827,7 +843,7 @@ contains
                         "state not passed on."
                     test_mo_factory_os = .false.
                 end if
-                if (.not. (mo%settings == settings%orbital_settings_type)) then
+                if (.not. (mo%settings == settings%orbital_basis_settings_type)) then
                     write(stderr, *) "test_mo_factory_os failed: Settings not "// &
                         "passed on."
                     test_mo_factory_os = .false.
@@ -915,18 +931,19 @@ contains
         mo_coeff = generate_random_mo_coeff(ao_overlap, n_mo, n_particle_ref)
 
         ! create objects for the closed shell without irreps, for the open shell with
-        ! the irreps of the symmetric open-shell occupation case, for no settings and
-        ! without a density matrix evaluating function, which prints a warning at the
-        ! verbosity of warnings, each of which
-        ! has to be an MO object set up for the MO coefficients of the caller and the
-        ! irreps of their MOs with the settings and the density matrix evaluating
-        ! function and to wire the solver settings, which own it, with the record of
-        ! the state
+        ! the irreps of the symmetric open-shell occupation case and the diagonal
+        ! approximation of the static Hessian part, for no settings and without a
+        ! density matrix evaluating function, which prints a warning at the verbosity
+        ! of warnings, each of which has to be an MO object set up for the MO
+        ! coefficients of the caller and the irreps of their MOs with the settings and
+        ! the density matrix evaluating function and to wire the solver settings, which
+        ! own it, with the record of the state
         i_sym = findloc(case_names, "open-shell with symmetry", dim=1, kind=ip)
         do i_case = 1, size(case_names_factory)
             allocate(solver_settings)
             n_particle = merge(2_ip, 1_ip, i_case == 2)
             call setup_settings(settings, context)
+            if (i_case == 2) settings%static_hess_eigen = "diagonal"
             if (i_case == 4) settings%verbose = verbosity_warning
             expected_settings = settings
             if (i_case == 3) expected_settings = default_mo_settings
@@ -1094,7 +1111,8 @@ contains
                         test_mo_factory_common = .false.
                     end if
                     if (.not. ( &
-                        mo%settings == expected_settings%orbital_settings_type .and. &
+                        mo%settings == &
+                        expected_settings%orbital_basis_settings_type .and. &
                         same_logger_and_context(mo%settings, expected_settings))) then
                         write(stderr, *) "test_mo_factory_common failed: Settings "// &
                             "not stored "//trim(case_names_factory(i_case))//"."
@@ -1221,11 +1239,10 @@ contains
     logical(c_bool) function test_mo_sanity_check() bind(C)
         !
         ! this function tests the subroutine which performs a sanity check for the
-        ! dimensions of orbitals parameterized in the MO basis and of the irreps of
-        ! their MOs
+        ! dimensions of orbitals parameterized in the MO basis, of the irreps of their
+        ! MOs and of its settings
         !
-        use otr_common, only: orbital_settings_type
-        use otr_mo, only: mo_sanity_check
+        use otr_mo, only: mo_settings_type, mo_sanity_check
         use opentrustregion_unit_tests, only: setup_error_logging, test_context_type
 
         type :: mo_sanity_case_type
@@ -1294,7 +1311,7 @@ contains
                 "missing occupied-virtual rotations")]
 
         type(mo_sanity_case_type) :: c
-        type(orbital_settings_type) :: settings
+        type(mo_settings_type) :: settings
         type(test_context_type), target :: context
         integer(ip) :: i_case, error
 
@@ -1344,6 +1361,17 @@ contains
         if (.not. check_irreps_case([4_ip], reshape([0_ip, 1_ip, 0_ip], [3, 1]), &
                                     .false., "irreps for more occupied orbitals "// &
                                     "than MOs")) test_mo_sanity_check = .false.
+
+        ! call routine for valid dimensions with an unknown option of the
+        ! eigendecomposition of the static part of the Hessian and determine if it is
+        ! rejected
+        call setup_error_logging(settings, context)
+        settings%static_hess_eigen = "unknown"
+        call mo_sanity_check(settings, [4_ip, 3_ip, 1_ip], [4_ip, 4_ip], [1_ip], 1_ip, &
+                             4_ip, 3_ip, error)
+        if (.not. check_result( &
+            .false., "an unknown static Hessian part eigendecomposition option")) &
+            test_mo_sanity_check = .false.
 
     contains
 
@@ -2380,7 +2408,7 @@ contains
         ! this function tests the subroutine which refreshes the eigendecomposition of
         ! the static part of the Hessian in the MO basis, which diagonalizes the
         ! occupied-occupied and virtual-virtual blocks of the Fock matrix per irrep, if
-        ! it is stale
+        ! it is stale, which the diagonal approximation of the static part never needs
         !
         use otr_common_unit_tests, only: diagonal_matrix
         use otr_mo, only: mo_type
@@ -2523,6 +2551,25 @@ contains
                     "Eigendecomposition not replaced for the "//case_name//" case."
                 test_refresh_hess_eigen_mo = .false.
             end if
+
+            ! mark the eigendecomposition stale for the diagonal approximation of the
+            ! static part and determine if it is left as it is
+            mo%settings%static_hess_eigen = "diagonal"
+            mo%mo_channels(1)%fock_oo = 2.0_rp * mo%mo_channels(1)%fock_oo
+            mo%hess_eigen_stale = .true.
+            call mo%refresh_hess_eigen(error)
+            if (error /= 0) then
+                write(stderr, *) "test_refresh_hess_eigen_mo failed: Produced "// &
+                    "error for the diagonal approximation for the "//case_name//" case."
+                test_refresh_hess_eigen_mo = .false.
+            end if
+            if (.not. is_at_most(norm2(mo%mo_channels(1)%occ_eigvals - &
+                                       2.0_rp * eigvals_before), tol)) then
+                write(stderr, *) "test_refresh_hess_eigen_mo failed: "// &
+                    "Eigendecomposition computed for the diagonal approximation "// &
+                    "for the "//case_name//" case."
+                test_refresh_hess_eigen_mo = .false.
+            end if
             deallocate(mo)
         end do
 
@@ -2579,20 +2626,22 @@ contains
     logical(c_bool) function test_get_hess_eigval_pairs_mo() bind(C)
         !
         ! this function tests the function which returns the eigenvalues of the static
-        ! part of the Hessian for the MO basis
+        ! part of the Hessian for the MO basis, or the Hessian diagonal for its
+        ! diagonal approximation
         !
         use otr_mo, only: mo_type
         use otr_mo_test_reference, only: n_cases, case_n_particle, case_n_occ, &
                                          case_irreps, case_names
 
         type(mo_type), allocatable, target :: mo
+        real(rp), allocatable :: h_diag(:)
         integer(ip) :: i_case
 
         ! assume tests pass
         test_get_hess_eigval_pairs_mo = .true.
 
         ! loop over every occupation case: differences of virtual and occupied
-        ! eigenvalues
+        ! eigenvalues, and a random Hessian diagonal for the diagonal approximation
         do i_case = 1, n_cases
             call setup_minimal_mo_object( &
                 mo, case_n_occ(:case_n_particle(i_case), i_case), &
@@ -2605,7 +2654,18 @@ contains
                     " case."
                 test_get_hess_eigval_pairs_mo = .false.
             end if
-            deallocate(mo)
+            mo%settings%static_hess_eigen = "diagonal"
+            allocate(h_diag(mo%n_param))
+            call random_number(h_diag)
+            mo%h_diag = h_diag
+            if (.not. is_at_most(norm2(mo%get_hess_eigval_pairs() - h_diag), 0.0_rp)) &
+                then
+                write(stderr, *) "test_get_hess_eigval_pairs_mo failed: Hessian "// &
+                    "diagonal not returned for the diagonal approximation for the "// &
+                    trim(case_names(i_case))//" case."
+                test_get_hess_eigval_pairs_mo = .false.
+            end if
+            deallocate(mo, h_diag)
         end do
 
     end function test_get_hess_eigval_pairs_mo
