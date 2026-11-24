@@ -76,13 +76,14 @@ module otr_density_qn
     end interface
 
     ! point of the history in the history basis: the density matrix and the Coulomb,
-    ! exact-exchange and non-linear potentials evaluated at it and, for a trial point
-    ! the objective function added since the orbitals last moved, the step leading to
-    ! it, kept as separate allocatable arrays, so that the history moves its entries
-    ! rather than copying them
+    ! exact-exchange and non-linear potentials evaluated at it, as the triangles of
+    ! the symmetric matrices of every particle channel, and, for a trial point the
+    ! objective function added since the orbitals last moved, the step leading to it,
+    ! kept as separate allocatable arrays, so that the history moves its entries rather
+    ! than copying them
     type :: history_entry_type
-        real(rp), allocatable :: dm(:, :, :), v_coulomb(:, :, :), v_exchange(:, :, :), &
-                                 v_nonlinear(:, :, :), step(:)
+        real(rp), allocatable :: dm(:, :), v_coulomb(:, :), v_exchange(:, :), &
+                                 v_nonlinear(:, :), step(:)
     end type
 
     ! density QN object, holding the approximate Hessian model built from the history
@@ -90,7 +91,8 @@ module otr_density_qn
     ! density QN needs are type-bound procedures of the types extending it for the MO
     ! and the OAO basis, which point to the quantities of the object holding the
     ! orbitals that these operations need; the history is kept in a fixed orthonormal
-    ! basis of the orbital space, the history basis, of dimension n_hist
+    ! basis of the orbital space, the history basis, of dimension n_hist, and holds
+    ! the current point, like the history entries, as the triangles of its matrices
     type, abstract, extends(extension_type) :: density_qn_type
         type(density_qn_settings_type) :: settings
         logical :: evaluation_stale = .true., model_stale = .false., &
@@ -98,11 +100,11 @@ module otr_density_qn
         integer(ip) :: n_hist
         class(orbital_basis_type), pointer :: orbitals => null()
         real(rp), allocatable :: &
-            dm_current(:, :, :), v_coulomb(:, :, :), v_exchange(:, :, :), &
-            v_nonlinear(:, :, :), a_sym(:, :), a_sym_nonlinear(:, :), a_inv(:, :), &
-            a_inv_comb(:, :), linear_potential_dirs(:, :), &
-            nonlinear_potential_dirs(:, :), dm_dirs(:, :), dm_dirs_nonlinear(:, :), &
-            expansion_dirs(:, :), projection_dirs(:, :), coupling_matrix(:, :), &
+            dm_current(:, :), v_coulomb(:, :), v_exchange(:, :), v_nonlinear(:, :), &
+            a_sym(:, :), a_sym_nonlinear(:, :), a_inv(:, :), a_inv_comb(:, :), &
+            linear_potential_dirs(:, :), nonlinear_potential_dirs(:, :), &
+            dm_dirs(:, :), dm_dirs_nonlinear(:, :), expansion_dirs(:, :), &
+            projection_dirs(:, :), coupling_matrix(:, :), &
             rotated_expansion_dirs(:, :), rotated_projection_dirs(:, :)
         type(history_entry_type), allocatable :: history(:)
         real(rp) :: step_norm_ratio = 1.0_rp
@@ -174,8 +176,7 @@ module otr_density_qn
             import :: density_qn_type, rp
 
             class(density_qn_type), intent(in) :: self
-            real(rp), intent(in), contiguous, target :: cols(:, :)
-            real(rp), intent(in) :: partition(:, :, :)
+            real(rp), intent(in) :: cols(:, :), partition(:, :, :)
             real(rp), intent(out), allocatable :: packed(:, :)
         end subroutine pack_differences_density_qn_type
 
@@ -636,9 +637,10 @@ contains
         ! add the point to the history unless it is the current point or there already
         if (.not. allocated(self%history) .or. .not. sum(abs(kappa)) > 0.0_rp) return
         if (self%find_trial(kappa) /= 0) return
-        call prepend(self%history, rot_dm_hist, self%to_history_basis(v_coulomb_ao), &
-                     self%to_history_basis(v_exchange_ao), &
-                     self%to_history_basis(v_nonlinear_ao), kappa)
+        call prepend(self%history, symm_to_triangle(rot_dm_hist), &
+                     symm_to_triangle(self%to_history_basis(v_coulomb_ao)), &
+                     symm_to_triangle(self%to_history_basis(v_exchange_ao)), &
+                     symm_to_triangle(self%to_history_basis(v_nonlinear_ao)), kappa)
         self%model_stale = .true.
 
     end function obj_func_density_qn
@@ -710,7 +712,7 @@ contains
                 end do
                 self%current_in_history = i_entry /= 0
             end if
-            self%dm_current = self%history_dm()
+            self%dm_current = symm_to_triangle(self%history_dm())
 
             ! get energy, Fock matrix, Coulomb and exact-exchange potentials, and
             ! non-linear potential
@@ -748,9 +750,10 @@ contains
                 self%v_exchange = self%history(i_entry)%v_exchange
                 self%v_nonlinear = self%history(i_entry)%v_nonlinear
             else
-                self%v_coulomb = self%to_history_basis(v_coulomb_ao)
-                self%v_exchange = self%to_history_basis(v_exchange_ao)
-                self%v_nonlinear = self%to_history_basis(v_nonlinear_ao)
+                self%v_coulomb = symm_to_triangle(self%to_history_basis(v_coulomb_ao))
+                self%v_exchange = symm_to_triangle(self%to_history_basis(v_exchange_ao))
+                self%v_nonlinear = &
+                    symm_to_triangle(self%to_history_basis(v_nonlinear_ao))
             end if
             deallocate(v_coulomb_ao, v_exchange_ao, v_nonlinear_ao)
 
@@ -1619,43 +1622,42 @@ contains
 
     subroutine pack_differences_density_qn_mo(self, cols, partition, packed)
         !
-        ! this subroutine expresses history columns, the flattened difference matrices
-        ! in the history basis of every particle channel, as packed columns, their
-        ! parameters, for the MO basis the same-irrep entries of their occupied-virtual
-        ! blocks between the current MOs in the history basis (the partition), which
-        ! take two products with the occupied MOs, rather than a transformation of
-        ! every difference matrix as a whole
+        ! this subroutine expresses history columns, the triangles of the difference
+        ! matrices in the history basis of every particle channel, as packed columns,
+        ! their parameters, for the MO basis the same-irrep entries of their
+        ! occupied-virtual blocks between the current MOs in the history basis (the
+        ! partition), which take two products with the occupied MOs, rather than a
+        ! transformation of every difference matrix as a whole
         !
         use otr_mo, only: pack_ov
 
         class(density_qn_mo_type), intent(in) :: self
-        real(rp), intent(in), contiguous, target :: cols(:, :)
+        real(rp), intent(in) :: cols(:, :)
         real(rp), intent(in) :: partition(:, :, :)
         real(rp), intent(out), allocatable :: packed(:, :)
 
         integer(ip) :: n_hist, n_occ, n_virt, i, k
         integer(ip), allocatable :: history_rows(:, :), packed_rows(:, :)
-        real(rp), allocatable :: occ_diff(:, :), ov_block(:, :)
-        real(rp), pointer, contiguous :: diff(:, :)
+        real(rp), allocatable :: diff(:, :), occ_diff(:, :), ov_block(:, :)
         external :: dgemm
 
         ! dimension of the history basis
         n_hist = self%n_hist
 
         ! pack the occupied-virtual block between the MOs of every particle channel of
-        ! every difference matrix, a view of the rows of the channel in the column; a
-        ! channel without occupied orbitals has an empty block, for which BLAS still
-        ! needs a leading dimension of at least one
+        ! every difference matrix, filled from the triangle of the channel in the
+        ! column; a channel without occupied orbitals has an empty block, for which
+        ! BLAS still needs a leading dimension of at least one
         history_rows = self%history_channel_rows()
         packed_rows = self%packed_channel_rows()
-        allocate(packed(self%orbitals%n_param, size(cols, 2)))
+        allocate(packed(self%orbitals%n_param, size(cols, 2)), diff(n_hist, n_hist))
         do i = 1, self%orbitals%n_particle
             n_occ = self%mo_channels(i)%n_occ
             n_virt = n_hist - n_occ
             allocate(occ_diff(n_occ, n_hist), ov_block(n_occ, n_virt))
             do k = 1, size(cols, 2, kind=ip)
-                diff(1:n_hist, 1:n_hist) => &
-                    cols(history_rows(1, i):history_rows(2, i), k)
+                call triangle_to_symm(cols(history_rows(1, i):history_rows(2, i), k), &
+                                      diff)
                 call dgemm("T", "N", n_occ, n_hist, n_hist, 1.0_rp, &
                            partition(:, :, i), n_hist, diff, n_hist, 0.0_rp, occ_diff, &
                            max(1_ip, n_occ))
@@ -1672,9 +1674,9 @@ contains
 
     subroutine pack_differences_density_qn_oao(self, cols, partition, packed)
         !
-        ! this subroutine expresses history columns, the flattened difference matrices
-        ! in the history basis of every particle channel, as packed columns, their
-        ! parameters, for the OAO basis the packed antisymmetric projections
+        ! this subroutine expresses history columns, the triangles of the difference
+        ! matrices in the history basis of every particle channel, as packed columns,
+        ! their parameters, for the OAO basis the packed antisymmetric projections
         ! D M (I - D) - (I - D) M D onto the occupied-virtual and virtual-occupied
         ! subspace of the current density matrix D (the partition), which only take
         ! products with it
@@ -1682,21 +1684,27 @@ contains
         use otr_oao, only: project_asymm, pack_asymm
 
         class(density_qn_oao_type), intent(in) :: self
-        real(rp), intent(in), contiguous, target :: cols(:, :)
+        real(rp), intent(in) :: cols(:, :)
         real(rp), intent(in) :: partition(:, :, :)
         real(rp), intent(out), allocatable :: packed(:, :)
 
-        integer(ip) :: n_ao, k
-        real(rp), pointer, contiguous :: diff(:, :, :)
+        integer(ip) :: n_ao, i, k
+        integer(ip), allocatable :: history_rows(:, :)
+        real(rp), allocatable :: diff(:, :, :)
 
         ! number of AOs
         n_ao = self%n_hist
 
-        ! project and pack every difference matrix, a view of its column as a matrix of
-        ! every particle channel
-        allocate(packed(self%orbitals%n_param, size(cols, 2)))
+        ! project and pack every difference matrix, filled from the triangles of every
+        ! particle channel in its column
+        history_rows = self%history_channel_rows()
+        allocate(packed(self%orbitals%n_param, size(cols, 2)), &
+                 diff(n_ao, n_ao, self%orbitals%n_particle))
         do k = 1, size(cols, 2, kind=ip)
-            diff(1:n_ao, 1:n_ao, 1:self%orbitals%n_particle) => cols(:, k)
+            do i = 1, self%orbitals%n_particle
+                call triangle_to_symm(cols(history_rows(1, i):history_rows(2, i), k), &
+                                      diff(:, :, i))
+            end do
             packed(:, k) = pack_asymm(project_asymm(diff, partition), &
                                       self%orbitals%n_param)
         end do
@@ -2811,24 +2819,25 @@ contains
                                   v_linear)
         !
         ! this subroutine returns the history columns of the requested quantities, the
-        ! flattened differences of the history entries from the current point, the
-        ! newest first, of the density matrix, the Coulomb, exact-exchange and
+        ! triangles of the differences of the history entries from the current point,
+        ! the newest first, of the density matrix, the Coulomb, exact-exchange and
         ! non-linear potentials and the linear potential, the Coulomb minus the
-        ! exact-exchange potential; every difference is written into its column directly
+        ! exact-exchange potential; every difference is written into its column
+        ! directly
         !
         class(density_qn_type), intent(in) :: self
         real(rp), intent(out), allocatable, target, optional :: &
             dm(:, :), v_coulomb(:, :), v_exchange(:, :), v_nonlinear(:, :), &
             v_linear(:, :)
 
-        integer(ip) :: n_hist, n_particle, n_rows, n_list, i
-        real(rp), pointer, contiguous :: col(:, :, :)
+        integer(ip) :: n_tri, n_particle, n_rows, n_list, i
+        real(rp), pointer, contiguous :: col(:, :)
 
-        ! dimensions of the history basis, number of particle channels, and number of
-        ! rows and columns
-        n_hist = self%n_hist
+        ! size of the triangle of a matrix in the history basis, number of particle
+        ! channels, and number of rows and columns
+        n_tri = self%n_hist * (self%n_hist + 1) / 2
         n_particle = self%orbitals%n_particle
-        n_rows = n_hist**2 * n_particle
+        n_rows = n_tri * n_particle
         n_list = size(self%history, kind=ip)
 
         ! allocate the requested columns
@@ -2838,28 +2847,28 @@ contains
         if (present(v_nonlinear)) allocate(v_nonlinear(n_rows, n_list))
         if (present(v_linear)) allocate(v_linear(n_rows, n_list))
 
-        ! write every difference into its column through a view of the column as a
-        ! matrix of every particle channel
+        ! write every difference into its column through a view of the column as the
+        ! triangles of every particle channel
         do i = 1, n_list
             associate (point => self%history(i))
                 if (present(dm)) then
-                    col(1:n_hist, 1:n_hist, 1:n_particle) => dm(:, i)
+                    col(1:n_tri, 1:n_particle) => dm(:, i)
                     col = point%dm - self%dm_current
                 end if
                 if (present(v_coulomb)) then
-                    col(1:n_hist, 1:n_hist, 1:n_particle) => v_coulomb(:, i)
+                    col(1:n_tri, 1:n_particle) => v_coulomb(:, i)
                     col = point%v_coulomb - self%v_coulomb
                 end if
                 if (present(v_exchange)) then
-                    col(1:n_hist, 1:n_hist, 1:n_particle) => v_exchange(:, i)
+                    col(1:n_tri, 1:n_particle) => v_exchange(:, i)
                     col = point%v_exchange - self%v_exchange
                 end if
                 if (present(v_nonlinear)) then
-                    col(1:n_hist, 1:n_hist, 1:n_particle) => v_nonlinear(:, i)
+                    col(1:n_tri, 1:n_particle) => v_nonlinear(:, i)
                     col = point%v_nonlinear - self%v_nonlinear
                 end if
                 if (present(v_linear)) then
-                    col(1:n_hist, 1:n_hist, 1:n_particle) => v_linear(:, i)
+                    col(1:n_tri, 1:n_particle) => v_linear(:, i)
                     col = (point%v_coulomb - point%v_exchange) - &
                           (self%v_coulomb - self%v_exchange)
                 end if
@@ -2871,26 +2880,27 @@ contains
     function history_channel_rows(self) result(rows)
         !
         ! this function returns the rows every particle channel occupies in a history
-        ! column, which holds the full difference matrix of every channel in the
-        ! history basis
+        ! column, which holds the triangle of the full difference matrix of every
+        ! channel in the history basis
         !
         class(density_qn_type), intent(in) :: self
         integer(ip), allocatable :: rows(:, :)
 
-        rows = channel_rows(spread(self%n_hist**2, 1, self%orbitals%n_particle))
+        rows = channel_rows( &
+            spread(self%n_hist * (self%n_hist + 1) / 2, 1, self%orbitals%n_particle))
 
     end function history_channel_rows
 
     subroutine prepend(history, dm, v_coulomb, v_exchange, v_nonlinear, step)
         !
-        ! this subroutine prepends an entry of a density matrix and its potentials and,
-        ! for a trial point, the step leading to it to a history, whose existing
-        ! entries are moved rather than copied, so that adding an entry only copies the
-        ! new matrices
+        ! this subroutine prepends an entry of the triangles of a density matrix and
+        ! its potentials and, for a trial point, the step leading to it to a history,
+        ! whose existing entries are moved rather than copied, so that adding an entry
+        ! only copies the new triangles
         !
         type(history_entry_type), intent(inout), allocatable :: history(:)
-        real(rp), intent(in) :: dm(:, :, :), v_coulomb(:, :, :), v_exchange(:, :, :), &
-                                v_nonlinear(:, :, :)
+        real(rp), intent(in) :: dm(:, :), v_coulomb(:, :), v_exchange(:, :), &
+                                v_nonlinear(:, :)
         real(rp), intent(in), optional :: step(:)
 
         integer(ip) :: i
@@ -2913,5 +2923,70 @@ contains
         call move_alloc(extended, history)
 
     end subroutine prepend
+
+    function symm_to_triangle(matrix) result(triangle)
+        !
+        ! this function returns the upper triangles of the symmetric matrices of every
+        ! particle channel, column by column, symmetrized and with the off-diagonal
+        ! elements scaled by sqrt(2), so that the dot product of two triangles is the
+        ! Frobenius inner product of their matrices while a triangle takes half the
+        ! memory of its matrix
+        !
+        real(rp), intent(in) :: matrix(:, :, :)
+        real(rp), allocatable :: triangle(:, :)
+
+        real(rp), parameter :: inv_sqrt2 = 1.0_rp / sqrt(2.0_rp)
+
+        integer(ip) :: n, i, j, k, idx
+
+        ! size of the matrices
+        n = size(matrix, 1, kind=ip)
+
+        ! scale the symmetrized off-diagonal elements of every column of the upper
+        ! triangle, followed by its diagonal element
+        allocate(triangle(n * (n + 1) / 2, size(matrix, 3)))
+        do k = 1, size(matrix, 3, kind=ip)
+            idx = 0
+            do j = 1, n
+                do i = 1, j - 1
+                    idx = idx + 1
+                    triangle(idx, k) = inv_sqrt2 * (matrix(i, j, k) + matrix(j, i, k))
+                end do
+                idx = idx + 1
+                triangle(idx, k) = matrix(j, j, k)
+            end do
+        end do
+
+    end function symm_to_triangle
+
+    subroutine triangle_to_symm(triangle, matrix)
+        !
+        ! this subroutine fills a symmetric matrix from its upper triangle with the
+        ! off-diagonal elements scaled by sqrt(2), as symm_to_triangle returns it
+        !
+        real(rp), intent(in) :: triangle(:)
+        real(rp), intent(out) :: matrix(:, :)
+
+        real(rp), parameter :: inv_sqrt2 = 1.0_rp / sqrt(2.0_rp)
+
+        integer(ip) :: n, i, j, idx
+
+        ! size of the matrix
+        n = size(matrix, 1, kind=ip)
+
+        ! unscale every column of the upper triangle and mirror it, followed by its
+        ! diagonal element
+        idx = 0
+        do j = 1, n
+            do i = 1, j - 1
+                idx = idx + 1
+                matrix(i, j) = inv_sqrt2 * triangle(idx)
+                matrix(j, i) = matrix(i, j)
+            end do
+            idx = idx + 1
+            matrix(j, j) = triangle(idx)
+        end do
+
+    end subroutine triangle_to_symm
 
 end module otr_density_qn

@@ -473,13 +473,13 @@ contains
         class(density_qn_type), intent(inout) :: density_qn
         integer(ip), intent(in) :: n_particle
 
-        integer(ip) :: n_hist
+        integer(ip) :: n_tri
 
-        n_hist = density_qn%n_hist
+        n_tri = density_qn%n_hist * (density_qn%n_hist + 1) / 2
         allocate(density_qn%history(0))
-        allocate(density_qn%v_coulomb(n_hist, n_hist, n_particle), &
-                 density_qn%v_exchange(n_hist, n_hist, n_particle), &
-                 density_qn%v_nonlinear(n_hist, n_hist, n_particle))
+        allocate(density_qn%v_coulomb(n_tri, n_particle), &
+                 density_qn%v_exchange(n_tri, n_particle), &
+                 density_qn%v_nonlinear(n_tri, n_particle))
         density_qn%v_coulomb = 0.0_rp
         density_qn%v_exchange = 0.0_rp
         density_qn%v_nonlinear = 0.0_rp
@@ -491,10 +491,60 @@ contains
 
     end subroutine setup_empty_history
 
+    function ref_symm_to_triangle(matrix) result(triangle)
+        !
+        ! this function independently reproduces the upper triangles of the
+        ! symmetrized matrices of every particle channel, column by column, with the
+        ! off-diagonal elements scaled by sqrt(2)
+        !
+        real(rp), intent(in) :: matrix(:, :, :)
+        real(rp), allocatable :: triangle(:, :)
+
+        integer(ip) :: n, i, k
+        integer(ip), allocatable :: row(:, :), col(:, :)
+
+        n = size(matrix, 1, kind=ip)
+        row = spread([(i, i=1, n)], 2, n)
+        col = spread([(i, i=1, n)], 1, n)
+        allocate(triangle(n * (n + 1) / 2, size(matrix, 3)))
+        do k = 1, size(matrix, 3, kind=ip)
+            triangle(:, k) = pack(merge(1.0_rp, sqrt(2.0_rp), row == col) * 0.5_rp * &
+                                  (matrix(:, :, k) + transpose(matrix(:, :, k))), &
+                                  row <= col)
+        end do
+
+    end function ref_symm_to_triangle
+
+    function ref_triangle_to_symm(triangle, n) result(matrix)
+        !
+        ! this function independently reproduces the symmetric matrices of every
+        ! particle channel of dimension n from their upper triangles with the
+        ! off-diagonal elements scaled by sqrt(2)
+        !
+        real(rp), intent(in) :: triangle(:, :)
+        integer(ip), intent(in) :: n
+        real(rp), allocatable :: matrix(:, :, :)
+
+        integer(ip) :: i, k
+        integer(ip), allocatable :: row(:, :), col(:, :)
+        real(rp), allocatable :: upper(:, :)
+
+        row = spread([(i, i=1, n)], 2, n)
+        col = spread([(i, i=1, n)], 1, n)
+        allocate(matrix(n, n, size(triangle, 2)))
+        do k = 1, size(triangle, 2, kind=ip)
+            upper = unpack(triangle(:, k), row <= col, 0.0_rp) / &
+                    merge(1.0_rp, sqrt(2.0_rp), row == col)
+            matrix(:, :, k) = upper + transpose(upper) - &
+                              merge(upper, 0.0_rp, row == col)
+        end do
+
+    end function ref_triangle_to_symm
+
     function history_entries(dms, v_coulomb, v_exchange, v_nonlinear) result(history)
         !
-        ! this function returns history entries of the given density matrices and
-        ! potentials, whose last dimension runs over the entries
+        ! this function returns history entries of the triangles of the given density
+        ! matrices and potentials, whose last dimension runs over the entries
         !
         use otr_density_qn, only: history_entry_type
 
@@ -506,19 +556,19 @@ contains
 
         allocate(history(size(dms, 4)))
         do k = 1, size(dms, 4, kind=ip)
-            history(k)%dm = dms(:, :, :, k)
-            history(k)%v_coulomb = v_coulomb(:, :, :, k)
-            history(k)%v_exchange = v_exchange(:, :, :, k)
-            history(k)%v_nonlinear = v_nonlinear(:, :, :, k)
+            history(k)%dm = ref_symm_to_triangle(dms(:, :, :, k))
+            history(k)%v_coulomb = ref_symm_to_triangle(v_coulomb(:, :, :, k))
+            history(k)%v_exchange = ref_symm_to_triangle(v_exchange(:, :, :, k))
+            history(k)%v_nonlinear = ref_symm_to_triangle(v_nonlinear(:, :, :, k))
         end do
 
     end function history_entries
 
     function stacked_potentials(density_qn, k) result(potentials)
         !
-        ! this function stacks the potentials the given density QN object keeps along
-        ! the last dimension, the current ones for k = 0 and those of the k-th history
-        ! entry otherwise
+        ! this function stacks the matrices of the potentials the given density QN
+        ! object keeps as triangles along the last dimension, the current ones for
+        ! k = 0 and those of the k-th history entry otherwise
         !
         use otr_density_qn, only: density_qn_type
 
@@ -526,15 +576,20 @@ contains
         integer(ip), intent(in) :: k
         real(rp), allocatable :: potentials(:, :, :, :)
 
+        integer(ip) :: n
+
+        n = density_qn%n_hist
         if (k == 0) then
-            potentials = reshape( &
-                [density_qn%v_coulomb, density_qn%v_exchange, density_qn%v_nonlinear], &
-                [shape(density_qn%v_nonlinear), 3])
+            potentials = reshape([ref_triangle_to_symm(density_qn%v_coulomb, n), &
+                                  ref_triangle_to_symm(density_qn%v_exchange, n), &
+                                  ref_triangle_to_symm(density_qn%v_nonlinear, n)], &
+                                 [n, n, size(density_qn%v_nonlinear, 2), 3])
         else
             potentials = reshape( &
-                [density_qn%history(k)%v_coulomb, density_qn%history(k)%v_exchange, &
-                 density_qn%history(k)%v_nonlinear], &
-                [shape(density_qn%history(k)%v_nonlinear), 3])
+                [ref_triangle_to_symm(density_qn%history(k)%v_coulomb, n), &
+                 ref_triangle_to_symm(density_qn%history(k)%v_exchange, n), &
+                 ref_triangle_to_symm(density_qn%history(k)%v_nonlinear, n)], &
+                [n, n, size(density_qn%history(k)%v_nonlinear, 2), 3])
         end if
 
     end function stacked_potentials
@@ -1094,8 +1149,9 @@ contains
                     passed = .false.
                 end if
                 do k = 1, n_list
-                    if (.not. is_at_most(norm2(density_qn%history(k)%dm - &
-                                               dm_list(:, :, :, k)), tol) .or. &
+                    if (.not. is_at_most(norm2(ref_triangle_to_symm( &
+                        density_qn%history(k)%dm, density_qn%n_hist) - &
+                        dm_list(:, :, :, k)), tol) .or. &
                         .not. is_at_most(norm2(stacked_potentials(density_qn, k) - &
                                                lists(:, :, :, k, :)), tol)) then
                         write(stderr, *) test_name//" failed: History changed for "// &
@@ -1234,10 +1290,10 @@ contains
             point_hist = in_history_basis(reshape( &
                 [dm_hist, current(:, :, :, 1), current(:, :, :, 2), &
                  current(:, :, :, n_pot)], [shape(dm_hist), 4]))
-            density_qn%dm_current = point_hist(:, :, :, 1)
-            density_qn%v_coulomb = point_hist(:, :, :, 2)
-            density_qn%v_exchange = point_hist(:, :, :, 3)
-            density_qn%v_nonlinear = point_hist(:, :, :, 4)
+            density_qn%dm_current = ref_symm_to_triangle(point_hist(:, :, :, 1))
+            density_qn%v_coulomb = ref_symm_to_triangle(point_hist(:, :, :, 2))
+            density_qn%v_exchange = ref_symm_to_triangle(point_hist(:, :, :, 3))
+            density_qn%v_nonlinear = ref_symm_to_triangle(point_hist(:, :, :, 4))
             if (n_particle == 1) then
                 density_qn%evaluate_dm_cs => mock_evaluate_dm_cs
             else
@@ -2002,7 +2058,7 @@ contains
             real(rp), target :: dm_ao(n_ao, n_ao, n_particle)
             real(rp) :: dm_oao(n_ao, n_ao, n_particle), &
                         kappa(n_particle * n_ao * (n_ao - 1) / 2), energy
-            real(rp), allocatable :: potentials(:, :, :, :)
+            real(rp), allocatable :: potentials(:, :, :, :), dm_entry(:, :, :)
             integer(ip) :: k, error
 
             ! assume test passes
@@ -2062,13 +2118,12 @@ contains
                     " failed: Evaluated point not added to history."
                 passed = .false.
             else
-                if (.not. is_close(energy, &
-                                   basis_scale**2 * sum(density_qn%history(1)%dm))) then
+                dm_entry = ref_triangle_to_symm(density_qn%history(1)%dm, n_ao)
+                if (.not. is_close(energy, basis_scale**2 * sum(dm_entry))) then
                     write(stderr, *) test_name//" failed: Incorrect energy."
                     passed = .false.
                 end if
-                if (.not. is_at_least(norm2(density_qn%history(1)%dm - dm_oao), tol)) &
-                    then
+                if (.not. is_at_least(norm2(dm_entry - dm_oao), tol)) then
                     write(stderr, *) test_name// &
                         " failed: Incorrect density matrix history."
                     passed = .false.
@@ -2076,9 +2131,8 @@ contains
                 potentials = stacked_potentials(density_qn, 1_ip)
                 do k = 1, size(mock_potential_factors)
                     if (.not. is_at_most(norm2( &
-                        potentials(:, :, :, k) - basis_scale**4 * mock_potential( &
-                            mock_potential_factors(k), density_qn%history(1)%dm)), &
-                        tol)) then
+                        potentials(:, :, :, k) - basis_scale**4 * &
+                        mock_potential(mock_potential_factors(k), dm_entry)), tol)) then
                         write(stderr, *) test_name// &
                             " failed: Incorrect potential history."
                         passed = .false.
@@ -2445,8 +2499,9 @@ contains
                     exit checks
                 end if
                 do k = 1, 2
-                    if (.not. is_at_most(norm2(density_qn%history(k)%dm - &
-                                               dm_saved(:, :, :, k)), tol)) then
+                    if (.not. is_at_most( &
+                        norm2(ref_triangle_to_symm(density_qn%history(k)%dm, n_ao) - &
+                              dm_saved(:, :, :, k)), tol)) then
                         write(stderr, *) test_name// &
                             " failed: Incorrect density matrix history."
                         passed = .false.
@@ -2505,7 +2560,8 @@ contains
                         "point rotated away from not held once each in the history."
                     passed = .false.
                 else if (.not. all(is_close(stacked_potentials(density_qn, 0_ip), &
-                                            trial_point(:, :, :, 1, 2:), 0.0_rp))) then
+                                            stacked_potentials(density_qn, 2_ip), &
+                                            0.0_rp))) then
                     write(stderr, *) test_name//" failed: Potentials of the "// &
                         "accepted trial point not taken from its history entry."
                     passed = .false.
@@ -4096,7 +4152,7 @@ contains
         real(rp), target :: mo_coeff(n_ao, n_mo, n_particle)
         real(rp) :: ao_overlap(n_ao, n_ao)
         real(rp), allocatable :: diff(:, :, :, :), partition(:, :, :), full(:, :, :), &
-                                 packed(:, :), expected(:, :)
+                                 cols(:, :), packed(:, :), expected(:, :)
         integer(ip), allocatable :: n_occ(:)
         integer(ip) :: i_case, n_part, j, k
         character(len=:), allocatable :: case_name
@@ -4137,8 +4193,12 @@ contains
 
             ! call routine for the flattened difference matrices and determine if the
             ! packed columns are correct
-            call density_qn%pack_differences( &
-                reshape(diff, [n_part * n_mo**2, n_list]), partition, packed)
+            allocate(cols(n_part * n_mo * (n_mo + 1) / 2, n_list))
+            do k = 1, n_list
+                cols(:, k) = reshape(ref_symm_to_triangle(diff(:, :, :, k)), &
+                                     [size(cols, 1)])
+            end do
+            call density_qn%pack_differences(cols, partition, packed)
             if (any(shape(packed) /= shape(expected))) then
                 write(stderr, *) "test_pack_differences_density_qn_mo failed: "// &
                     "Incorrect dimensions in the "//case_name//" case."
@@ -4148,7 +4208,7 @@ contains
                     "Incorrect packed columns in the "//case_name//" case."
                 test_pack_differences_density_qn_mo = .false.
             end if
-            deallocate(diff, partition, full, expected, mo)
+            deallocate(diff, partition, full, cols, expected, mo)
         end do
 
     end function test_pack_differences_density_qn_mo
@@ -4173,7 +4233,8 @@ contains
         type(oao_type), allocatable, target :: oao
         type(density_qn_oao_type) :: density_qn
         real(rp) :: dm_oao(n_ao, n_ao, n_particle), &
-                    diff(n_ao, n_ao, n_particle, n_list), expected(n_param, n_list)
+                    diff(n_ao, n_ao, n_particle, n_list), expected(n_param, n_list), &
+                    cols(n_particle * n_ao * (n_ao + 1) / 2, n_list)
         real(rp), allocatable :: packed(:, :)
         integer(ip) :: j, k
 
@@ -4201,8 +4262,11 @@ contains
 
         ! call routine for the flattened difference matrices and determine if the
         ! packed columns are correct
-        call density_qn%pack_differences( &
-            reshape(diff, [n_particle * n_ao**2, n_list]), dm_oao, packed)
+        do k = 1, n_list
+            cols(:, k) = reshape(ref_symm_to_triangle(diff(:, :, :, k)), &
+                                 [size(cols, 1)])
+        end do
+        call density_qn%pack_differences(cols, dm_oao, packed)
         if (any(shape(packed) /= [n_param, n_list])) then
             write(stderr, *) "test_pack_differences_density_qn_oao failed: "// &
                 "Incorrect dimensions."
@@ -6234,18 +6298,19 @@ contains
     logical(c_bool) function test_difference_columns() bind(C)
         !
         ! this function tests the subroutine which returns the history columns of the
-        ! requested quantities, the flattened differences of the history entries from
-        ! the current point in their order
+        ! requested quantities, the triangles of the differences of the history entries
+        ! from the current point in their order
         !
         use otr_common_test_reference, only: n_particle
 
-        integer(ip), parameter :: n_hist = 3, n_list = 2
+        integer(ip), parameter :: n_hist = 3, n_tri = n_hist * (n_hist + 1) / 2, &
+                                  n_list = 2
 
         type(mock_orbital_basis_type), target :: basis
         type(recording_density_qn_type) :: density_qn
-        real(rp) :: entries(n_hist, n_hist, n_particle, n_list, 4), &
-                    current(n_hist, n_hist, n_particle, 4), &
-                    expected(n_hist, n_hist, n_particle, n_list, 5)
+        real(rp) :: entries(n_tri, n_particle, n_list, 4), &
+                    current(n_tri, n_particle, 4), &
+                    expected(n_tri, n_particle, n_list, 5)
         real(rp), allocatable :: dm_cols(:, :), v_coulomb_cols(:, :), &
                                  v_exchange_cols(:, :), v_nonlinear_cols(:, :), &
                                  v_linear_cols(:, :)
@@ -6255,25 +6320,28 @@ contains
         test_difference_columns = .true.
 
         ! set up the density QN object for orbitals of every particle channel with a
-        ! random history and random current density matrix and potentials, and
-        ! independently form the differences of every quantity, the last of the linear
-        ! potential, the Coulomb minus the exact-exchange potential
+        ! history of random triangles and random triangles of the current density
+        ! matrix and potentials, and independently form the differences of every
+        ! quantity, the last of the linear potential, the Coulomb minus the
+        ! exact-exchange potential
         call random_number(entries)
         call random_number(current)
         basis%n_particle = n_particle
         density_qn%orbitals => basis
         density_qn%n_hist = n_hist
-        density_qn%history = history_entries( &
-            entries(:, :, :, :, 1), entries(:, :, :, :, 2), entries(:, :, :, :, 3), &
-            entries(:, :, :, :, 4))
-        density_qn%dm_current = current(:, :, :, 1)
-        density_qn%v_coulomb = current(:, :, :, 2)
-        density_qn%v_exchange = current(:, :, :, 3)
-        density_qn%v_nonlinear = current(:, :, :, 4)
+        allocate(density_qn%history(n_list))
         do k = 1, n_list
-            expected(:, :, :, k, :4) = entries(:, :, :, k, :) - current
-            expected(:, :, :, k, 5) = expected(:, :, :, k, 2) - expected(:, :, :, k, 3)
+            density_qn%history(k)%dm = entries(:, :, k, 1)
+            density_qn%history(k)%v_coulomb = entries(:, :, k, 2)
+            density_qn%history(k)%v_exchange = entries(:, :, k, 3)
+            density_qn%history(k)%v_nonlinear = entries(:, :, k, 4)
+            expected(:, :, k, :4) = entries(:, :, k, :) - current
+            expected(:, :, k, 5) = expected(:, :, k, 2) - expected(:, :, k, 3)
         end do
+        density_qn%dm_current = current(:, :, 1)
+        density_qn%v_coulomb = current(:, :, 2)
+        density_qn%v_exchange = current(:, :, 3)
+        density_qn%v_nonlinear = current(:, :, 4)
 
         ! call routine for every quantity and determine if the columns are the
         ! flattened differences
@@ -6307,13 +6375,13 @@ contains
                 write(stderr, *) "test_difference_columns failed: No columns "// &
                     "returned for the "//quantity_name//"."
                 test_difference_columns = .false.
-            else if (any(shape(cols) /= [n_hist**2 * n_particle, n_list])) then
+            else if (any(shape(cols) /= [n_tri * n_particle, n_list])) then
                 write(stderr, *) "test_difference_columns failed: Incorrect "// &
                     "dimensions for the "//quantity_name//"."
                 test_difference_columns = .false.
-            else if (.not. is_at_most(norm2(cols - reshape( &
-                expected(:, :, :, :, i_quantity), [n_hist**2 * n_particle, n_list])), &
-                                      tol)) then
+            else if (.not. is_at_most( &
+                norm2(cols - reshape(expected(:, :, :, i_quantity), &
+                                     [n_tri * n_particle, n_list])), tol)) then
                 write(stderr, *) "test_difference_columns failed: Incorrect "// &
                     "columns for the "//quantity_name//"."
                 test_difference_columns = .false.
@@ -6352,8 +6420,8 @@ contains
             write(stderr, *) "test_history_channel_rows failed: Incorrect dimensions."
             test_history_channel_rows = .false.
         else if (any(rows /= reshape( &
-            [((j - 1) * n_hist**2 + 1, j * n_hist**2, j=1, n_particle)], &
-            [2_ip, n_particle]))) then
+            [((j - 1) * n_hist * (n_hist + 1) / 2 + 1, j * n_hist * (n_hist + 1) / 2, &
+              j=1, n_particle)], [2_ip, n_particle]))) then
             write(stderr, *) "test_history_channel_rows failed: Incorrect rows."
             test_history_channel_rows = .false.
         end if
@@ -6362,16 +6430,16 @@ contains
 
     logical(c_bool) function test_prepend() bind(C)
         !
-        ! this function tests the subroutine which prepends an entry of a density
-        ! matrix and its potentials and, for a trial point, its step to a history,
-        ! which has to move the existing entries rather than copy them
+        ! this function tests the subroutine which prepends an entry of the triangles
+        ! of a density matrix and its potentials and, for a trial point, its step to a
+        ! history, which has to move the existing entries rather than copy them
         !
         use otr_density_qn, only: prepend, history_entry_type
 
         integer(ip), parameter :: n_entries = 3, n_param_entry = 2
 
         type(history_entry_type), allocatable, target :: history(:)
-        real(rp) :: matrices(2, 2, 1, 4, n_entries), steps(n_param_entry, n_entries)
+        real(rp) :: matrices(3, 1, 4, n_entries), steps(n_param_entry, n_entries)
         type(c_ptr) :: storage(5)
         integer(ip) :: k
 
@@ -6386,16 +6454,14 @@ contains
         call random_number(steps)
         do k = 1, n_entries
             if (k < n_entries) then
-                call prepend(history, matrices(:, :, :, 1, k), &
-                             matrices(:, :, :, 2, k), matrices(:, :, :, 3, k), &
-                             matrices(:, :, :, 4, k), steps(:, k))
+                call prepend(history, matrices(:, :, 1, k), matrices(:, :, 2, k), &
+                             matrices(:, :, 3, k), matrices(:, :, 4, k), steps(:, k))
             else
                 storage = [c_loc(history(1)%dm), c_loc(history(1)%v_coulomb), &
                            c_loc(history(1)%v_exchange), &
                            c_loc(history(1)%v_nonlinear), c_loc(history(1)%step)]
-                call prepend(history, matrices(:, :, :, 1, k), &
-                             matrices(:, :, :, 2, k), matrices(:, :, :, 3, k), &
-                             matrices(:, :, :, 4, k))
+                call prepend(history, matrices(:, :, 1, k), matrices(:, :, 2, k), &
+                             matrices(:, :, 3, k), matrices(:, :, 4, k))
             end if
         end do
 
@@ -6409,13 +6475,12 @@ contains
         do k = 1, n_entries
             associate (point => history(n_entries + 1 - k))
                 if (.not. ( &
-                    all(is_close(point%dm, matrices(:, :, :, 1, k), 0.0_rp)) .and. &
-                    all(is_close(point%v_coulomb, matrices(:, :, :, 2, k), &
+                    all(is_close(point%dm, matrices(:, :, 1, k), 0.0_rp)) .and. &
+                    all(is_close(point%v_coulomb, matrices(:, :, 2, k), 0.0_rp)) .and. &
+                    all(is_close(point%v_exchange, matrices(:, :, 3, k), &
                                  0.0_rp)) .and. &
-                    all(is_close(point%v_exchange, matrices(:, :, :, 3, k), &
-                                 0.0_rp)) .and. &
-                    all(is_close(point%v_nonlinear, matrices(:, :, :, 4, k), &
-                                 0.0_rp)))) then
+                    all(is_close(point%v_nonlinear, matrices(:, :, 4, k), 0.0_rp)))) &
+                    then
                     write(stderr, *) "test_prepend failed: Incorrect entries or order."
                     test_prepend = .false.
                 end if
@@ -6448,5 +6513,81 @@ contains
         end if
 
     end function test_prepend
+
+    logical(c_bool) function test_symm_to_triangle() bind(C)
+        !
+        ! this function tests the function which returns the upper triangles of the
+        ! symmetric matrices of every particle channel with the off-diagonal elements
+        ! scaled by sqrt(2), whose dot products are the Frobenius inner products of
+        ! their symmetrized matrices
+        !
+        use otr_density_qn, only: symm_to_triangle
+        use otr_common_test_reference, only: n_particle
+
+        integer(ip), parameter :: n = 4
+
+        real(rp) :: matrices(n, n, n_particle, 2), symm(n, n, n_particle, 2)
+        real(rp), allocatable :: triangles(:, :, :)
+        integer(ip) :: j, k
+
+        ! assume tests pass
+        test_symm_to_triangle = .true.
+
+        ! random matrices, which are generically asymmetric, and their symmetrized
+        ! counterparts
+        call random_number(matrices)
+        do k = 1, 2
+            do j = 1, n_particle
+                symm(:, :, j, k) = &
+                    0.5_rp * (matrices(:, :, j, k) + transpose(matrices(:, :, j, k)))
+            end do
+        end do
+
+        ! call routine and determine if the triangles match the independent reference
+        ! and if their dot products are the Frobenius inner products of the
+        ! symmetrized matrices
+        allocate(triangles(n * (n + 1) / 2, n_particle, 2))
+        do k = 1, 2
+            triangles(:, :, k) = symm_to_triangle(matrices(:, :, :, k))
+        end do
+        if (.not. all(is_close(triangles(:, :, 1), &
+                               ref_symm_to_triangle(matrices(:, :, :, 1))))) then
+            write(stderr, *) "test_symm_to_triangle failed: Incorrect triangles."
+            test_symm_to_triangle = .false.
+        end if
+        if (.not. is_close(sum(triangles(:, :, 1) * triangles(:, :, 2)), &
+                           sum(symm(:, :, :, 1) * symm(:, :, :, 2)))) then
+            write(stderr, *) "test_symm_to_triangle failed: Dot product of the "// &
+                "triangles is not the Frobenius inner product of the matrices."
+            test_symm_to_triangle = .false.
+        end if
+
+    end function test_symm_to_triangle
+
+    logical(c_bool) function test_triangle_to_symm() bind(C)
+        !
+        ! this function tests the subroutine which fills a symmetric matrix from its
+        ! upper triangle with the off-diagonal elements scaled by sqrt(2)
+        !
+        use otr_density_qn, only: triangle_to_symm
+
+        integer(ip), parameter :: n = 4
+
+        real(rp) :: triangle(n * (n + 1) / 2, 1), matrix(n, n)
+
+        ! assume tests pass
+        test_triangle_to_symm = .true.
+
+        ! call routine for a random triangle and determine if it is filled into the
+        ! symmetric matrix the independent reference returns
+        call random_number(triangle)
+        call triangle_to_symm(triangle(:, 1), matrix)
+        if (.not. all(is_close(reshape(matrix, [n, n, 1]), &
+                               ref_triangle_to_symm(triangle, n)))) then
+            write(stderr, *) "test_triangle_to_symm failed: Incorrect matrix."
+            test_triangle_to_symm = .false.
+        end if
+
+    end function test_triangle_to_symm
 
 end module otr_density_qn_unit_tests
