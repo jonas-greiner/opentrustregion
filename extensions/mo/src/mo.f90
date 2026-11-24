@@ -914,14 +914,14 @@ contains
         integer(ip), intent(out) :: error
 
         integer(ip) :: n_ao, n_mo, n_occ, n_virt, n_sing, i, j, lwork, info
-        integer(ip), allocatable :: rows(:, :)
+        integer(ip), allocatable :: rows(:, :), iwork(:)
         real(rp) :: work_query(1)
         real(rp), allocatable :: &
             ov_kappa(:, :), sing_vals(:), occ_vecs(:, :), virt_vecs_t(:, :), &
             occ_rot(:, :), virt_rot(:, :), occ_shift(:, :), virt_shift(:, :), work(:), &
             rotated(:, :), overlap_rotated(:, :), metric(:, :), metric_inv_sqrt(:, :)
         character(len=300) :: msg
-        external :: dgemm, dgesvd
+        external :: dgemm, dgesdd
 
         ! initialize error flag
         error = 0
@@ -950,22 +950,23 @@ contains
 
             ! a channel without occupied or without virtual orbitals is not rotated
             if (n_sing > 0) then
-                ! singular value decomposition of the occupied-virtual block, which the
-                ! workspace query precedes
+                ! singular value decomposition of the occupied-virtual block with
+                ! LAPACK's divide-and-conquer solver, whose singular vector
+                ! computation, unlike that of the QR algorithm, is built on threaded
+                ! level 3 BLAS, preceded by the workspace query
                 ov_kappa = unpack_ov(kappa(rows(1, i):rows(2, i)), mo_channels(i))
                 allocate(sing_vals(n_sing), occ_vecs(n_occ, n_sing), &
-                         virt_vecs_t(n_sing, n_virt))
-                call dgesvd("S", "S", n_occ, n_virt, ov_kappa, n_occ, sing_vals, &
-                            occ_vecs, n_occ, virt_vecs_t, n_sing, work_query, -1_ip, &
-                            info)
+                         virt_vecs_t(n_sing, n_virt), iwork(8 * n_sing))
+                call dgesdd("S", n_occ, n_virt, ov_kappa, n_occ, sing_vals, occ_vecs, &
+                            n_occ, virt_vecs_t, n_sing, work_query, -1_ip, iwork, info)
                 lwork = int(work_query(1), kind=ip)
                 allocate(work(lwork))
-                call dgesvd("S", "S", n_occ, n_virt, ov_kappa, n_occ, sing_vals, &
-                            occ_vecs, n_occ, virt_vecs_t, n_sing, work, lwork, info)
-                deallocate(work)
+                call dgesdd("S", n_occ, n_virt, ov_kappa, n_occ, sing_vals, occ_vecs, &
+                            n_occ, virt_vecs_t, n_sing, work, lwork, iwork, info)
+                deallocate(work, iwork)
                 if (info /= 0) then
                     write(msg, '(A, I0)') "Singular value decomposition of the "// &
-                        "orbital rotation failed: Error in DGESVD, info = ", info
+                        "orbital rotation failed: Error in DGESDD, info = ", info
                     call settings%log(msg, verbosity_error, .true.)
                     error = 1
                     return
