@@ -71,6 +71,7 @@ fortran_tests = {
         "build_hess_model_os",
         "cache_channel_split_dirs",
         "cache_combined_channel_dirs",
+        "channel_products",
         "combine_channels",
         "congruence_transform",
         "construct_density_qn_mo",

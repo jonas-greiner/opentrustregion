@@ -4824,6 +4824,70 @@ contains
 
     end function test_build_a_part
 
+    logical(c_bool) function test_channel_products() bind(C)
+        !
+        ! this function tests the function which returns the products of the rows of
+        ! every particle channel of density matrix difference columns with those of
+        ! every channel of potential difference columns, within and across the
+        ! channels as requested, as blocks of a matrix over both channels
+        !
+        use otr_density_qn, only: channel_products
+
+        integer(ip), parameter :: n_diff = 3, n_rows = 4, n_flat = 2 * n_rows
+        logical, parameter :: requests(2, 4) = reshape([.true., .true., &
+                                                        .true., .false., &
+                                                        .false., .true., &
+                                                        .false., .false.], [2, 4])
+
+        real(rp) :: dm_cols(n_flat, n_diff), v_cols(n_flat, n_diff), &
+                    expected(2 * n_diff, 2 * n_diff)
+        real(rp), allocatable :: products(:, :)
+        integer(ip) :: rows(2, 2), i, j, k
+
+        ! assume tests pass
+        test_channel_products = .true.
+
+        ! random columns of two channels of equally many rows
+        call random_number(dm_cols)
+        call random_number(v_cols)
+        rows = reshape([1_ip, n_rows, &
+                        n_rows + 1_ip, n_flat], [2, 2])
+
+        ! call routine for every request of the blocks within and across the channels
+        ! and determine if the requested blocks are the products of the rows of their
+        ! channels and the others vanish
+        do k = 1, size(requests, 2)
+            expected = 0.0_rp
+            do i = 1, 2
+                do j = 1, 2
+                    if ((i == j .and. requests(1, k)) .or. (i /= j .and. requests( &
+                        2, k))) expected((i - 1) * n_diff + 1:i * n_diff, &
+                                         (j - 1) * n_diff + 1:j * n_diff) = &
+                        matmul(transpose(dm_cols(rows(1, i):rows(2, i), :)), &
+                               v_cols(rows(1, j):rows(2, j), :))
+                end do
+            end do
+            products = channel_products(dm_cols, v_cols, rows, requests(1, k), &
+                                        requests(2, k))
+            if (any(shape(products) /= [2 * n_diff, 2 * n_diff])) then
+                write(stderr, *) "test_channel_products failed: Incorrect dimensions."
+                test_channel_products = .false.
+            else if (.not. all(is_close(products, expected))) then
+                write(stderr, *) "test_channel_products failed: Incorrect products."
+                test_channel_products = .false.
+            end if
+        end do
+
+        ! call routine for an empty history and determine if the products are empty
+        products = channel_products(dm_cols(:, :0), v_cols(:, :0), rows, .true., .true.)
+        if (size(products) /= 0) then
+            write(stderr, *) "test_channel_products failed: Products not empty for "// &
+                "an empty history."
+            test_channel_products = .false.
+        end if
+
+    end function test_channel_products
+
     logical(c_bool) function test_build_a_transformed() bind(C)
         !
         ! this function tests the function which builds the A = S^T Y matrix of a
@@ -4873,50 +4937,44 @@ contains
     logical(c_bool) function test_build_a_block_linear_os() bind(C)
         !
         ! this function tests the function which builds the cross-channel-symmetrized
-        ! open-shell A = S^T Y matrix of the linear response and congruence-transforms
-        ! it: undoing that transform must reproduce the gathered, reordered raw block
-        ! matrix, whose diagonal blocks hold the symmetrized same-spin contributions
-        ! and whose off-diagonal blocks hold the cross-symmetrized opposite-spin ones
+        ! open-shell A = S^T Y matrix of the linear response from the same-spin and
+        ! opposite-spin products and congruence-transforms it: undoing that transform
+        ! must reproduce the gathered, reordered raw block matrix, whose diagonal
+        ! blocks hold the symmetrized same-spin products and whose off-diagonal blocks
+        ! hold the cross-symmetrized opposite-spin ones, while the other blocks of the
+        ! products are ignored
         !
         use otr_density_qn, only: build_a_block_linear_os
         use otr_common_test_reference, only: n_particle
 
-        integer(ip), parameter :: n_diff = 3, n_col = n_particle * n_diff, &
-                                  n_rows(n_particle) = [4, 3]
+        integer(ip), parameter :: n_diff = 3, n_col = n_particle * n_diff
 
-        real(rp) :: dm_cols(sum(n_rows), n_diff), v_same_cols(sum(n_rows), n_diff), &
-                    v_opp_cols(sum(n_rows), n_diff), expected_a_block(n_col, n_col), &
-                    chol(n_col, n_col), a_opp(n_diff, n_diff, 2), &
+        real(rp) :: same_products(n_col, n_col), opposite_products(n_col, n_col), &
+                    expected_a_block(n_col, n_col), chol(n_col, n_col), &
                     averaged(n_diff, n_diff)
         real(rp), allocatable :: a_block(:, :)
-        integer(ip) :: rows(2, n_particle), map(n_col), j, lo, hi
+        integer(ip) :: map(n_col), j, lo, hi
 
         ! assume tests pass
         test_build_a_block_linear_os = .true.
 
-        ! random per-channel histories and same-spin and opposite-spin potentials, so
-        ! that every block is generically asymmetric
-        call random_number(dm_cols)
-        call random_number(v_same_cols)
-        call random_number(v_opp_cols)
-        rows = reshape([1_ip, n_rows(1), &
-                        n_rows(1) + 1_ip, sum(n_rows)], [2, 2])
+        ! random products, so that every block is generically asymmetric
+        call random_number(same_products)
+        call random_number(opposite_products)
 
-        ! each diagonal block holds the symmetrized same-spin contribution of one
-        ! channel, while the raw opposite-spin products form the off-diagonal blocks
+        ! each diagonal block holds the symmetrized same-spin products of one channel
         do j = 1, 2
             lo = (j - 1) * n_diff + 1
             hi = j * n_diff
-            expected_a_block(lo:hi, lo:hi) = ref_build_a_part( &
-                dm_cols(rows(1, j):rows(2, j), :), &
-                v_same_cols(rows(1, j):rows(2, j), :))
-            a_opp(:, :, j) = matmul(transpose(dm_cols(rows(1, j):rows(2, j), :)), &
-                                    v_opp_cols(rows(1, j):rows(2, j), :))
+            expected_a_block(lo:hi, lo:hi) = &
+                0.5_rp * &
+                (same_products(lo:hi, lo:hi) + transpose(same_products(lo:hi, lo:hi)))
         end do
 
         ! the two opposite-spin blocks are exact transposes of one another, so any
         ! mismatch between them is noise and is averaged away rather than blended
-        averaged = 0.5_rp * (a_opp(:, :, 1) + transpose(a_opp(:, :, 2)))
+        averaged = 0.5_rp * (opposite_products(:n_diff, n_diff + 1:) + &
+                             transpose(opposite_products(n_diff + 1:, :n_diff)))
         expected_a_block(:n_diff, n_diff + 1:) = averaged
         expected_a_block(n_diff + 1:, :n_diff) = transpose(averaged)
 
@@ -4925,8 +4983,7 @@ contains
         chol = generate_random_cholesky_factor(n_col)
 
         ! generate A matrix and verify
-        a_block = &
-            build_a_block_linear_os(dm_cols, v_same_cols, v_opp_cols, rows, map, chol)
+        a_block = build_a_block_linear_os(same_products, opposite_products, map, chol)
         if (size(a_block, 1) /= n_col .or. size(a_block, 2) /= n_col) then
             write(stderr, *) "test_build_a_block_linear_os failed: Incorrect "// &
                 "dimensions."
@@ -4939,9 +4996,9 @@ contains
         end if
 
         ! generate A matrix for an empty history and determine if it is empty
-        a_block = build_a_block_linear_os(dm_cols(:, :0), v_same_cols(:, :0), &
-                                          v_opp_cols(:, :0), rows, [integer(ip) :: ], &
-                                          reshape([real(rp) :: ], [0, 0]))
+        a_block = build_a_block_linear_os( &
+            same_products(:0, :0), opposite_products(:0, :0), [integer(ip) :: ], &
+            reshape([real(rp) :: ], [0, 0]))
         if (size(a_block) /= 0) then
             write(stderr, *) "test_build_a_block_linear_os failed: A matrix not "// &
                 "empty for empty history."
@@ -5603,7 +5660,8 @@ contains
         ! and an exact-exchange term: for a history in an orthonormalized basis that is
         ! known exactly (S = Q R) and positive semidefinite kernels, the model has to
         ! fulfill the secant condition of the linear kernel on the history, which only
-        ! holds if both terms are assembled from the responses of their own kernel
+        ! holds if both terms are assembled from the responses of their own kernel, and
+        ! leave out the exact-exchange term without exact exchange
         !
         use otr_density_qn, only: get_ms_a_inv_jk_cs, density_qn_settings_type
         use opentrustregion_unit_tests, only: test_context_type, setup_settings
@@ -5639,7 +5697,8 @@ contains
 
         ! call routine and determine if it fulfills the secant condition and the bounds
         ! of both terms
-        call get_ms_a_inv_jk_cs(dm_cols, v_coulomb_cols, v_exchange_cols, &
+        call get_ms_a_inv_jk_cs(ref_build_a_part(dm_cols, v_coulomb_cols), &
+                                ref_build_a_part(dm_cols, v_exchange_cols), .false., &
                                 v_coulomb_cols, v_exchange_cols, map, chol, a_inv, &
                                 dirs, settings, error)
         if (error /= 0) then
@@ -5659,7 +5718,8 @@ contains
         ! call routine without exact exchange and determine if the exact-exchange term
         ! is left out and the Coulomb term alone fulfills the secant condition
         v_exchange_cols = 0.0_rp
-        call get_ms_a_inv_jk_cs(dm_cols, v_coulomb_cols, v_exchange_cols, &
+        call get_ms_a_inv_jk_cs(ref_build_a_part(dm_cols, v_coulomb_cols), &
+                                ref_build_a_part(dm_cols, v_exchange_cols), .true., &
                                 v_coulomb_cols, v_exchange_cols, map, chol, a_inv, &
                                 dirs, settings, error)
         if (error /= 0) then
@@ -5689,7 +5749,8 @@ contains
         ! exact-exchange kernel acting within every channel, the model has to fulfill
         ! the secant condition of the linear kernel on every spin-separated direction,
         ! which only holds if both terms are assembled from the responses of their own
-        ! kernel and channels
+        ! kernel and channels, and leave out the exact-exchange term without exact
+        ! exchange
         !
         use otr_density_qn, only: get_ms_a_inv_jk_os, density_qn_settings_type
         use opentrustregion_unit_tests, only: test_context_type, setup_settings
@@ -5699,13 +5760,15 @@ contains
         integer(ip), parameter :: n_rows(2) = [4, 3], n_diff = 2, n_common = 3, &
                                   n_flat = sum(n_rows)
 
-        real(rp) :: transform(n_common, n_flat), coulomb(n_flat, n_flat), &
-                    exchange(n_flat, n_flat), dm_cols(n_flat, n_diff), &
-                    directions(n_flat, 2 * n_diff), chol(2 * n_diff, 2 * n_diff), &
-                    v_coulomb_alpha_cols(n_flat, n_diff), &
-                    v_coulomb_beta_cols(n_flat, n_diff), v_exchange_cols(n_flat, n_diff)
+        real(rp) :: &
+            transform(n_common, n_flat), coulomb(n_flat, n_flat), &
+            exchange(n_flat, n_flat), dm_cols(n_flat, n_diff), &
+            directions(n_flat, 2 * n_diff), chol(2 * n_diff, 2 * n_diff), &
+            v_coulomb_alpha_cols(n_flat, n_diff), v_coulomb_beta_cols(n_flat, n_diff), &
+            v_exchange_cols(n_flat, n_diff), a_coulomb(2 * n_diff, 2 * n_diff), &
+            a_exchange(2 * n_diff, 2 * n_diff)
         real(rp), allocatable :: a_inv(:, :), dirs(:, :), orth(:, :)
-        integer(ip) :: rows(2, 2), map(2 * n_diff), i, error
+        integer(ip) :: rows(2, 2), map(2 * n_diff), i, k, error
         type(density_qn_settings_type) :: settings
 
         ! assume tests pass
@@ -5758,12 +5821,27 @@ contains
         v_exchange_cols = matmul(exchange, directions(:, :n_diff)) + &
                           matmul(exchange, directions(:, n_diff + 1:))
 
+        ! A = S^T Y of both kernels over both channels, the products of the density
+        ! differences of every channel with the Coulomb responses of the alpha and beta
+        ! directions in that channel and with the exact-exchange responses within it
+        a_exchange = 0.0_rp
+        do k = 1, 2
+            a_coulomb((k - 1) * n_diff + 1:k * n_diff, :n_diff) = matmul( &
+                transpose(dm_cols(rows(1, k):rows(2, k), :)), &
+                v_coulomb_alpha_cols(rows(1, k):rows(2, k), :))
+            a_coulomb((k - 1) * n_diff + 1:k * n_diff, n_diff + 1:) = matmul( &
+                transpose(dm_cols(rows(1, k):rows(2, k), :)), &
+                v_coulomb_beta_cols(rows(1, k):rows(2, k), :))
+            a_exchange((k - 1) * n_diff + 1:k * n_diff, (k - 1) * n_diff + 1:k * &
+                       n_diff) = matmul(transpose(dm_cols(rows(1, k):rows(2, k), :)), &
+                                        v_exchange_cols(rows(1, k):rows(2, k), :))
+        end do
+
         ! call routine and determine if it fulfills the secant condition and the bounds
         ! of both terms
-        call get_ms_a_inv_jk_os(dm_cols, v_coulomb_alpha_cols, v_coulomb_beta_cols, &
-                                v_exchange_cols, v_coulomb_alpha_cols, &
-                                v_coulomb_beta_cols, v_exchange_cols, rows, rows, map, &
-                                chol, a_inv, dirs, settings, error)
+        call get_ms_a_inv_jk_os(a_coulomb, a_exchange, .false., v_coulomb_alpha_cols, &
+                                v_coulomb_beta_cols, v_exchange_cols, rows, map, chol, &
+                                a_inv, dirs, settings, error)
         if (error /= 0) then
             write(stderr, *) "test_get_ms_a_inv_jk_os failed: Produced error."
             test_get_ms_a_inv_jk_os = .false.
@@ -5781,10 +5859,10 @@ contains
         ! call routine without exact exchange and determine if the exact-exchange term
         ! is left out and the Coulomb term alone fulfills the secant condition
         v_exchange_cols = 0.0_rp
-        call get_ms_a_inv_jk_os(dm_cols, v_coulomb_alpha_cols, v_coulomb_beta_cols, &
-                                v_exchange_cols, v_coulomb_alpha_cols, &
-                                v_coulomb_beta_cols, v_exchange_cols, rows, rows, map, &
-                                chol, a_inv, dirs, settings, error)
+        a_exchange = 0.0_rp
+        call get_ms_a_inv_jk_os(a_coulomb, a_exchange, .true., v_coulomb_alpha_cols, &
+                                v_coulomb_beta_cols, v_exchange_cols, rows, map, chol, &
+                                a_inv, dirs, settings, error)
         if (error /= 0) then
             write(stderr, *) "test_get_ms_a_inv_jk_os failed: Produced error "// &
                 "without exact exchange."
