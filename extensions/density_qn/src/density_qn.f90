@@ -637,10 +637,10 @@ contains
         ! add the point to the history unless it is the current point or there already
         if (.not. allocated(self%history) .or. .not. sum(abs(kappa)) > 0.0_rp) return
         if (self%find_trial(kappa) /= 0) return
-        call prepend(self%history, symm_to_triangle(rot_dm_hist), &
-                     symm_to_triangle(self%to_history_basis(v_coulomb_ao)), &
-                     symm_to_triangle(self%to_history_basis(v_exchange_ao)), &
-                     symm_to_triangle(self%to_history_basis(v_nonlinear_ao)), kappa)
+        call prepend(self%history, upper_to_triangle(rot_dm_hist), &
+                     upper_to_triangle(self%to_history_basis(v_coulomb_ao)), &
+                     upper_to_triangle(self%to_history_basis(v_exchange_ao)), &
+                     upper_to_triangle(self%to_history_basis(v_nonlinear_ao)), kappa)
         self%model_stale = .true.
 
     end function obj_func_density_qn
@@ -712,7 +712,7 @@ contains
                 end do
                 self%current_in_history = i_entry /= 0
             end if
-            self%dm_current = symm_to_triangle(self%history_dm())
+            self%dm_current = upper_to_triangle(self%history_dm())
 
             ! get energy, Fock matrix, Coulomb and exact-exchange potentials, and
             ! non-linear potential
@@ -750,10 +750,11 @@ contains
                 self%v_exchange = self%history(i_entry)%v_exchange
                 self%v_nonlinear = self%history(i_entry)%v_nonlinear
             else
-                self%v_coulomb = symm_to_triangle(self%to_history_basis(v_coulomb_ao))
-                self%v_exchange = symm_to_triangle(self%to_history_basis(v_exchange_ao))
+                self%v_coulomb = upper_to_triangle(self%to_history_basis(v_coulomb_ao))
+                self%v_exchange = &
+                    upper_to_triangle(self%to_history_basis(v_exchange_ao))
                 self%v_nonlinear = &
-                    symm_to_triangle(self%to_history_basis(v_nonlinear_ao))
+                    upper_to_triangle(self%to_history_basis(v_nonlinear_ao))
             end if
             deallocate(v_coulomb_ao, v_exchange_ao, v_nonlinear_ao)
 
@@ -1669,15 +1670,16 @@ contains
 
         integer(ip) :: n_hist, n_occ, n_virt, i, k
         integer(ip), allocatable :: history_rows(:, :), packed_rows(:, :)
-        real(rp), allocatable :: diff(:, :), occ_diff(:, :), ov_block(:, :)
-        external :: dgemm
+        real(rp), allocatable :: diff(:, :), diff_occ(:, :), ov_block(:, :)
+        external :: dsymm, dgemm
 
         ! dimension of the history basis
         n_hist = self%n_hist
 
         ! pack the occupied-virtual block between the MOs of every particle channel of
-        ! every difference matrix, filled from the triangle of the channel in the
-        ! column; a channel without occupied orbitals has an empty block, for which
+        ! every difference matrix, whose upper triangle is filled from the triangle of
+        ! the channel in the column, as the symmetric product with the occupied MOs
+        ! reads it; a channel without occupied orbitals has an empty block, for which
         ! BLAS still needs a leading dimension of at least one
         history_rows = self%history_channel_rows()
         packed_rows = self%packed_channel_rows()
@@ -1685,34 +1687,32 @@ contains
         do i = 1, self%orbitals%n_particle
             n_occ = self%mo_channels(i)%n_occ
             n_virt = n_hist - n_occ
-            allocate(occ_diff(n_occ, n_hist), ov_block(n_occ, n_virt))
+            allocate(diff_occ(n_hist, n_occ), ov_block(n_occ, n_virt))
             do k = 1, size(cols, 2, kind=ip)
-                call triangle_to_symm(cols(history_rows(1, i):history_rows(2, i), k), &
-                                      diff)
-                call dgemm("T", "N", n_occ, n_hist, n_hist, 1.0_rp, &
-                           partition(:, :, i), n_hist, diff, n_hist, 0.0_rp, occ_diff, &
+                call triangle_to_upper(cols(history_rows(1, i):history_rows(2, i), k), &
+                                       diff)
+                call dsymm("L", "U", n_hist, n_occ, 1.0_rp, diff, n_hist, &
+                           partition(:, :, i), n_hist, 0.0_rp, diff_occ, n_hist)
+                call dgemm("T", "N", n_occ, n_virt, n_hist, 1.0_rp, diff_occ, n_hist, &
+                           partition(:, n_occ + 1:, i), n_hist, 0.0_rp, ov_block, &
                            max(1_ip, n_occ))
-                call dgemm("N", "N", n_occ, n_virt, n_hist, 1.0_rp, occ_diff, &
-                           max(1_ip, n_occ), partition(:, n_occ + 1:, i), n_hist, &
-                           0.0_rp, ov_block, max(1_ip, n_occ))
                 packed(packed_rows(1, i):packed_rows(2, i), k) = &
                     pack_ov(ov_block, self%mo_channels(i))
             end do
-            deallocate(occ_diff, ov_block)
+            deallocate(diff_occ, ov_block)
         end do
 
     end subroutine pack_differences_density_qn_mo
 
     subroutine pack_differences_density_qn_oao(self, cols, partition, packed)
         !
-        ! this subroutine expresses history columns, the triangles of the difference
-        ! matrices in the history basis of every particle channel, as packed columns,
-        ! their parameters, for the OAO basis the packed antisymmetric projections
-        ! D M (I - D) - (I - D) M D onto the occupied-virtual and virtual-occupied
-        ! subspace of the current density matrix D (the partition), which only take
-        ! products with it
+        ! this subroutine packs history columns, the triangles of the difference
+        ! matrices M in the history basis, into parameters, for the OAO basis the
+        ! occupied-virtual projections D M (I - D) - (I - D) M D with the current
+        ! density matrix D (the partition); since M is symmetric, these equal
+        ! D M - M D = (M D)^T - M D, so that one product M D per matrix suffices
         !
-        use otr_oao, only: project_asymm, pack_asymm
+        use otr_oao, only: pack_add_transpose
 
         class(density_qn_oao_type), intent(in) :: self
         real(rp), intent(in) :: cols(:, :)
@@ -1721,23 +1721,27 @@ contains
 
         integer(ip) :: n_ao, i, k
         integer(ip), allocatable :: history_rows(:, :)
-        real(rp), allocatable :: diff(:, :, :)
+        real(rp), allocatable :: diff(:, :), diff_dm(:, :, :)
+        external :: dsymm
 
         ! number of AOs
         n_ao = self%n_hist
 
-        ! project and pack every difference matrix, filled from the triangles of every
-        ! particle channel in its column
+        ! form the product M D of every difference matrix, whose upper triangle is
+        ! filled from the triangle of every particle channel in its column, and pack
+        ! the commutator (M D)^T - M D
         history_rows = self%history_channel_rows()
-        allocate(packed(self%orbitals%n_param, size(cols, 2)), &
-                 diff(n_ao, n_ao, self%orbitals%n_particle))
+        allocate(packed(self%orbitals%n_param, size(cols, 2)), diff(n_ao, n_ao), &
+                 diff_dm(n_ao, n_ao, self%orbitals%n_particle))
         do k = 1, size(cols, 2, kind=ip)
             do i = 1, self%orbitals%n_particle
-                call triangle_to_symm(cols(history_rows(1, i):history_rows(2, i), k), &
-                                      diff(:, :, i))
+                call triangle_to_upper(cols(history_rows(1, i):history_rows(2, i), k), &
+                                       diff)
+                call dsymm("L", "U", n_ao, n_ao, 1.0_rp, diff, n_ao, &
+                           partition(:, :, i), n_ao, 0.0_rp, diff_dm(:, :, i), n_ao)
             end do
-            packed(:, k) = pack_asymm(project_asymm(diff, partition), &
-                                      self%orbitals%n_param)
+            packed(:, k) = &
+                pack_add_transpose(diff_dm, -1.0_rp, 1.0_rp, self%orbitals%n_param)
         end do
 
     end subroutine pack_differences_density_qn_oao
@@ -1799,13 +1803,15 @@ contains
         ! is built from the occupied-occupied and virtual-virtual blocks of the Fock
         ! matrix) to a trial vector
         !
-        use otr_oao, only: unpack_asymm, hess_x_static_oao, project_asymm, pack_asymm
+        use otr_oao, only: unpack_asymm, hess_x_static_oao, project_ov, &
+                           pack_add_transpose
 
         class(density_qn_oao_type), intent(in) :: self
         real(rp), intent(in) :: x(:)
         real(rp), allocatable :: hess_x(:)
 
         integer(ip) :: n_ao, n_particle
+        real(rp) :: scale
         real(rp), allocatable :: x_full(:, :, :), hess_x_full(:, :, :)
 
         ! number of AOs and number of particles
@@ -1821,12 +1827,9 @@ contains
         ! project, scale and pack the static part; the static part is already confined
         ! to the occupied-virtual and virtual-occupied subspace in exact arithmetic,
         ! but projecting prevents numerical leakage into the redundant subspace
-        hess_x_full = project_asymm(hess_x_full, self%dm_oao)
-        if (n_particle == 1) then
-            hess_x = 4.0_rp * pack_asymm(hess_x_full, size(x, kind=ip))
-        else
-            hess_x = 2.0_rp * pack_asymm(hess_x_full, size(x, kind=ip))
-        end if
+        scale = merge(4.0_rp, 2.0_rp, n_particle == 1)
+        hess_x = pack_add_transpose(project_ov(hess_x_full, self%dm_oao), scale, &
+                                    -scale, size(x, kind=ip))
         deallocate(x_full, hess_x_full)
 
     end function hess_x_static_density_qn_oao
@@ -1939,9 +1942,10 @@ contains
         ! twice the plain dot product <dirs(:, k), x> of the packed history column with
         ! x:
         ! - in the OAO basis, the density response is project_symm of the unpacked x
-        !   and the packed column packs project_asymm of the history matrix, and the
-        !   two projections (on antisymmetric and on symmetric input, respectively) are
-        !   adjoint with respect to the Frobenius inner product
+        !   and the packed column holds the antisymmetric projection
+        !   D M (I - D) - (I - D) M D of the history matrix M, and the two projections
+        !   (on antisymmetric and on symmetric input, respectively) are adjoint with
+        !   respect to the Frobenius inner product
         ! - in the MO basis, the density response has x as both of its off-diagonal
         !   blocks, which vanish between orbitals of different irreps, and the packed
         !   column holds the occupied-virtual block of the symmetric history matrix
@@ -2955,69 +2959,64 @@ contains
 
     end subroutine prepend
 
-    function symm_to_triangle(matrix) result(triangle)
+    function upper_to_triangle(matrix) result(triangle)
         !
         ! this function returns the upper triangles of the symmetric matrices of every
-        ! particle channel, column by column, symmetrized and with the off-diagonal
-        ! elements scaled by sqrt(2), so that the dot product of two triangles is the
-        ! Frobenius inner product of their matrices while a triangle takes half the
-        ! memory of its matrix
+        ! particle channel with the off-diagonal elements scaled by sqrt(2), whose dot
+        ! products are the Frobenius inner products of the matrices and which take half
+        ! their memory, from their upper triangles, one contiguous column at a time;
+        ! the strictly lower triangles, which equal the upper ones up to rounding, are
+        ! not read
         !
         real(rp), intent(in) :: matrix(:, :, :)
         real(rp), allocatable :: triangle(:, :)
 
-        real(rp), parameter :: inv_sqrt2 = 1.0_rp / sqrt(2.0_rp)
+        real(rp), parameter :: sqrt2 = sqrt(2.0_rp)
 
-        integer(ip) :: n, i, j, k, idx
+        integer(ip) :: n, j, k, idx
 
         ! size of the matrices
         n = size(matrix, 1, kind=ip)
 
-        ! scale the symmetrized off-diagonal elements of every column of the upper
-        ! triangle, followed by its diagonal element
+        ! scale the off-diagonal elements of every column of the upper triangle,
+        ! followed by its diagonal element
         allocate(triangle(n * (n + 1) / 2, size(matrix, 3)))
         do k = 1, size(matrix, 3, kind=ip)
             idx = 0
             do j = 1, n
-                do i = 1, j - 1
-                    idx = idx + 1
-                    triangle(idx, k) = inv_sqrt2 * (matrix(i, j, k) + matrix(j, i, k))
-                end do
-                idx = idx + 1
-                triangle(idx, k) = matrix(j, j, k)
+                triangle(idx + 1:idx + j - 1, k) = sqrt2 * matrix(:j - 1, j, k)
+                triangle(idx + j, k) = matrix(j, j, k)
+                idx = idx + j
             end do
         end do
 
-    end function symm_to_triangle
+    end function upper_to_triangle
 
-    subroutine triangle_to_symm(triangle, matrix)
+    subroutine triangle_to_upper(triangle, matrix)
         !
-        ! this subroutine fills a symmetric matrix from its upper triangle with the
-        ! off-diagonal elements scaled by sqrt(2), as symm_to_triangle returns it
+        ! this subroutine fills the upper triangle of a symmetric matrix, the part BLAS
+        ! reads for symmetric products (dsymm), from its upper triangle with the
+        ! off-diagonal elements scaled by sqrt(2), as upper_to_triangle returns it, one
+        ! contiguous column at a time; the strictly lower triangle is left undefined
         !
         real(rp), intent(in) :: triangle(:)
         real(rp), intent(out) :: matrix(:, :)
 
         real(rp), parameter :: inv_sqrt2 = 1.0_rp / sqrt(2.0_rp)
 
-        integer(ip) :: n, i, j, idx
+        integer(ip) :: n, j, idx
 
         ! size of the matrix
         n = size(matrix, 1, kind=ip)
 
-        ! unscale every column of the upper triangle and mirror it, followed by its
-        ! diagonal element
+        ! unscale every column of the upper triangle, followed by its diagonal element
         idx = 0
         do j = 1, n
-            do i = 1, j - 1
-                idx = idx + 1
-                matrix(i, j) = inv_sqrt2 * triangle(idx)
-                matrix(j, i) = matrix(i, j)
-            end do
-            idx = idx + 1
-            matrix(j, j) = triangle(idx)
+            matrix(:j - 1, j) = inv_sqrt2 * triangle(idx + 1:idx + j - 1)
+            matrix(j, j) = triangle(idx + j)
+            idx = idx + j
         end do
 
-    end subroutine triangle_to_symm
+    end subroutine triangle_to_upper
 
 end module otr_density_qn

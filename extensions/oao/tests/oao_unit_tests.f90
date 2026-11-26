@@ -82,12 +82,32 @@ contains
 
     end function ref_pack_asymm
 
-    function ref_project_asymm(matrix, dm_oao) result(projected_matrix)
+    function ref_pack_add_transpose(matrix, alpha, beta, n_param) result(matrix_nonred)
         !
-        ! this function retains only the occupied-virtual and virtual-occupied
-        ! contributions to a matrix in antisymmetric form, reproducing the
-        ! corresponding OAO routine so that tests of routines which project internally
-        ! do not depend on it
+        ! this function packs the strictly upper triangles of alpha M + beta M^T of the
+        ! matrices M of every particle channel, reproducing the corresponding OAO
+        ! routine so that tests of routines which pack internally do not depend on it
+        !
+        real(rp), intent(in) :: matrix(:, :, :), alpha, beta
+        integer(ip), intent(in) :: n_param
+        real(rp) :: matrix_nonred(n_param)
+
+        real(rp) :: combined(size(matrix, 1), size(matrix, 2), size(matrix, 3))
+        integer(ip) :: k
+
+        do k = 1, size(matrix, 3, kind=ip)
+            combined(:, :, k) = alpha * matrix(:, :, k) + &
+                                beta * transpose(matrix(:, :, k))
+        end do
+        matrix_nonred = ref_pack_asymm(combined, n_param)
+
+    end function ref_pack_add_transpose
+
+    function ref_project_ov(matrix, dm_oao) result(projected_matrix)
+        !
+        ! this function projects a matrix onto the occupied-virtual block of the
+        ! density matrix D as D M (I - D), reproducing the corresponding OAO routine so
+        ! that tests of routines which project internally do not depend on it
         !
         use opentrustregion_unit_tests, only: identity_matrix
 
@@ -101,14 +121,12 @@ contains
             ! construct projection matrix on virtual space
             proj_v = identity_matrix(size(matrix, 1, kind=ip)) - dm_oao(:, :, i)
 
-            ! construct virtual-occupied and occupied-virtual contributions
+            ! construct occupied-virtual block
             projected_matrix(:, :, i) = matmul(dm_oao(:, :, i), &
                                                matmul(matrix(:, :, i), proj_v))
-            projected_matrix(:, :, i) = projected_matrix(:, :, i) - &
-                                        transpose(projected_matrix(:, :, i))
         end do
 
-    end function ref_project_asymm
+    end function ref_project_ov
 
     function ref_project_symm(x_full, dm_oao) result(delta_dm)
         !
@@ -160,16 +178,14 @@ contains
         integer(ip), intent(in) :: n_param
         real(rp) :: hess_x(n_param)
 
-        real(rp) :: hess_x_full(size(x_full, 1), size(x_full, 2), size(x_full, 3))
+        real(rp) :: scale
 
         ! project the combined static and response contributions onto the
-        ! occupied-virtual and virtual-occupied subspace, matching the production code
-        hess_x_full = ref_project_asymm( &
-            ref_hess_x_static_oao(x_full, fock_oo, fock_vv) + response, dm_oao)
-
-        ! pack Hessian linear transformation
-        hess_x = merge(4.0_rp, 2.0_rp, size(x_full, 3) == 1) * &
-                 ref_pack_asymm(hess_x_full, n_param)
+        ! occupied-virtual and virtual-occupied subspace, matching the production code,
+        ! and pack and scale the Hessian linear transformation
+        scale = merge(4.0_rp, 2.0_rp, size(x_full, 3) == 1)
+        hess_x = ref_pack_add_transpose(ref_project_ov(ref_hess_x_static_oao( &
+            x_full, fock_oo, fock_vv) + response, dm_oao), scale, -scale, n_param)
 
     end function ref_hess_x_oao
 
@@ -273,8 +289,8 @@ contains
         real(rp) :: vector(n_param)
 
         call random_number(vector)
-        vector = ref_pack_asymm(ref_project_asymm( &
-            ref_unpack_asymm(vector, n_particle, n_ao), dm_oao), n_param)
+        vector = ref_pack_add_transpose(ref_project_ov(ref_unpack_asymm( &
+            vector, n_particle, n_ao), dm_oao), 1.0_rp, -1.0_rp, n_param)
 
     end function generate_random_nonredundant_vector
 
@@ -1887,8 +1903,8 @@ contains
         oao%solver_level%host%context => host_context
 
         ! initialize expected vector
-        expected = ref_pack_asymm(ref_project_asymm( &
-            ref_unpack_asymm(vector, n_particle, n_ao), dm_oao), n_param)
+        expected = ref_pack_add_transpose(ref_project_ov(ref_unpack_asymm( &
+            vector, n_particle, n_ao), dm_oao), 1.0_rp, -1.0_rp, n_param)
 
         ! call routine with the level of the stability check and determine if values of
         ! resulting vector match without a projection of the host
@@ -2645,12 +2661,12 @@ contains
 
     end function test_hess_x_static_oao
 
-    logical(c_bool) function test_project_asymm() bind(C)
+    logical(c_bool) function test_project_ov() bind(C)
         !
-        ! this function tests the function which retains only the occupied-virtual and
-        ! virtual-occupied contributions to a matrix in antisymmetric form
+        ! this function tests the function which projects a matrix onto the
+        ! occupied-virtual block of a density matrix D as D M (I - D)
         !
-        use otr_oao, only: project_asymm
+        use otr_oao, only: project_ov
         use otr_common_test_reference, only: n_particle, n_occ, n_ao_random => n_ao
         use otr_common_unit_tests, only: generate_random_density_matrix
 
@@ -2663,7 +2679,7 @@ contains
         integer(ip) :: i
 
         ! assume tests pass
-        test_project_asymm = .true.
+        test_project_ov = .true.
 
         ! initialize matrices and density matrices, each occupying a single, distinct
         ! orbital only
@@ -2677,48 +2693,48 @@ contains
         dm_oao(1, 1, 1) = 1.0_rp
         dm_oao(2, 2, 2) = 1.0_rp
 
-        ! initialize expected matrices, where only the antisymmetrized occupied-virtual
-        ! elements survive
-        expected(:, :, 1) = reshape([0.0_rp, -4.0_rp, -7.0_rp, &
+        ! initialize expected matrices, where only the elements between the occupied
+        ! and the virtual orbitals survive
+        expected(:, :, 1) = reshape([0.0_rp, 0.0_rp, 0.0_rp, &
                                      4.0_rp, 0.0_rp, 0.0_rp, &
                                      7.0_rp, 0.0_rp, 0.0_rp], [n_ao, n_ao])
         expected(:, :, 2) = reshape([0.0_rp, 8.0_rp, 0.0_rp, &
-                                     -8.0_rp, 0.0_rp, -2.0_rp, &
+                                     0.0_rp, 0.0_rp, 0.0_rp, &
                                      0.0_rp, 2.0_rp, 0.0_rp], [n_ao, n_ao])
 
         ! call routine and determine if dimensions and values of resulting matrix match
-        projected_matrix = project_asymm(matrix, dm_oao)
+        projected_matrix = project_ov(matrix, dm_oao)
         if (size(projected_matrix, 1) /= n_ao .or. &
             size(projected_matrix, 3) /= n_particle) then
-            write(stderr, *) "test_project_asymm failed: Incorrect matrix dimensions."
-            test_project_asymm = .false.
+            write(stderr, *) "test_project_ov failed: Incorrect matrix dimensions."
+            test_project_ov = .false.
         else if (.not. is_at_most(norm2(projected_matrix - expected), tol)) then
-            write(stderr, *) "test_project_asymm failed: Incorrect matrix values."
-            test_project_asymm = .false.
+            write(stderr, *) "test_project_ov failed: Incorrect matrix values."
+            test_project_ov = .false.
         end if
 
         ! call routine for random matrices which are not symmetric and random density
         ! matrices with the shared occupations, of which some occupy several orbitals,
         ! so that the occupied-occupied part, which the projection onto the virtual
-        ! space removes, does not vanish after the antisymmetrization, and determine if
-        ! the result matches the reference
+        ! space removes, does not vanish, and determine if the result matches the
+        ! reference
         call random_number(random_matrix)
         do i = 1, n_particle
             random_dm(:, :, i) = generate_random_density_matrix(n_ao_random, n_occ(i))
         end do
-        projected_matrix = project_asymm(random_matrix, random_dm)
+        projected_matrix = project_ov(random_matrix, random_dm)
         if (any(shape(projected_matrix) /= shape(random_matrix))) then
-            write(stderr, *) "test_project_asymm failed: Incorrect matrix "// &
-                "dimensions for random density matrices."
-            test_project_asymm = .false.
-        else if (.not. is_at_most(norm2(projected_matrix - ref_project_asymm( &
-            random_matrix, random_dm)), tol)) then
-            write(stderr, *) "test_project_asymm failed: Incorrect matrix values "// &
+            write(stderr, *) "test_project_ov failed: Incorrect matrix dimensions "// &
                 "for random density matrices."
-            test_project_asymm = .false.
+            test_project_ov = .false.
+        else if (.not. is_at_most(norm2(projected_matrix - ref_project_ov( &
+            random_matrix, random_dm)), tol)) then
+            write(stderr, *) "test_project_ov failed: Incorrect matrix values for "// &
+                "random density matrices."
+            test_project_ov = .false.
         end if
 
-    end function test_project_asymm
+    end function test_project_ov
 
     logical(c_bool) function test_project_symm() bind(C)
         !
@@ -2884,8 +2900,9 @@ contains
         use otr_oao, only: unpack_asymm
         use otr_common_test_reference, only: n_particle
 
-        integer(ip), parameter :: n_ao = 3
-        real(rp) :: expected(n_ao, n_ao, n_particle)
+        integer(ip), parameter :: n_ao = 3, n_ao_large = 100
+        real(rp) :: expected(n_ao, n_ao, n_particle), &
+                    large(n_particle * n_ao_large * (n_ao_large - 1) / 2)
         real(rp), allocatable :: matrix(:, :, :)
 
         ! assume tests pass
@@ -2914,6 +2931,18 @@ contains
             test_unpack_asymm = .false.
         end if
         deallocate(matrix)
+
+        ! call routine for random parameters of matrices larger than the width of the
+        ! tiles the routine works in, so that tiles off the diagonal and a partial last
+        ! tile are unpacked too, and determine if they match the independent reference
+        call random_number(large)
+        matrix = unpack_asymm(large, n_particle, n_ao_large)
+        if (.not. all(is_close(matrix, &
+                               ref_unpack_asymm(large, n_particle, n_ao_large)))) then
+            write(stderr, *) "test_unpack_asymm failed: Incorrect matrix values "// &
+                "for matrices spanning several tiles."
+            test_unpack_asymm = .false.
+        end if
 
     end function test_unpack_asymm
 
@@ -2956,5 +2985,63 @@ contains
         deallocate(matrix_nonred)
 
     end function test_pack_asymm
+
+    logical(c_bool) function test_add_transpose() bind(C)
+        !
+        ! this function tests the subroutine which replaces a square matrix M in place
+        ! by alpha M + beta M^T
+        !
+        use otr_oao, only: add_transpose
+
+        ! a size larger than the width of the tiles the routine works in, so that tiles
+        ! off the diagonal and a partial last tile are combined too
+        integer(ip), parameter :: n = 100
+        real(rp), parameter :: alpha = 0.3_rp, beta = -1.7_rp
+
+        real(rp) :: matrix(n, n), expected(n, n)
+
+        ! assume tests pass
+        test_add_transpose = .true.
+
+        ! call routine for a random matrix and determine if the result matches
+        call random_number(matrix)
+        expected = alpha * matrix + beta * transpose(matrix)
+        call add_transpose(matrix, alpha, beta)
+        if (.not. all(is_close(matrix, expected))) then
+            write(stderr, *) "test_add_transpose failed: Incorrect matrix."
+            test_add_transpose = .false.
+        end if
+
+    end function test_add_transpose
+
+    logical(c_bool) function test_pack_add_transpose() bind(C)
+        !
+        ! this function tests the function which packs the strictly upper triangles of
+        ! alpha M + beta M^T of the matrices M of every particle channel
+        !
+        use otr_oao, only: pack_add_transpose
+        use otr_common_test_reference, only: n_particle
+
+        ! a size larger than the width of the tiles the routine works in, so that tiles
+        ! off the diagonal and a partial last tile are packed too
+        integer(ip), parameter :: n = 100, n_param = n_particle * n * (n - 1) / 2
+        real(rp), parameter :: alpha = 0.3_rp, beta = -1.7_rp
+
+        real(rp) :: matrix(n, n, n_particle)
+
+        ! assume tests pass
+        test_pack_add_transpose = .true.
+
+        ! call routine for random matrices and determine if the result matches the
+        ! independent reference
+        call random_number(matrix)
+        if (.not. all(is_close(pack_add_transpose(matrix, alpha, beta, n_param), &
+                               ref_pack_add_transpose(matrix, alpha, beta, n_param)))) &
+            then
+            write(stderr, *) "test_pack_add_transpose failed: Incorrect parameters."
+            test_pack_add_transpose = .false.
+        end if
+
+    end function test_pack_add_transpose
 
 end module otr_oao_unit_tests

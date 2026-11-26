@@ -1558,9 +1558,9 @@ contains
         !
         ! this subroutine calculates the inverse square root of a symmetric positive
         ! definite matrix that is the identity up to a perturbation E = A - I, such as
-        ! the overlap matrix of orthonormal orbitals after a rotation, from the series
-        ! I - E / 2 + 3 E^2 / 8, whose remainder is bounded by 5 ||E||^3 / 16 and thus
-        ! below rounding for the Frobenius norms the series is used for, and from the
+        ! the overlap matrix of orthonormal orbitals after a rotation, from the
+        ! first-order series I - E / 2, whose remainder of about 3 ||E||^2 / 8 is below
+        ! rounding for the Frobenius norms the series is used for, and from the
         ! eigendecomposition of A otherwise
         !
         real(rp), intent(in) :: A(:, :)
@@ -1569,12 +1569,11 @@ contains
         integer(ip), intent(out) :: error
 
         ! largest Frobenius norm of the perturbation for which the series is used
-        real(rp), parameter :: series_max_norm = 1e-5_rp
+        real(rp), parameter :: series_max_norm = 1e-8_rp
 
         integer(ip) :: n, i
         real(rp), allocatable :: e(:, :), sqrtA(:, :)
         real(rp), external :: dnrm2
-        external :: dgemm
 
         ! initialize error flag
         error = 0
@@ -1594,9 +1593,8 @@ contains
             return
         end if
 
-        ! sum the series I - E / 2 + 3 E^2 / 8
+        ! sum the series I - E / 2
         inv_sqrtA = -0.5_rp * e
-        call dgemm("N", "N", n, n, n, 0.375_rp, e, n, e, n, 1.0_rp, inv_sqrtA, n)
         do i = 1, n
             inv_sqrtA(i, i) = inv_sqrtA(i, i) + 1.0_rp
         end do

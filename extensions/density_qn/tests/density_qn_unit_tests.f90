@@ -491,11 +491,11 @@ contains
 
     end subroutine setup_empty_history
 
-    function ref_symm_to_triangle(matrix) result(triangle)
+    function ref_upper_to_triangle(matrix) result(triangle)
         !
-        ! this function independently reproduces the upper triangles of the
-        ! symmetrized matrices of every particle channel, column by column, with the
-        ! off-diagonal elements scaled by sqrt(2)
+        ! this function independently reproduces the upper triangles of the matrices of
+        ! every particle channel, column by column, with the off-diagonal elements
+        ! scaled by sqrt(2)
         !
         real(rp), intent(in) :: matrix(:, :, :)
         real(rp), allocatable :: triangle(:, :)
@@ -508,12 +508,11 @@ contains
         col = spread([(i, i=1, n)], 1, n)
         allocate(triangle(n * (n + 1) / 2, size(matrix, 3)))
         do k = 1, size(matrix, 3, kind=ip)
-            triangle(:, k) = pack(merge(1.0_rp, sqrt(2.0_rp), row == col) * 0.5_rp * &
-                                  (matrix(:, :, k) + transpose(matrix(:, :, k))), &
-                                  row <= col)
+            triangle(:, k) = pack( &
+                merge(1.0_rp, sqrt(2.0_rp), row == col) * matrix(:, :, k), row <= col)
         end do
 
-    end function ref_symm_to_triangle
+    end function ref_upper_to_triangle
 
     function ref_triangle_to_symm(triangle, n) result(matrix)
         !
@@ -556,10 +555,10 @@ contains
 
         allocate(history(size(dms, 4)))
         do k = 1, size(dms, 4, kind=ip)
-            history(k)%dm = ref_symm_to_triangle(dms(:, :, :, k))
-            history(k)%v_coulomb = ref_symm_to_triangle(v_coulomb(:, :, :, k))
-            history(k)%v_exchange = ref_symm_to_triangle(v_exchange(:, :, :, k))
-            history(k)%v_nonlinear = ref_symm_to_triangle(v_nonlinear(:, :, :, k))
+            history(k)%dm = ref_upper_to_triangle(dms(:, :, :, k))
+            history(k)%v_coulomb = ref_upper_to_triangle(v_coulomb(:, :, :, k))
+            history(k)%v_exchange = ref_upper_to_triangle(v_exchange(:, :, :, k))
+            history(k)%v_nonlinear = ref_upper_to_triangle(v_nonlinear(:, :, :, k))
         end do
 
     end function history_entries
@@ -1290,10 +1289,10 @@ contains
             point_hist = in_history_basis(reshape( &
                 [dm_hist, current(:, :, :, 1), current(:, :, :, 2), &
                  current(:, :, :, n_pot)], [shape(dm_hist), 4]))
-            density_qn%dm_current = ref_symm_to_triangle(point_hist(:, :, :, 1))
-            density_qn%v_coulomb = ref_symm_to_triangle(point_hist(:, :, :, 2))
-            density_qn%v_exchange = ref_symm_to_triangle(point_hist(:, :, :, 3))
-            density_qn%v_nonlinear = ref_symm_to_triangle(point_hist(:, :, :, 4))
+            density_qn%dm_current = ref_upper_to_triangle(point_hist(:, :, :, 1))
+            density_qn%v_coulomb = ref_upper_to_triangle(point_hist(:, :, :, 2))
+            density_qn%v_exchange = ref_upper_to_triangle(point_hist(:, :, :, 3))
+            density_qn%v_nonlinear = ref_upper_to_triangle(point_hist(:, :, :, 4))
             if (n_particle == 1) then
                 density_qn%evaluate_dm_cs => mock_evaluate_dm_cs
             else
@@ -4221,7 +4220,7 @@ contains
             ! packed columns are correct
             allocate(cols(n_part * n_mo * (n_mo + 1) / 2, n_list))
             do k = 1, n_list
-                cols(:, k) = reshape(ref_symm_to_triangle(diff(:, :, :, k)), &
+                cols(:, k) = reshape(ref_upper_to_triangle(diff(:, :, :, k)), &
                                      [size(cols, 1)])
             end do
             call density_qn%pack_differences(cols, partition, packed)
@@ -4252,7 +4251,7 @@ contains
         use otr_common_test_reference, only: n_ao, n_particle, n_occ
         use opentrustregion_unit_tests, only: generate_random_symm_matrix
         use otr_common_unit_tests, only: generate_random_density_matrix
-        use otr_oao_unit_tests, only: ref_project_asymm, ref_pack_asymm
+        use otr_oao_unit_tests, only: ref_project_ov, ref_pack_add_transpose
 
         integer(ip), parameter :: n_list = 2
 
@@ -4277,8 +4276,8 @@ contains
             end do
         end do
         do k = 1, n_list
-            expected(:, k) = &
-                ref_pack_asymm(ref_project_asymm(diff(:, :, :, k), dm_oao), n_param)
+            expected(:, k) = ref_pack_add_transpose( &
+                ref_project_ov(diff(:, :, :, k), dm_oao), 1.0_rp, -1.0_rp, n_param)
         end do
         allocate(oao)
         oao%n_ao = n_ao
@@ -4289,7 +4288,7 @@ contains
         ! call routine for the flattened difference matrices and determine if the
         ! packed columns are correct
         do k = 1, n_list
-            cols(:, k) = reshape(ref_symm_to_triangle(diff(:, :, :, k)), &
+            cols(:, k) = reshape(ref_upper_to_triangle(diff(:, :, :, k)), &
                                  [size(cols, 1)])
         end do
         call density_qn%pack_differences(cols, dm_oao, packed)
@@ -6540,80 +6539,89 @@ contains
 
     end function test_prepend
 
-    logical(c_bool) function test_symm_to_triangle() bind(C)
+    logical(c_bool) function test_upper_to_triangle() bind(C)
         !
         ! this function tests the function which returns the upper triangles of the
         ! symmetric matrices of every particle channel with the off-diagonal elements
         ! scaled by sqrt(2), whose dot products are the Frobenius inner products of
-        ! their symmetrized matrices
+        ! their matrices, reading only their upper triangles
         !
-        use otr_density_qn, only: symm_to_triangle
+        use otr_density_qn, only: upper_to_triangle
         use otr_common_test_reference, only: n_particle
 
         integer(ip), parameter :: n = 4
 
         real(rp) :: matrices(n, n, n_particle, 2), symm(n, n, n_particle, 2)
         real(rp), allocatable :: triangles(:, :, :)
-        integer(ip) :: j, k
+        integer(ip) :: i, j, k
 
         ! assume tests pass
-        test_symm_to_triangle = .true.
+        test_upper_to_triangle = .true.
 
-        ! random matrices, which are generically asymmetric, and their symmetrized
-        ! counterparts
+        ! random symmetric matrices and copies of them whose strictly lower triangle is
+        ! random, which the routine must not read
+        call random_number(symm)
         call random_number(matrices)
         do k = 1, 2
             do j = 1, n_particle
-                symm(:, :, j, k) = &
-                    0.5_rp * (matrices(:, :, j, k) + transpose(matrices(:, :, j, k)))
+                symm(:, :, j, k) = 0.5_rp * &
+                                   (symm(:, :, j, k) + transpose(symm(:, :, j, k)))
+                do i = 1, n
+                    matrices(:i, i, j, k) = symm(:i, i, j, k)
+                end do
             end do
         end do
 
         ! call routine and determine if the triangles match the independent reference
-        ! and if their dot products are the Frobenius inner products of the
-        ! symmetrized matrices
+        ! of the symmetric matrices and if their dot products are the Frobenius inner
+        ! products of these
         allocate(triangles(n * (n + 1) / 2, n_particle, 2))
         do k = 1, 2
-            triangles(:, :, k) = symm_to_triangle(matrices(:, :, :, k))
+            triangles(:, :, k) = upper_to_triangle(matrices(:, :, :, k))
         end do
         if (.not. all(is_close(triangles(:, :, 1), &
-                               ref_symm_to_triangle(matrices(:, :, :, 1))))) then
-            write(stderr, *) "test_symm_to_triangle failed: Incorrect triangles."
-            test_symm_to_triangle = .false.
+                               ref_upper_to_triangle(symm(:, :, :, 1))))) then
+            write(stderr, *) "test_upper_to_triangle failed: Incorrect triangles."
+            test_upper_to_triangle = .false.
         end if
         if (.not. is_close(sum(triangles(:, :, 1) * triangles(:, :, 2)), &
                            sum(symm(:, :, :, 1) * symm(:, :, :, 2)))) then
-            write(stderr, *) "test_symm_to_triangle failed: Dot product of the "// &
+            write(stderr, *) "test_upper_to_triangle failed: Dot product of the "// &
                 "triangles is not the Frobenius inner product of the matrices."
-            test_symm_to_triangle = .false.
+            test_upper_to_triangle = .false.
         end if
 
-    end function test_symm_to_triangle
+    end function test_upper_to_triangle
 
-    logical(c_bool) function test_triangle_to_symm() bind(C)
+    logical(c_bool) function test_triangle_to_upper() bind(C)
         !
-        ! this function tests the subroutine which fills a symmetric matrix from its
-        ! upper triangle with the off-diagonal elements scaled by sqrt(2)
+        ! this function tests the subroutine which fills the upper triangle of a
+        ! symmetric matrix from its upper triangle with the off-diagonal elements
+        ! scaled by sqrt(2)
         !
-        use otr_density_qn, only: triangle_to_symm
+        use otr_density_qn, only: triangle_to_upper
 
         integer(ip), parameter :: n = 4
 
-        real(rp) :: triangle(n * (n + 1) / 2, 1), matrix(n, n)
+        real(rp) :: triangle(n * (n + 1) / 2, 1), matrix(n, n), expected(n, n, 1)
+        logical :: upper(n, n)
+        integer(ip) :: i, j
 
         ! assume tests pass
-        test_triangle_to_symm = .true.
+        test_triangle_to_upper = .true.
 
-        ! call routine for a random triangle and determine if it is filled into the
-        ! symmetric matrix the independent reference returns
+        ! call routine for a random triangle and determine if the upper triangle of the
+        ! matrix is that of the symmetric matrix the independent reference returns
         call random_number(triangle)
-        call triangle_to_symm(triangle(:, 1), matrix)
-        if (.not. all(is_close(reshape(matrix, [n, n, 1]), &
-                               ref_triangle_to_symm(triangle, n)))) then
-            write(stderr, *) "test_triangle_to_symm failed: Incorrect matrix."
-            test_triangle_to_symm = .false.
+        call triangle_to_upper(triangle(:, 1), matrix)
+        expected = ref_triangle_to_symm(triangle, n)
+        upper = reshape([((i <= j, i=1, n), j=1, n)], [n, n])
+        if (.not. all(is_close(pack(matrix, upper), pack(expected(:, :, 1), upper)))) &
+            then
+            write(stderr, *) "test_triangle_to_upper failed: Incorrect upper triangle."
+            test_triangle_to_upper = .false.
         end if
 
-    end function test_triangle_to_symm
+    end function test_triangle_to_upper
 
 end module otr_density_qn_unit_tests

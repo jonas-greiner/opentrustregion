@@ -30,6 +30,11 @@ module otr_oao
     ! errors they detect themselves
     integer(ip), parameter :: error_oao = 5200
 
+    ! width of the square tiles in which matrices are combined with their transpose,
+    ! whose 64 x 64 elements (32 KB) stay in the first-level cache of current
+    ! processors while the elements across columns are accessed
+    integer(ip), parameter :: transpose_tile = 64
+
     ! orbitals parameterized in the OAO basis, which points to the density matrix of
     ! the caller, which it updates in place
     type, extends(orbital_basis_type) :: oao_type
@@ -421,6 +426,7 @@ contains
         class(*), intent(in), pointer :: context
 
         integer(ip) :: n_ao, n_particle, n_param
+        real(rp) :: scale
         real(rp), allocatable :: x_full(:, :, :), dm_response(:, :, :), &
                                  fock_response(:, :, :), hess_x_full(:, :, :)
 
@@ -481,17 +487,12 @@ contains
         ! confined to that subspace in exact arithmetic, but the projection on the full
         ! Hessian linear transformation is free since the Fock response has to be
         ! projected anyways and the full projection can prevent some numerical leakage
-        ! into the redundant subspace
-        hess_x_full = project_asymm(hess_x_full + fock_response, self%dm_oao)
-        deallocate(fock_response)
-
-        ! pack Hessian linear transformation
-        if (self%n_particle == 1) then
-            hess_x = 4.0_rp * pack_asymm(hess_x_full, self%n_param)
-        else
-            hess_x = 2.0_rp * pack_asymm(hess_x_full, self%n_param)
-        end if
-        deallocate(hess_x_full)
+        ! into the redundant subspace, and pack and scale the Hessian linear
+        ! transformation
+        scale = merge(4.0_rp, 2.0_rp, self%n_particle == 1)
+        hess_x = pack_add_transpose(project_ov( &
+            hess_x_full + fock_response, self%dm_oao), scale, -scale, self%n_param)
+        deallocate(fock_response, hess_x_full)
 
     end subroutine hess_x_oao
 
@@ -511,7 +512,7 @@ contains
         class(*), intent(in), pointer :: context
 
         type(extension_level_type), pointer :: level
-        real(rp), allocatable :: vector_full(:, :, :), projected_vector_full(:, :, :)
+        real(rp), allocatable :: vector_full(:, :, :)
 
         ! initialize error flag
         error = 0
@@ -519,13 +520,10 @@ contains
         ! unpack vector
         vector_full = unpack_asymm(vector, self%n_particle, self%n_ao)
 
-        ! project vector onto occupied-virtual and virtual-occupied subspace
-        projected_vector_full = project_asymm(vector_full, self%dm_oao)
+        ! project vector onto occupied-virtual and virtual-occupied subspace and pack it
+        vector = pack_add_transpose(project_ov(vector_full, self%dm_oao), 1.0_rp, &
+                                    -1.0_rp, size(vector, kind=ip))
         deallocate(vector_full)
-
-        ! pack vector
-        vector = pack_asymm(projected_vector_full, size(vector, kind=ip))
-        deallocate(projected_vector_full)
 
         ! apply the host's projection (e.g. onto the rotations a symmetry allows) last,
         ! so that its constraints hold exactly; the result lies in both subspaces where
@@ -1008,21 +1006,22 @@ contains
             call dgemm("N", "N", n_ao, n_ao, n_ao, 1.0_rp, &
                        fock_vv(:, :, i) - fock_oo(:, :, i), n_ao, x_full(:, :, i), &
                        n_ao, 0.0_rp, hess_x_full(:, :, i), n_ao)
-            hess_x_full(:, :, i) = hess_x_full(:, :, i) - &
-                                   transpose(hess_x_full(:, :, i))
+            call add_transpose(hess_x_full(:, :, i), 1.0_rp, -1.0_rp)
         end do
 
     end function hess_x_static_oao
 
-    function project_asymm(matrix, dm_oao) result(projected_matrix)
+    function project_ov(matrix, dm_oao) result(projected_matrix)
         !
-        ! this function projects a matrix onto the occupied-virtual and
-        ! virtual-occupied subspace of the provided density matrix and returns the
-        ! result in antisymmetric form, discarding the redundant occupied-occupied and
-        ! virtual-virtual contributions; for a symmetric matrix (e.g. a Fock response)
-        ! this antisymmetrizes the retained occupied-virtual block, while for an
-        ! already antisymmetric matrix (e.g. an orbital rotation) it reproduces its
-        ! occupied-virtual and virtual-occupied contributions unchanged
+        ! this function projects a matrix onto the occupied-virtual block of the
+        ! provided density matrix D as D M (I - D), whose difference with its
+        ! transpose, which pack_add_transpose packs, is the projection onto the
+        ! occupied-virtual and virtual-occupied subspace in antisymmetric form,
+        ! discarding the redundant occupied-occupied and virtual-virtual contributions;
+        ! for a symmetric matrix (e.g. a Fock response) this antisymmetrizes the
+        ! retained occupied-virtual block, while for an already antisymmetric matrix
+        ! (e.g. an orbital rotation) it reproduces its occupied-virtual and
+        ! virtual-occupied contributions unchanged
         !
         real(rp), intent(in) :: matrix(:, :, :), dm_oao(:, :, :)
         real(rp), allocatable :: projected_matrix(:, :, :)
@@ -1049,14 +1048,10 @@ contains
                        proj_v, n_ao, 0.0_rp, temp, n_ao)
             call dgemm("N", "N", n_ao, n_ao, n_ao, 1.0_rp, dm_oao(:, :, i), n_ao, &
                        temp, n_ao, 0.0_rp, projected_matrix(:, :, i), n_ao)
-
-            ! antisymmetrize to add the virtual-occupied contributions
-            projected_matrix(:, :, i) = projected_matrix(:, :, i) - &
-                                        transpose(projected_matrix(:, :, i))
         end do
         deallocate(proj_v, temp)
 
-    end function project_asymm
+    end function project_ov
 
     function project_symm(x_full, dm_oao) result(projected_matrix)
         !
@@ -1083,7 +1078,8 @@ contains
                        x_full(:, :, i), n_ao, 0.0_rp, temp, n_ao)
 
             ! symmetrize to get density matrix response
-            projected_matrix(:, :, i) = temp + transpose(temp)
+            projected_matrix(:, :, i) = temp
+            call add_transpose(projected_matrix(:, :, i), 1.0_rp, 1.0_rp)
         end do
         deallocate(temp)
 
@@ -1149,27 +1145,34 @@ contains
     function unpack_asymm(matrix_nonred, n_particle, n_ao) result(matrix)
         !
         ! this function unpacks an antisymmetric matrix and returns the resulting
-        ! unpacked matrix
+        ! unpacked matrix, every element of the strictly upper triangle and its negated
+        ! mirror element in one pass, in square tiles, so that the elements of the
+        ! lower triangle, which lie across columns, stay in cache
         !
         real(rp), intent(in) :: matrix_nonred(:)
         integer(ip), intent(in) :: n_particle, n_ao
         real(rp), allocatable :: matrix(:, :, :)
 
-        integer(ip) :: i, j, k, idx
+        integer(ip) :: i, j, k, i_tile, j_tile, offset
 
-        ! initialize full matrix
+        ! unpack the parameters of every particle channel, of which column j holds the
+        ! j - 1 above the diagonal, after the (j - 1) (j - 2) / 2 of the columns before
         allocate(matrix(n_ao, n_ao, n_particle))
-        matrix = 0.0_rp
-
-        ! unpack asymmetric matrix
-        idx = 1
         do k = 1, n_particle
-            do j = 1, n_ao
-                do i = 1, j - 1
-                    matrix(i, j, k) = matrix_nonred(idx)
-                    matrix(j, i, k) = -matrix_nonred(idx)
-                    idx = idx + 1
+            offset = (k - 1) * n_ao * (n_ao - 1) / 2
+            do j_tile = 1, n_ao, transpose_tile
+                do i_tile = 1, j_tile, transpose_tile
+                    do j = j_tile, min(j_tile + transpose_tile - 1, n_ao)
+                        do i = i_tile, min(i_tile + transpose_tile - 1, j - 1)
+                            matrix(i, j, k) = &
+                                matrix_nonred(offset + (j - 1) * (j - 2) / 2 + i)
+                            matrix(j, i, k) = -matrix(i, j, k)
+                        end do
+                    end do
                 end do
+            end do
+            do j = 1, n_ao
+                matrix(j, j, k) = 0.0_rp
             end do
         end do
 
@@ -1184,22 +1187,96 @@ contains
         integer(ip), intent(in) :: n_param
         real(rp), allocatable :: matrix_nonred(:)
 
-        integer(ip) :: idx, i, j, k
+        integer(ip) :: idx, j, k
 
         ! allocate non-redundant parameter vector
         allocate(matrix_nonred(n_param))
 
-        ! pack antisymmetric matrix
-        idx = 1
-        do k = 1, size(matrix, 3)
-            do j = 1, size(matrix, 2)
-                do i = 1, j - 1
-                    matrix_nonred(idx) = matrix(i, j, k)
-                    idx = idx + 1
-                end do
+        ! pack the strictly upper triangle of every particle channel, one contiguous
+        ! column at a time
+        idx = 0
+        do k = 1, size(matrix, 3, kind=ip)
+            do j = 1, size(matrix, 2, kind=ip)
+                matrix_nonred(idx + 1:idx + j - 1) = matrix(:j - 1, j, k)
+                idx = idx + j - 1
             end do
         end do
 
     end function pack_asymm
+
+    subroutine add_transpose(matrix, alpha, beta)
+        !
+        ! this subroutine replaces a square matrix M in place by alpha M + beta M^T,
+        ! pair by pair of the elements mirrored across the diagonal, in square tiles,
+        ! so that the elements of the lower triangle, which lie across columns, stay in
+        ! cache, unlike in an element-wise transposition
+        !
+        real(rp), intent(inout) :: matrix(:, :)
+        real(rp), intent(in) :: alpha, beta
+
+        integer(ip) :: n, i, j, i_tile, j_tile
+        real(rp) :: upper, lower
+
+        ! size of the matrix
+        n = size(matrix, 1, kind=ip)
+
+        ! combine every pair of off-diagonal elements, tile by tile
+        do j_tile = 1, n, transpose_tile
+            do i_tile = 1, j_tile, transpose_tile
+                do j = j_tile, min(j_tile + transpose_tile - 1, n)
+                    do i = i_tile, min(i_tile + transpose_tile - 1, j - 1)
+                        upper = matrix(i, j)
+                        lower = matrix(j, i)
+                        matrix(i, j) = alpha * upper + beta * lower
+                        matrix(j, i) = alpha * lower + beta * upper
+                    end do
+                end do
+            end do
+        end do
+
+        ! scale the diagonal, which is its own transpose
+        do j = 1, n
+            matrix(j, j) = (alpha + beta) * matrix(j, j)
+        end do
+
+    end subroutine add_transpose
+
+    function pack_add_transpose(matrix, alpha, beta, n_param) result(matrix_nonred)
+        !
+        ! this function packs the strictly upper triangles of alpha M + beta M^T of the
+        ! matrices M of every particle channel into a parameter vector, which is that
+        ! of an antisymmetric matrix for alpha = -beta, without forming them, in square
+        ! tiles, so that the elements of the lower triangle, which lie across columns,
+        ! stay in cache
+        !
+        real(rp), intent(in) :: matrix(:, :, :)
+        real(rp), intent(in) :: alpha, beta
+        integer(ip), intent(in) :: n_param
+        real(rp), allocatable :: matrix_nonred(:)
+
+        integer(ip) :: n, i, j, k, i_tile, j_tile, offset
+
+        ! size of the matrices
+        n = size(matrix, 1, kind=ip)
+
+        ! pack the combined elements of every particle channel, of which column j holds
+        ! the j - 1 above the diagonal, after the (j - 1) (j - 2) / 2 of the columns
+        ! before
+        allocate(matrix_nonred(n_param))
+        do k = 1, size(matrix, 3, kind=ip)
+            offset = (k - 1) * n * (n - 1) / 2
+            do j_tile = 1, n, transpose_tile
+                do i_tile = 1, j_tile, transpose_tile
+                    do j = j_tile, min(j_tile + transpose_tile - 1, n)
+                        do i = i_tile, min(i_tile + transpose_tile - 1, j - 1)
+                            matrix_nonred(offset + (j - 1) * (j - 2) / 2 + i) = &
+                                alpha * matrix(i, j, k) + beta * matrix(j, i, k)
+                        end do
+                    end do
+                end do
+            end do
+        end do
+
+    end function pack_add_transpose
 
 end module otr_oao

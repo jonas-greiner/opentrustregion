@@ -3846,13 +3846,13 @@ contains
         call setup_settings(settings, context)
 
         do icase = 1, size(cases)
-            ! perturb the identity by a random symmetric matrix of Frobenius norm 1e-7,
+            ! perturb the identity by a random symmetric matrix of Frobenius norm 1e-9,
             ! for which the series applies, or by a random symmetric positive definite
             ! matrix, for which the eigendecomposition applies
             call random_number(e)
             if (icase == 1) then
                 e = e + transpose(e)
-                e = 1e-7_rp * e / norm2(e)
+                e = 1e-9_rp * e / norm2(e)
             else
                 e = matmul(e, transpose(e)) + real(n, kind=rp) * identity_matrix(n)
             end if
