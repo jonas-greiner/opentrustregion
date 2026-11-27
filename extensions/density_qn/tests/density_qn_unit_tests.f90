@@ -920,7 +920,8 @@ contains
                     dm_step(n_ao, n_ao), dm_hist(n_ao, n_ao, n_particle)
         real(rp), allocatable :: steps(:, :), orth(:, :), response(:), &
                                  dm_list(:, :, :, :), current(:, :, :, :), &
-                                 lists(:, :, :, :, :), history_coeff(:, :)
+                                 lists(:, :, :, :, :), history_coeff(:, :), &
+                                 projection(:, :)
         integer(ip) :: n_pot, n_list, n_linear, n_nonlinear, n_systems, n_terms, i, j, &
                        k, i_case, i_method, error
         logical :: built
@@ -1034,10 +1035,13 @@ contains
                 passed = .false.
                 cycle
             end if
+            projection = density_qn%expansion_dirs
+            if (allocated(density_qn%projection_dirs)) &
+                projection = density_qn%projection_dirs
             do k = 1, n_hist
-                response = matmul(density_qn%expansion_dirs, matmul( &
-                    density_qn%coupling_matrix, &
-                    matmul(transpose(density_qn%projection_dirs), steps(:, k))))
+                response = matmul(density_qn%expansion_dirs, &
+                                  matmul(density_qn%coupling_matrix, &
+                                         matmul(transpose(projection), steps(:, k))))
                 do j = 1, n_particle
                     v_diff_mo(:, :, j) = ref_mo_transform(mo_coeff(:, :, j), sum( &
                         lists(:, :, :, k, 1) - current(:, :, :, 1), &
@@ -1159,10 +1163,18 @@ contains
                     end if
                 end do
                 if (.not. (allocated(density_qn%expansion_dirs) .and. &
-                           allocated(density_qn%projection_dirs) .and. &
-                           allocated(density_qn%coupling_matrix))) then
+                           allocated(density_qn%coupling_matrix)) .or. &
+                    (allocated(density_qn%projection_dirs) .neqv. &
+                     case_qn_method == "arh")) then
                     write(stderr, *) test_name//" failed: Low-rank Hessian factors "// &
                         "not assembled for "//case_qn_method//" and "//case_name//"."
+                    passed = .false.
+                end if
+                if (allocated(density_qn%rotated_expansion_dirs) .or. &
+                    allocated(density_qn%rotated_projection_dirs)) then
+                    write(stderr, *) test_name//" failed: Rotated directions of "// &
+                        "the previous model not discarded for "//case_qn_method// &
+                        " and "//case_name//"."
                     passed = .false.
                 end if
 
@@ -1299,6 +1311,10 @@ contains
                 density_qn%evaluate_dm_os => mock_evaluate_dm_os
             end if
             density_qn%model_stale = .true.
+
+            ! rotated directions of a previous model, which the build has to discard
+            density_qn%rotated_expansion_dirs = reshape([1.0_rp], [1, 1])
+            density_qn%rotated_projection_dirs = reshape([1.0_rp], [1, 1])
 
             ! build the model
             mock_requests = [integer(ip) :: ]
@@ -2782,10 +2798,11 @@ contains
         call random_number(x)
 
         ! call routine for a low-rank part with random, and hence non-symmetric,
-        ! coupling matrix, for a stale model on an empty history, which has to be
+        ! coupling matrix, with projection directions held apart and with the expansion
+        ! directions alone, for a stale model on an empty history, which has to be
         ! rebuilt before it is applied and thereby loses the low-rank part, and for the
         ! model without low-rank part which this leaves behind
-        do i_case = 1, 3
+        do i_case = 1, 4
             expected_hess_x = ref_hess_x_static_mo(x, mo%mo_channels)
             if (i_case == 1) then
                 case_name = "with low-rank part"
@@ -2800,6 +2817,13 @@ contains
                     matmul(density_qn%coupling_matrix, &
                            matmul(transpose(density_qn%projection_dirs), x)))
             else if (i_case == 2) then
+                case_name = "with low-rank part in the expansion directions alone"
+                deallocate(density_qn%projection_dirs)
+                expected_hess_x = expected_hess_x + matmul( &
+                    density_qn%expansion_dirs, &
+                    matmul(density_qn%coupling_matrix, &
+                           matmul(transpose(density_qn%expansion_dirs), x)))
+            else if (i_case == 3) then
                 case_name = "for stale model"
                 call setup_empty_history(density_qn, n_particle)
                 density_qn%model_stale = .true.
@@ -2993,9 +3017,10 @@ contains
                         fock_oo(n_ao, n_ao, n_particle), &
                         fock_vv(n_ao, n_ao, n_particle), &
                         zero_response(n_ao, n_ao, n_particle), coupling(n_dirs, n_dirs)
-            real(rp), allocatable :: static_hess(:, :), hess(:, :), e_i(:), dirs(:, :)
-            integer(ip) :: n_param, i, k
-            character(len=:), allocatable :: case_name
+            real(rp), allocatable :: static_hess(:, :), hess(:, :), e_i(:), &
+                                     dirs(:, :), projection(:, :)
+            integer(ip) :: n_param, i, k, i_variant
+            character(len=:), allocatable :: case_name, variant
 
             ! assume test passes
             passed = .true.
@@ -3104,47 +3129,55 @@ contains
                 passed = .false.
             end if
 
-            ! check the inverse for projection directions which equal the expansion
-            ! directions, as for every QN method but standard ARH, whose rotated
-            ! directions have to be rotated anew for the new directions
-            density_qn%projection_dirs = density_qn%expansion_dirs
-            deallocate(density_qn%rotated_expansion_dirs, &
+            ! check the inverse for projection directions which are the expansion
+            ! directions, as for every QN method but standard ARH, and are therefore
+            ! not held apart, whose expansion directions alone have to be rotated anew
+            deallocate(density_qn%projection_dirs, density_qn%rotated_expansion_dirs, &
                        density_qn%rotated_projection_dirs)
             hess = static_hess + matmul(density_qn%expansion_dirs, matmul( &
-                density_qn%coupling_matrix, transpose(density_qn%projection_dirs)))
+                density_qn%coupling_matrix, transpose(density_qn%expansion_dirs)))
             call check_inv_hess_x_density_qn(hess, dirs(:, 2 * n_dirs + 1), mu, &
                                              "equal-directions "//case_name, passed)
-            if (.not. (allocated(density_qn%rotated_expansion_dirs) .and. &
-                       allocated(density_qn%rotated_projection_dirs))) then
-                write(stderr, *) "test_inv_hess_x_density_qn failed: Directions "// &
-                    "rotated into the eigenbasis not kept for equal directions for "// &
-                    "the "//case_name//" case."
+            if (.not. allocated(density_qn%rotated_expansion_dirs) .or. &
+                allocated(density_qn%rotated_projection_dirs)) then
+                write(stderr, *) "test_inv_hess_x_density_qn failed: Expansion "// &
+                    "directions alone not rotated into the eigenbasis and kept for "// &
+                    "equal directions for the "//case_name//" case."
                 passed = .false.
             end if
 
             ! switch the orbital basis to the diagonal approximation of the static
             ! part, a random Hessian diagonal bounded away from zero, and determine if
-            ! the directions are used without rotating them
+            ! the directions are used without rotating them, with projection directions
+            ! held apart and without
             density_qn%orbitals%settings%static_hess_eigen = "diagonal"
-            deallocate(density_qn%rotated_expansion_dirs, &
-                       density_qn%rotated_projection_dirs)
+            deallocate(density_qn%rotated_expansion_dirs)
             call random_number(e_i)
             density_qn%orbitals%h_diag = 1.0_rp + e_i
-            hess = matmul(density_qn%expansion_dirs, matmul( &
-                density_qn%coupling_matrix, transpose(density_qn%projection_dirs)))
-            do i = 1, n_param
-                hess(i, i) = hess(i, i) + density_qn%orbitals%h_diag(i)
+            do i_variant = 1, 2
+                if (i_variant == 1) then
+                    variant = "diagonal-approximation "
+                    density_qn%projection_dirs = dirs(:, n_dirs + 1:2 * n_dirs)
+                    projection = density_qn%projection_dirs
+                else
+                    variant = "equal-directions diagonal-approximation "
+                    deallocate(density_qn%projection_dirs)
+                    projection = density_qn%expansion_dirs
+                end if
+                hess = matmul(density_qn%expansion_dirs, &
+                              matmul(density_qn%coupling_matrix, transpose(projection)))
+                do i = 1, n_param
+                    hess(i, i) = hess(i, i) + density_qn%orbitals%h_diag(i)
+                end do
+                call check_inv_hess_x_density_qn(hess, dirs(:, 2 * n_dirs + 1), mu, &
+                                                 variant//case_name, passed)
+                if (allocated(density_qn%rotated_expansion_dirs) .or. &
+                    allocated(density_qn%rotated_projection_dirs)) then
+                    write(stderr, *) "test_inv_hess_x_density_qn failed: "// &
+                        "Directions rotated for the "//variant//case_name//" case."
+                    passed = .false.
+                end if
             end do
-            call check_inv_hess_x_density_qn(hess, dirs(:, 2 * n_dirs + 1), mu, &
-                                             "diagonal-approximation "//case_name, &
-                                             passed)
-            if (allocated(density_qn%rotated_expansion_dirs) .or. &
-                allocated(density_qn%rotated_projection_dirs)) then
-                write(stderr, *) "test_inv_hess_x_density_qn failed: Directions "// &
-                    "rotated for the diagonal approximation for the "//case_name// &
-                    " case."
-                passed = .false.
-            end if
             density_qn%orbitals%settings%static_hess_eigen = "exact"
 
             ! mark the model stale on an empty history and determine if it is rebuilt
@@ -4685,6 +4718,56 @@ contains
 
     end function test_cache_combined_channel_dirs
 
+    logical(c_bool) function test_discard_low_rank_hess_factors() bind(C)
+        !
+        ! this function tests the subroutine which discards the low-rank part of the
+        ! approximate Hessian, its factors together with their directions rotated into
+        ! the eigenbasis of the static part
+        !
+        use otr_density_qn, only: density_qn_type, density_qn_oao_type
+        use otr_oao, only: oao_type
+
+        integer(ip), parameter :: n_param = 5, n_dirs = 3
+
+        type(oao_type), allocatable, target :: oao
+        class(density_qn_type), allocatable, target :: density_qn
+        integer(ip) :: i_case
+        character(len=26), parameter :: case_names(2) = &
+            [character(len=26) :: "with projection directions", "without them"]
+
+        ! assume tests pass
+        test_discard_low_rank_hess_factors = .true.
+
+        ! set up the density QN object
+        allocate(oao)
+        oao%n_param = n_param
+        allocate(density_qn, source=density_qn_oao_type(oao))
+
+        ! call routine for factors with and without projection directions held apart
+        ! and determine if every factor and rotated direction is discarded
+        do i_case = 1, size(case_names)
+            allocate(density_qn%expansion_dirs(n_param, n_dirs), &
+                     density_qn%coupling_matrix(n_dirs, n_dirs), &
+                     density_qn%rotated_expansion_dirs(n_param, n_dirs))
+            if (i_case == 1) allocate(density_qn%projection_dirs( &
+                n_param, n_dirs), density_qn%rotated_projection_dirs(n_param, n_dirs))
+            call density_qn%discard_low_rank_hess_factors()
+            if (allocated(density_qn%expansion_dirs) .or. &
+                allocated(density_qn%projection_dirs) .or. &
+                allocated(density_qn%coupling_matrix) .or. &
+                allocated(density_qn%rotated_expansion_dirs) .or. &
+                allocated(density_qn%rotated_projection_dirs)) then
+                write(stderr, *) "test_discard_low_rank_hess_factors failed: "// &
+                    "Factors not discarded "//trim(case_names(i_case))//"."
+                test_discard_low_rank_hess_factors = .false.
+            end if
+        end do
+
+        ! deallocate density QN and OAO objects
+        deallocate(density_qn, oao)
+
+    end function test_discard_low_rank_hess_factors
+
     logical(c_bool) function test_get_low_rank_hess_factors() bind(C)
         !
         ! this function tests the subroutine which assembles the low-rank part of the
@@ -4749,6 +4832,7 @@ contains
                 case_name = case_qn_method//" in the "// &
                             trim(shell_names(n_particle))//" case"
                 scale = merge(8.0_rp, 4.0_rp, n_particle == 1)
+                if (allocated(projection)) deallocate(projection)
 
                 ! the expected factors: every system (linear and non-linear) has its
                 ! own block of directions, which no coupling mixes across systems
@@ -4757,13 +4841,11 @@ contains
                 ! system through its own pseudoinverse
                 case ("ms_sr1")
                     expansion = reshape([linear, nonlinear], [n_param, n_both])
-                    projection = expansion
                     coupling = block_diagonal_matrix(scale * a_inv, scale * a_inv_comb)
                 ! subspace-projected multisecant couples the density difference
                 ! histories of each system through its symmetrized A matrix
                 case ("ms_sp")
                     expansion = reshape([density, density_nl], [n_param, n_both])
-                    projection = expansion
                     coupling = block_diagonal_matrix(scale * a_sym, scale * a_sym_nl)
                 ! symmetrized ARH couples the density and potential difference
                 ! histories of each system in both directions with half the identity,
@@ -4772,7 +4854,6 @@ contains
                 case ("symm_arh", "ms_psb")
                     expansion = reshape([density, linear, density_nl, nonlinear], &
                                         [n_param, 2 * n_both])
-                    projection = expansion
                     coupling = merge(0.5_rp, 1.0_rp, case_qn_method == "symm_arh") * &
                                scale * block_diagonal_matrix( &
                                    cshift(identity_matrix(2 * n_diff), n_diff), &
@@ -4789,29 +4870,26 @@ contains
                     coupling = scale * identity_matrix(n_both)
                 end select
 
-                ! call routine with directions rotated into the eigenbasis of the
-                ! static part, and determine if the factors match and these are
-                ! discarded
+                ! call routine on an object without factors and determine if the
+                ! factors match, the projection directions held apart for standard ARH
+                ! alone
                 oao%n_particle = n_particle
                 density_qn%settings%qn_method = case_qn_method
-                density_qn%rotated_expansion_dirs = density
-                density_qn%rotated_projection_dirs = density
+                call clear_factors()
                 call density_qn%get_low_rank_hess_factors()
-                if (allocated(density_qn%rotated_expansion_dirs) .or. &
-                    allocated(density_qn%rotated_projection_dirs)) then
-                    write(stderr, *) "test_get_low_rank_hess_factors failed: "// &
-                        "Rotated directions of the previous factors not discarded "// &
-                        "for "//case_name//"."
-                    test_get_low_rank_hess_factors = .false.
-                end if
                 if (.not. (allocated(density_qn%expansion_dirs) .and. &
-                           allocated(density_qn%projection_dirs) .and. &
-                           allocated(density_qn%coupling_matrix))) then
+                           allocated(density_qn%coupling_matrix)) .or. &
+                    (allocated(density_qn%projection_dirs) .neqv. &
+                     case_qn_method == "arh")) then
                     write(stderr, *) "test_get_low_rank_hess_factors failed: "// &
                         "Factors not assembled for "//case_name//"."
                     test_get_low_rank_hess_factors = .false.
-                else if ( &
-                    any(shape(density_qn%expansion_dirs) /= shape(expansion)) .or. &
+                    cycle
+                end if
+                if (.not. allocated(projection)) projection = expansion
+                if (.not. allocated(density_qn%projection_dirs)) &
+                    density_qn%projection_dirs = density_qn%expansion_dirs
+                if (any(shape(density_qn%expansion_dirs) /= shape(expansion)) .or. &
                     any(shape(density_qn%projection_dirs) /= shape(projection)) .or. &
                     any(shape(density_qn%coupling_matrix) /= shape(coupling))) then
                     write(stderr, *) "test_get_low_rank_hess_factors failed: "// &
@@ -4840,6 +4918,7 @@ contains
             end do
 
             ! an empty history has to leave every factor of the method unallocated
+            call clear_factors()
             density_qn%dm_dirs = density(:, :0)
             density_qn%dm_dirs_nonlinear = density_nl(:, :0)
             density_qn%linear_potential_dirs = linear(:, :0)
@@ -4862,6 +4941,20 @@ contains
         deallocate(density_qn, oao)
 
     contains
+
+        subroutine clear_factors()
+            !
+            ! this subroutine deallocates the factors of the object, so that the
+            ! routine assembles them anew
+            !
+            if (allocated(density_qn%expansion_dirs)) &
+                deallocate(density_qn%expansion_dirs)
+            if (allocated(density_qn%projection_dirs)) &
+                deallocate(density_qn%projection_dirs)
+            if (allocated(density_qn%coupling_matrix)) &
+                deallocate(density_qn%coupling_matrix)
+
+        end subroutine clear_factors
 
         function block_diagonal_matrix(a, b) result(matrix)
             !

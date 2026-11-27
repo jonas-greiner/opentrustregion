@@ -78,6 +78,7 @@ fortran_tests = {
         "construct_density_qn_oao",
         "cross_symmetrize",
         "difference_columns",
+        "discard_low_rank_hess_factors",
         "dm_from_orbitals_density_qn_mo",
         "factorize_history",
         "find_trial",

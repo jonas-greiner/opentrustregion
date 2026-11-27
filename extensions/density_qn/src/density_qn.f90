@@ -123,6 +123,7 @@ module otr_density_qn
         procedure :: build_hess_model_cs
         procedure :: build_hess_model_os
         procedure :: rebuild_stale_hess_model
+        procedure :: discard_low_rank_hess_factors
         procedure :: get_low_rank_hess_factors
         procedure :: history_window
         procedure :: find_trial
@@ -803,16 +804,19 @@ contains
         ! initialize error flag
         error = 0
 
+        ! discard the factors of the previous model before the columns of the new one
+        ! are formed
+        call self%discard_low_rank_hess_factors()
+
         ! partition of the current point into occupied and virtual space in the history
         ! basis, with which the differences are packed into parameters
         call self%ov_partition(partition, error)
         call add_error_origin(error, self%error_origin, self%settings)
         if (error /= 0) return
 
-        ! express the density matrix differences as history and packed columns
+        ! express the density matrix differences as history columns
         n_list = size(self%history, kind=ip)
         call self%difference_columns(dm=dm_cols)
-        call self%pack_differences(dm_cols, partition, dm_packed)
 
         ! factorize the density-matrix-difference history for the linear part which
         ! resolves linear dependencies in the history; the coupling formulas below
@@ -845,6 +849,7 @@ contains
             ! the orthonormalized S-basis
             self%nonlinear_potential_dirs = &
                 rebase_dirs(v_nonlinear_packed, map_nonlinear, chol_nonlinear)
+            deallocate(v_nonlinear_packed)
 
             ! A = S^T Y of the Coulomb and of the exact-exchange potential, whose
             ! difference is the linear potential
@@ -870,6 +875,7 @@ contains
                                     self%settings, error)
             call add_error_origin(error, self%error_origin, self%settings)
             if (error /= 0) return
+            deallocate(v_coulomb_packed, v_exchange_packed)
         ! ARH and related methods
         else
             ! construct A = S^T Y for the non-linear and the linear system,
@@ -888,16 +894,21 @@ contains
 
             ! cache the packed history-projection directions the low-rank Hessian
             ! factors are assembled from, rebased into the orthonormalized S-basis
-            ! belonging to the linear and non-linear systems
+            ! belonging to the linear and non-linear systems, the density matrix
+            ! differences packed only here, where they are used
+            call self%pack_differences(dm_cols, partition, dm_packed)
             self%dm_dirs = rebase_dirs(dm_packed, map, chol)
             self%dm_dirs_nonlinear = &
                 rebase_dirs(dm_packed, map_nonlinear, chol_nonlinear)
+            deallocate(dm_packed)
             if (self%settings%qn_method /= "ms_sp") then
                 self%linear_potential_dirs = rebase_dirs(v_linear_packed, map, chol)
                 self%nonlinear_potential_dirs = &
                     rebase_dirs(v_nonlinear_packed, map_nonlinear, chol_nonlinear)
             end if
+            deallocate(v_linear_packed, v_nonlinear_packed)
         end if
+        deallocate(dm_cols, partition)
 
         ! assemble the low-rank (response) part of the approximate Hessian
         call self%get_low_rank_hess_factors()
@@ -938,6 +949,10 @@ contains
         ! initialize error flag
         error = 0
 
+        ! discard the factors of the previous model before the columns of the new one
+        ! are formed
+        call self%discard_low_rank_hess_factors()
+
         ! number of history entries and rows of the particle channels in the history
         ! and packed columns
         n_list = size(self%history, kind=ip)
@@ -950,11 +965,9 @@ contains
         call add_error_origin(error, self%error_origin, self%settings)
         if (error /= 0) return
 
-        ! express the density matrix differences as history and packed columns, and
-        ! copy the rows of the individual spin channels, which are factorized per
-        ! channel
+        ! express the density matrix differences as history columns, and copy the rows
+        ! of the individual spin channels, which are factorized per channel
         call self%difference_columns(dm=dm_cols)
-        call self%pack_differences(dm_cols, partition, dm_packed)
         dm_cols1 = dm_cols(history_rows(1, 1):history_rows(2, 1), :)
         dm_cols2 = dm_cols(history_rows(1, 2):history_rows(2, 2), :)
 
@@ -997,6 +1010,7 @@ contains
             ! no channel-splitting, rebased into the orthonormalized S-basis
             self%nonlinear_potential_dirs = &
                 rebase_dirs(v_nonlinear_packed, map_nl, chol_nl)
+            deallocate(v_nonlinear_packed)
 
             ! A = S^T Y of the Coulomb potential of the alpha and beta density
             ! differences, which acts on both channels, and of the exact-exchange
@@ -1040,6 +1054,7 @@ contains
                 chol_comb, self%a_inv, self%linear_potential_dirs, self%settings, error)
             call add_error_origin(error, self%error_origin, self%settings)
             if (error /= 0) return
+            deallocate(v_coulomb_alpha_packed, v_coulomb_beta_packed, v_exchange_packed)
         ! ARH and related methods
         else
             ! per-channel factorization of the history within the window of the trust
@@ -1088,11 +1103,14 @@ contains
             ! factors are assembled from, per channel for the density matrix and the
             ! non-linear potential, which has no opposite-spin counterpart, and
             ! channel-combined for the linear potential, each rebased into the S-basis
-            ! of its own system
+            ! of its own system, the density matrix differences packed only here, where
+            ! they are used
+            call self%pack_differences(dm_cols, partition, dm_packed)
             call cache_channel_split_dirs(dm_packed, packed_rows, map_comb, chol_comb, &
                                           self%dm_dirs)
             call cache_channel_split_dirs(dm_packed, packed_rows, map_comb_nl, &
                                           chol_comb_nl, self%dm_dirs_nonlinear)
+            deallocate(dm_packed)
             if (self%settings%qn_method /= "ms_sp") then
                 call cache_combined_channel_dirs( &
                     v_same_spin_packed, v_opposite_spin_packed, packed_rows, map_comb, &
@@ -1101,6 +1119,7 @@ contains
                                               map_comb_nl, chol_comb_nl, &
                                               self%nonlinear_potential_dirs)
             end if
+            deallocate(v_same_spin_packed, v_opposite_spin_packed, v_nonlinear_packed)
 
             ! construct A = S^T Y for the linear system, congruence-transformed into
             ! its own combined orthonormalized S-basis
@@ -1109,6 +1128,7 @@ contains
                 self%a_sym = build_a_block_linear_os(a_same_spin, a_opposite_spin, &
                                                      map_comb, chol_comb)
         end if
+        deallocate(dm_cols, partition)
 
         ! assemble the low-rank (response) part of the approximate Hessian
         call self%get_low_rank_hess_factors()
@@ -1172,12 +1192,19 @@ contains
         ! add the response part, which the shared low-rank factors express directly in
         ! the packed parameter space as expansion * coupling * projection^T, already
         ! carrying both the projection onto the non-redundant subspace (trivial in the
-        ! MO basis) and the scaling applied to the static part
+        ! MO basis) and the scaling applied to the static part, the projection
+        ! directions being the expansion directions where they are not held apart
         if (allocated(self%coupling_matrix)) then
             n_dirs = size(self%expansion_dirs, 2)
             allocate(projected_x(n_dirs), coupled_x(n_dirs))
-            call dgemv("T", size(x, kind=ip), n_dirs, 1.0_rp, self%projection_dirs, &
-                       size(x, kind=ip), x, 1_ip, 0.0_rp, projected_x, 1_ip)
+            if (allocated(self%projection_dirs)) then
+                call dgemv("T", size(x, kind=ip), n_dirs, 1.0_rp, &
+                           self%projection_dirs, size(x, kind=ip), x, 1_ip, 0.0_rp, &
+                           projected_x, 1_ip)
+            else
+                call dgemv("T", size(x, kind=ip), n_dirs, 1.0_rp, self%expansion_dirs, &
+                           size(x, kind=ip), x, 1_ip, 0.0_rp, projected_x, 1_ip)
+            end if
             call dgemv("N", n_dirs, n_dirs, 1.0_rp, self%coupling_matrix, n_dirs, &
                        projected_x, 1_ip, 0.0_rp, coupled_x, 1_ip)
             call dgemv("N", size(hess_x, kind=ip), n_dirs, 1.0_rp, &
@@ -1229,9 +1256,12 @@ contains
         ! refresh the eigendecomposition if the static Hessian part has changed, which
         ! discards the directions rotated into the previous eigenbasis (none for the
         ! diagonal approximation)
-        if (self%orbitals%hess_eigen_stale .and. &
-            allocated(self%rotated_expansion_dirs)) &
-            deallocate(self%rotated_expansion_dirs, self%rotated_projection_dirs)
+        if (self%orbitals%hess_eigen_stale) then
+            if(allocated(self%rotated_expansion_dirs)) &
+                deallocate(self%rotated_expansion_dirs)
+            if (allocated(self%rotated_projection_dirs)) &
+                deallocate(self%rotated_projection_dirs)
+        end if
         call self%orbitals%refresh_hess_eigen(error)
         if (error /= 0) return
 
@@ -1254,11 +1284,15 @@ contains
         ! apply the low-rank correction with both sets of directions in the eigenbasis
         ! of the static part: those of the diagonal approximation are used as they are,
         ! without copying them, while those of the exact static part are rotated into
-        ! its eigenbasis once for every model and eigendecomposition, the projection
-        ! directions only where they differ from the expansion directions, as they do
-        ! for standard ARH alone
+        ! its eigenbasis once for every model and eigendecomposition; the projection
+        ! directions are the expansion directions where they are not held apart, as for
+        ! every method but standard ARH
         if (self%orbitals%settings%static_hess_eigen == "diagonal") then
-            call apply_correction(self%expansion_dirs, self%projection_dirs)
+            if (allocated(self%projection_dirs)) then
+                call apply_correction(self%expansion_dirs, self%projection_dirs)
+            else
+                call apply_correction(self%expansion_dirs, self%expansion_dirs)
+            end if
         else
             if (.not. allocated(self%rotated_expansion_dirs)) then
                 allocate(self%rotated_expansion_dirs(n_param, n_dirs))
@@ -1267,9 +1301,7 @@ contains
                         self%orbitals%rotate_to_hess_eigenbasis( &
                             self%expansion_dirs(:, i))
                 end do
-                if (all(self%projection_dirs == self%expansion_dirs)) then
-                    self%rotated_projection_dirs = self%rotated_expansion_dirs
-                else
+                if (allocated(self%projection_dirs)) then
                     allocate(self%rotated_projection_dirs(n_param, n_dirs))
                     do i = 1, n_dirs
                         self%rotated_projection_dirs(:, i) = &
@@ -1278,8 +1310,13 @@ contains
                     end do
                 end if
             end if
-            call apply_correction(self%rotated_expansion_dirs, &
-                                  self%rotated_projection_dirs)
+            if (allocated(self%rotated_projection_dirs)) then
+                call apply_correction(self%rotated_expansion_dirs, &
+                                      self%rotated_projection_dirs)
+            else
+                call apply_correction(self%rotated_expansion_dirs, &
+                                      self%rotated_expansion_dirs)
+            end if
         end if
         if (error /= 0) return
 
@@ -1926,6 +1963,24 @@ contains
 
     end subroutine cache_combined_channel_dirs
 
+    subroutine discard_low_rank_hess_factors(self)
+        !
+        ! this subroutine discards the low-rank part of the approximate Hessian, its
+        ! factors together with their directions rotated into the eigenbasis of the
+        ! static part
+        !
+        class(density_qn_type), intent(inout) :: self
+
+        if (allocated(self%expansion_dirs)) deallocate(self%expansion_dirs)
+        if (allocated(self%projection_dirs)) deallocate(self%projection_dirs)
+        if (allocated(self%coupling_matrix)) deallocate(self%coupling_matrix)
+        if (allocated(self%rotated_expansion_dirs)) &
+            deallocate(self%rotated_expansion_dirs)
+        if (allocated(self%rotated_projection_dirs)) &
+            deallocate(self%rotated_projection_dirs)
+
+    end subroutine discard_low_rank_hess_factors
+
     subroutine get_low_rank_hess_factors(self)
         !
         ! this subroutine assembles the low-rank part of the approximate Hessian in the
@@ -1933,7 +1988,9 @@ contains
         !
         !     G_low_rank = expansion_dirs * coupling_matrix * transpose(projection_dirs)
         !
-        ! by constructing expansion_dirs, coupling_matrix, and projection_dirs
+        ! by constructing expansion_dirs, coupling_matrix, and projection_dirs, which
+        ! are held apart only where they differ from the expansion directions, for
+        ! standard ARH, and are the expansion directions otherwise
         !
         ! the response is defined through Frobenius inner products
         ! <history_k, delta_dm(x)> of a history matrix with the density response to the
@@ -1962,14 +2019,6 @@ contains
 
         integer(ip) :: n_linear, n_nonlinear, n_total, i
         real(rp) :: shell_scale
-
-        ! discard the factors assembled for the previous history, together with their
-        ! directions rotated into the eigenbasis of the static part
-        if (allocated(self%expansion_dirs)) deallocate(self%expansion_dirs)
-        if (allocated(self%projection_dirs)) deallocate(self%projection_dirs)
-        if (allocated(self%coupling_matrix)) deallocate(self%coupling_matrix)
-        if (allocated(self%rotated_expansion_dirs)) &
-            deallocate(self%rotated_expansion_dirs, self%rotated_projection_dirs)
 
         ! set scaling factor for closed- and open-shell systems
         shell_scale = merge(1.0_rp, 0.5_rp, self%orbitals%n_particle == 1)
@@ -2101,11 +2150,6 @@ contains
                 self%coupling_matrix(i, i) = 8.0_rp * shell_scale
             end do
         end select
-
-        ! every method except standard ARH expands in and contracts against the same
-        ! set of directions
-        if (.not. allocated(self%projection_dirs)) &
-            self%projection_dirs = self%expansion_dirs
 
     end subroutine get_low_rank_hess_factors
 
