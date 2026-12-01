@@ -543,7 +543,9 @@ contains
     function history_entries(dms, v_coulomb, v_exchange, v_nonlinear) result(history)
         !
         ! this function returns history entries of the triangles of the given density
-        ! matrices and potentials, whose last dimension runs over the entries
+        ! matrices and potentials, whose last dimension runs over the entries, an
+        ! exact-exchange or non-linear potential that vanishes marked as vanishing
+        ! rather than stored, as the history holds them
         !
         use otr_density_qn, only: history_entry_type
 
@@ -557,8 +559,12 @@ contains
         do k = 1, size(dms, 4, kind=ip)
             history(k)%dm = ref_upper_to_triangle(dms(:, :, :, k))
             history(k)%v_coulomb = ref_upper_to_triangle(v_coulomb(:, :, :, k))
-            history(k)%v_exchange = ref_upper_to_triangle(v_exchange(:, :, :, k))
-            history(k)%v_nonlinear = ref_upper_to_triangle(v_nonlinear(:, :, :, k))
+            history(k)%exchange_vanishes = all(v_exchange(:, :, :, k) == 0.0_rp)
+            if (.not. history(k)%exchange_vanishes) &
+                history(k)%v_exchange = ref_upper_to_triangle(v_exchange(:, :, :, k))
+            history(k)%nonlinear_vanishes = all(v_nonlinear(:, :, :, k) == 0.0_rp)
+            if (.not. history(k)%nonlinear_vanishes) &
+                history(k)%v_nonlinear = ref_upper_to_triangle(v_nonlinear(:, :, :, k))
         end do
 
     end function history_entries
@@ -566,8 +572,9 @@ contains
     function stacked_potentials(density_qn, k) result(potentials)
         !
         ! this function stacks the matrices of the potentials the given density QN
-        ! object keeps as triangles along the last dimension, the current ones for
-        ! k = 0 and those of the k-th history entry otherwise
+        ! object keeps as triangles along the last dimension, the current ones for k =
+        ! 0 and those of the k-th history entry otherwise, a potential the entry marks
+        ! as vanishing as zero
         !
         use otr_density_qn, only: density_qn_type
 
@@ -584,11 +591,15 @@ contains
                                   ref_triangle_to_symm(density_qn%v_nonlinear, n)], &
                                  [n, n, size(density_qn%v_nonlinear, 2), 3])
         else
-            potentials = reshape( &
-                [ref_triangle_to_symm(density_qn%history(k)%v_coulomb, n), &
-                 ref_triangle_to_symm(density_qn%history(k)%v_exchange, n), &
-                 ref_triangle_to_symm(density_qn%history(k)%v_nonlinear, n)], &
-                [n, n, size(density_qn%history(k)%v_nonlinear, 2), 3])
+            associate (point => density_qn%history(k))
+                allocate(potentials(n, n, size(point%v_coulomb, 2), 3))
+                potentials = 0.0_rp
+                potentials(:, :, :, 1) = ref_triangle_to_symm(point%v_coulomb, n)
+                if (.not. point%exchange_vanishes) &
+                    potentials(:, :, :, 2) = ref_triangle_to_symm(point%v_exchange, n)
+                if (.not. point%nonlinear_vanishes) &
+                    potentials(:, :, :, 3) = ref_triangle_to_symm(point%v_nonlinear, n)
+            end associate
         end if
 
     end function stacked_potentials
@@ -2567,13 +2578,15 @@ contains
 
                 ! add a trial point with its step to the history, as the objective
                 ! function does, with random potentials, which differ from evaluated
-                ! ones, rotate to it, as after its acceptance, and determine if the
-                ! history holds it and the point left behind once each, if the new
-                ! current point takes its potentials from its entry and if no entry
-                ! keeps a step once the orbitals moved, while the new current point is
-                ! marked as in the history
+                ! ones, except for an exact-exchange potential that vanishes and which
+                ! its entry therefore marks, rotate to it, as after its acceptance, and
+                ! determine if the history holds it and the point left behind once
+                ! each, if the new current point takes its potentials from its entry
+                ! and if no entry keeps a step once the orbitals moved, while the new
+                ! current point is marked as in the history
                 n_list = size(density_qn%history, kind=ip)
                 call random_number(trial_point)
+                trial_point(:, :, :, :, 3) = 0.0_rp
                 density_qn%history = [history_entries( &
                     trial_point(:, :, :, :, 1), trial_point(:, :, :, :, 2), &
                     trial_point(:, :, :, :, 3), trial_point(:, :, :, :, 4)), &
@@ -6393,6 +6406,25 @@ contains
         call density_qn%difference_columns(v_linear=v_linear_cols)
         call check_columns(v_linear_cols, 5_ip, "linear potential alone")
 
+        ! mark the exact-exchange and non-linear potentials of the last entry as
+        ! vanishing rather than stored, call routine for the potentials and determine
+        ! if the marked potentials count as zero
+        deallocate(density_qn%history(n_list)%v_exchange, &
+                   density_qn%history(n_list)%v_nonlinear, v_exchange_cols, &
+                   v_nonlinear_cols, v_linear_cols)
+        density_qn%history(n_list)%exchange_vanishes = .true.
+        density_qn%history(n_list)%nonlinear_vanishes = .true.
+        expected(:, :, n_list, 3:4) = -current(:, :, 3:4)
+        expected(:, :, n_list, 5) = expected(:, :, n_list, 2) - &
+                                    expected(:, :, n_list, 3)
+        call density_qn%difference_columns(v_exchange=v_exchange_cols, &
+                                           v_nonlinear=v_nonlinear_cols, &
+                                           v_linear=v_linear_cols)
+        call check_columns(v_exchange_cols, 3_ip, "vanishing exact-exchange potential")
+        call check_columns(v_nonlinear_cols, 4_ip, "vanishing non-linear potential")
+        call check_columns(v_linear_cols, 5_ip, &
+                           "linear potential with a vanishing exact exchange")
+
     contains
 
         subroutine check_columns(cols, i_quantity, quantity_name)
@@ -6423,75 +6455,6 @@ contains
         end subroutine check_columns
 
     end function test_difference_columns
-
-    logical(c_bool) function test_vanishing_potentials() bind(C)
-        !
-        ! this function tests the subroutine which returns whether the exact-exchange
-        ! and the non-linear potential vanish at the current point and at every history
-        ! entry
-        !
-        use otr_common_test_reference, only: n_particle
-
-        integer(ip), parameter :: n_hist = 3, n_tri = n_hist * (n_hist + 1) / 2, &
-                                  n_list = 2
-
-        type(mock_orbital_basis_type), target :: basis
-        type(recording_density_qn_type) :: density_qn
-        logical :: no_exchange, no_nonlinear
-        integer(ip) :: k
-
-        ! assume tests pass
-        test_vanishing_potentials = .true.
-
-        ! set up the density QN object for orbitals of every particle channel with a
-        ! history and a current point whose exact-exchange and non-linear potentials
-        ! vanish
-        basis%n_particle = n_particle
-        density_qn%orbitals => basis
-        density_qn%n_hist = n_hist
-        allocate(density_qn%history(n_list))
-        do k = 1, n_list
-            allocate(density_qn%history(k)%v_exchange(n_tri, n_particle), &
-                     density_qn%history(k)%v_nonlinear(n_tri, n_particle))
-            density_qn%history(k)%v_exchange = 0.0_rp
-            density_qn%history(k)%v_nonlinear = 0.0_rp
-        end do
-        allocate(density_qn%v_exchange(n_tri, n_particle), &
-                 density_qn%v_nonlinear(n_tri, n_particle))
-        density_qn%v_exchange = 0.0_rp
-        density_qn%v_nonlinear = 0.0_rp
-
-        ! call routine and determine if both potentials are found to vanish
-        call density_qn%vanishing_potentials(no_exchange, no_nonlinear)
-        if (.not. (no_exchange .and. no_nonlinear)) then
-            write(stderr, *) "test_vanishing_potentials failed: Vanishing "// &
-                "potentials not detected."
-            test_vanishing_potentials = .false.
-        end if
-
-        ! call routine with an exact-exchange potential which only an element of the
-        ! last history entry does not let vanish and determine if only it is found not
-        ! to vanish
-        density_qn%history(n_list)%v_exchange(n_tri, n_particle) = 1.0_rp
-        call density_qn%vanishing_potentials(no_exchange, no_nonlinear)
-        if (no_exchange .or. .not. no_nonlinear) then
-            write(stderr, *) "test_vanishing_potentials failed: An exact-exchange "// &
-                "potential not vanishing in a history entry not detected alone."
-            test_vanishing_potentials = .false.
-        end if
-        density_qn%history(n_list)%v_exchange = 0.0_rp
-
-        ! call routine with a non-linear potential which only an element of the current
-        ! point does not let vanish and determine if only it is found not to vanish
-        density_qn%v_nonlinear(1, 1) = 1.0_rp
-        call density_qn%vanishing_potentials(no_exchange, no_nonlinear)
-        if (.not. no_exchange .or. no_nonlinear) then
-            write(stderr, *) "test_vanishing_potentials failed: A non-linear "// &
-                "potential not vanishing at the current point not detected alone."
-            test_vanishing_potentials = .false.
-        end if
-
-    end function test_vanishing_potentials
 
     logical(c_bool) function test_history_channel_rows() bind(C)
         !
@@ -6534,7 +6497,8 @@ contains
         !
         ! this function tests the subroutine which prepends an entry of the triangles
         ! of a density matrix and its potentials and, for a trial point, its step to a
-        ! history, which has to move the existing entries rather than copy them
+        ! history, which has to mark vanishing exact-exchange and non-linear potentials
+        ! rather than store them and move the existing entries rather than copy them
         !
         use otr_density_qn, only: prepend, history_entry_type
 
@@ -6549,10 +6513,12 @@ contains
         test_prepend = .true.
 
         ! prepend random entries to an empty history, the latest first, all but the
-        ! last with a step, as for trial points, and keep the storage of the first
+        ! last with a step, as for trial points, the first with vanishing
+        ! exact-exchange and non-linear potentials, and keep the storage of the first
         ! entry before the last call
         allocate(history(0))
         call random_number(matrices)
+        matrices(:, :, 3:4, 1) = 0.0_rp
         call random_number(steps)
         do k = 1, n_entries
             if (k < n_entries) then
@@ -6568,7 +6534,8 @@ contains
         end do
 
         ! determine if the history holds the entries in this order, with the steps of
-        ! the entries given one
+        ! the entries given one and the vanishing potentials of the first marked rather
+        ! than stored
         if (size(history) /= n_entries) then
             write(stderr, *) "test_prepend failed: Incorrect number of entries."
             test_prepend = .false.
@@ -6578,12 +6545,28 @@ contains
             associate (point => history(n_entries + 1 - k))
                 if (.not. ( &
                     all(is_close(point%dm, matrices(:, :, 1, k), 0.0_rp)) .and. &
-                    all(is_close(point%v_coulomb, matrices(:, :, 2, k), 0.0_rp)) .and. &
-                    all(is_close(point%v_exchange, matrices(:, :, 3, k), &
-                                 0.0_rp)) .and. &
-                    all(is_close(point%v_nonlinear, matrices(:, :, 4, k), 0.0_rp)))) &
-                    then
+                    all(is_close(point%v_coulomb, matrices(:, :, 2, k), 0.0_rp)))) then
                     write(stderr, *) "test_prepend failed: Incorrect entries or order."
+                    test_prepend = .false.
+                end if
+                if (k == 1) then
+                    if (.not. (point%exchange_vanishes .and. &
+                               point%nonlinear_vanishes) .or. &
+                        allocated(point%v_exchange) .or. allocated(point%v_nonlinear)) &
+                        then
+                        write(stderr, *) "test_prepend failed: Vanishing "// &
+                            "potentials not marked rather than stored."
+                        test_prepend = .false.
+                    end if
+                else if (point%exchange_vanishes .or. point%nonlinear_vanishes) then
+                    write(stderr, *) "test_prepend failed: Potentials marked as "// &
+                        "vanishing."
+                    test_prepend = .false.
+                else if (.not. (all(is_close(point%v_exchange, matrices(:, :, 3, k), &
+                                             0.0_rp)) .and. &
+                                all(is_close(point%v_nonlinear, matrices(:, :, 4, k), &
+                                             0.0_rp)))) then
+                    write(stderr, *) "test_prepend failed: Incorrect potentials."
                     test_prepend = .false.
                 end if
                 if (k == n_entries) then

@@ -489,7 +489,9 @@ the origin parameters).
 - The density QN history lives in a fixed orthonormal history basis (OAO: the OAO basis;
   MO: the MOs the object was constructed with) as √2-scaled upper triangles, newest first,
   and is transformed once on entry. What it holds is recorded explicitly: the `step` of a
-  trial point (`find_trial`) and `current_in_history`.
+  trial point (`find_trial`), `current_in_history`, and exact-exchange or non-linear
+  potentials that vanish, which an entry marks (`exchange_vanishes`,
+  `nonlinear_vanishes`) rather than stores.
 - The history columns are the full difference matrices, never their occupied-virtual
   blocks; only the packed columns are ov blocks.
 - The MO basis exploits the small number of occupied orbitals; the OAO basis is meant for

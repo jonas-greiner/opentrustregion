@@ -121,7 +121,6 @@ fortran_tests = {
         "truncated_eigval_inv",
         "update_orbs_density_qn",
         "upper_to_triangle",
-        "vanishing_potentials",
     ],
     "density_qn_c_interface_tests": [
         "density_qn_evaluate_dm_cs_f_wrapper",

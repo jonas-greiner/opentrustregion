@@ -76,14 +76,17 @@ module otr_density_qn
     end interface
 
     ! point of the history in the history basis: the density matrix and the Coulomb,
-    ! exact-exchange and non-linear potentials evaluated at it, as the triangles of
-    ! the symmetric matrices of every particle channel, and, for a trial point the
-    ! objective function added since the orbitals last moved, the step leading to it,
-    ! kept as separate allocatable arrays, so that the history moves its entries rather
-    ! than copying them
+    ! exact-exchange and non-linear potentials evaluated at it, as the triangles of the
+    ! symmetric matrices of every particle channel, of which an exact-exchange or
+    ! non-linear potential that vanishes, as without exact exchange or for
+    ! Hartree-Fock, is marked as vanishing rather than stored, and, for a trial point
+    ! the objective function added since the orbitals last moved, the step leading to
+    ! it, kept as separate allocatable arrays, so that the history moves its entries
+    ! rather than copying them
     type :: history_entry_type
         real(rp), allocatable :: dm(:, :), v_coulomb(:, :), v_exchange(:, :), &
                                  v_nonlinear(:, :), step(:)
+        logical :: exchange_vanishes = .false., nonlinear_vanishes = .false.
     end type
 
     ! blocks of the directions of the low-rank part of the approximate Hessian, the
@@ -138,7 +141,6 @@ module otr_density_qn
         procedure :: history_window
         procedure :: find_trial
         procedure :: difference_columns
-        procedure :: vanishing_potentials
         procedure :: history_channel_rows
         procedure(rotate_trial_density_qn_type), deferred :: rotate_trial
         procedure(history_dm_density_qn_type), deferred :: history_dm
@@ -778,11 +780,20 @@ contains
             deallocate(fock_ao)
 
             ! Coulomb, exact-exchange and non-linear potentials in the history basis,
-            ! which the history entry of a trial point already holds
+            ! which the history entry of a trial point already holds, unless it marks
+            ! them as vanishing
             if (i_entry /= 0) then
                 self%v_coulomb = self%history(i_entry)%v_coulomb
-                self%v_exchange = self%history(i_entry)%v_exchange
-                self%v_nonlinear = self%history(i_entry)%v_nonlinear
+                if (self%history(i_entry)%exchange_vanishes) then
+                    self%v_exchange = 0.0_rp
+                else
+                    self%v_exchange = self%history(i_entry)%v_exchange
+                end if
+                if (self%history(i_entry)%nonlinear_vanishes) then
+                    self%v_nonlinear = 0.0_rp
+                else
+                    self%v_nonlinear = self%history(i_entry)%v_nonlinear
+                end if
             else
                 self%v_coulomb = upper_to_triangle(self%to_history_basis(v_coulomb_ao))
                 self%v_exchange = &
@@ -854,10 +865,13 @@ contains
         ! resulting orthonormalized basis via a single triangular solve
         call factorize_history(dm_cols, chol, map, n_acc)
 
-        ! whether the exact-exchange and the non-linear potential vanish so that the
+        ! whether the exact-exchange and the non-linear potential vanish, so that the
         ! numbers of directions, and with them the columns of every block of
-        ! directions, are known before any potential is formed
-        call self%vanishing_potentials(no_exchange, no_nonlinear)
+        ! directions, are known before any potential is formed; this is a property of
+        ! the functional, without exact exchange or, for Hartree-Fock, without a
+        ! non-linear part, which the current point decides for every point
+        no_exchange = all(self%v_exchange == 0.0_rp)
+        no_nonlinear = all(self%v_nonlinear == 0.0_rp)
 
         ! factorize the density-matrix-difference history again for the non-linear (XC)
         ! part, which is kept apart from the linear one, restricted to the entries
@@ -1052,10 +1066,13 @@ contains
         call factorize_history(dm_cols2, chol2, map2, n_acc2)
         call combine_channels(chol1, map1, chol2, map2, n_list, chol_comb, map_comb)
 
-        ! whether the exact-exchange and the non-linear potential vanish so that the
+        ! whether the exact-exchange and the non-linear potential vanish, so that the
         ! numbers of directions, and with them the columns of every block of
-        ! directions, are known before any potential is formed
-        call self%vanishing_potentials(no_exchange, no_nonlinear)
+        ! directions, are known before any potential is formed; this is a property of
+        ! the functional, without exact exchange or, for Hartree-Fock, without a
+        ! non-linear part, which the current point decides for every point
+        no_exchange = all(self%v_exchange == 0.0_rp)
+        no_nonlinear = all(self%v_nonlinear == 0.0_rp)
 
         ! select the history entries within the window of the trust radius for the
         ! non-linear potential, and none without a non-linear response, as for
@@ -3038,7 +3055,8 @@ contains
         if (present(v_linear)) allocate(v_linear(n_rows, n_list))
 
         ! write every difference into its column through a view of the column as the
-        ! triangles of every particle channel
+        ! triangles of every particle channel, a potential an entry marks as vanishing
+        ! counting as zero
         do i = 1, n_list
             associate (point => self%history(i))
                 if (present(dm)) then
@@ -3051,44 +3069,33 @@ contains
                 end if
                 if (present(v_exchange)) then
                     col(1:n_tri, 1:n_particle) => v_exchange(:, i)
-                    col = point%v_exchange - self%v_exchange
+                    if (point%exchange_vanishes) then
+                        col = -self%v_exchange
+                    else
+                        col = point%v_exchange - self%v_exchange
+                    end if
                 end if
                 if (present(v_nonlinear)) then
                     col(1:n_tri, 1:n_particle) => v_nonlinear(:, i)
-                    col = point%v_nonlinear - self%v_nonlinear
+                    if (point%nonlinear_vanishes) then
+                        col = -self%v_nonlinear
+                    else
+                        col = point%v_nonlinear - self%v_nonlinear
+                    end if
                 end if
                 if (present(v_linear)) then
                     col(1:n_tri, 1:n_particle) => v_linear(:, i)
-                    col = (point%v_coulomb - point%v_exchange) - &
-                          (self%v_coulomb - self%v_exchange)
+                    if (point%exchange_vanishes) then
+                        col = point%v_coulomb - (self%v_coulomb - self%v_exchange)
+                    else
+                        col = (point%v_coulomb - point%v_exchange) - &
+                              (self%v_coulomb - self%v_exchange)
+                    end if
                 end if
             end associate
         end do
 
     end subroutine difference_columns
-
-    subroutine vanishing_potentials(self, no_exchange, no_nonlinear)
-        !
-        ! this subroutine returns whether the exact-exchange and the non-linear
-        ! potential vanish at the current point and at every history entry, as they do
-        ! for a functional without exact exchange and for Hartree-Fock, from the
-        ! triangles the object holds, so that a model build knows the numbers of its
-        ! directions before it forms the difference columns of any potential
-        !
-        class(density_qn_type), intent(in) :: self
-        logical, intent(out) :: no_exchange, no_nonlinear
-
-        integer(ip) :: i
-
-        ! the potentials of the current point and of every history entry
-        no_exchange = all(self%v_exchange == 0.0_rp)
-        no_nonlinear = all(self%v_nonlinear == 0.0_rp)
-        do i = 1, size(self%history, kind=ip)
-            no_exchange = no_exchange .and. all(self%history(i)%v_exchange == 0.0_rp)
-            no_nonlinear = no_nonlinear .and. all(self%history(i)%v_nonlinear == 0.0_rp)
-        end do
-
-    end subroutine vanishing_potentials
 
     function history_channel_rows(self) result(rows)
         !
@@ -3107,9 +3114,10 @@ contains
     subroutine prepend(history, dm, v_coulomb, v_exchange, v_nonlinear, step)
         !
         ! this subroutine prepends an entry of the triangles of a density matrix and
-        ! its potentials and, for a trial point, the step leading to it to a history,
-        ! whose existing entries are moved rather than copied, so that adding an entry
-        ! only copies the new triangles
+        ! its potentials, of which an exact-exchange or non-linear potential that
+        ! vanishes is marked as vanishing rather than stored, and, for a trial point,
+        ! the step leading to it to a history, whose existing entries are moved rather
+        ! than copied, so that adding an entry only copies the new triangles
         !
         type(history_entry_type), intent(inout), allocatable :: history(:)
         real(rp), intent(in) :: dm(:, :), v_coulomb(:, :), v_exchange(:, :), &
@@ -3123,8 +3131,10 @@ contains
         allocate(extended(size(history) + 1))
         extended(1)%dm = dm
         extended(1)%v_coulomb = v_coulomb
-        extended(1)%v_exchange = v_exchange
-        extended(1)%v_nonlinear = v_nonlinear
+        extended(1)%exchange_vanishes = all(v_exchange == 0.0_rp)
+        if (.not. extended(1)%exchange_vanishes) extended(1)%v_exchange = v_exchange
+        extended(1)%nonlinear_vanishes = all(v_nonlinear == 0.0_rp)
+        if (.not. extended(1)%nonlinear_vanishes) extended(1)%v_nonlinear = v_nonlinear
         if (present(step)) extended(1)%step = step
         do i = 1, size(history, kind=ip)
             call move_alloc(history(i)%dm, extended(i + 1)%dm)
@@ -3132,6 +3142,8 @@ contains
             call move_alloc(history(i)%v_exchange, extended(i + 1)%v_exchange)
             call move_alloc(history(i)%v_nonlinear, extended(i + 1)%v_nonlinear)
             call move_alloc(history(i)%step, extended(i + 1)%step)
+            extended(i + 1)%exchange_vanishes = history(i)%exchange_vanishes
+            extended(i + 1)%nonlinear_vanishes = history(i)%nonlinear_vanishes
         end do
         call move_alloc(extended, history)
 
