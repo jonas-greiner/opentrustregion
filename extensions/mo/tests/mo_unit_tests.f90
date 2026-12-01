@@ -112,13 +112,13 @@ contains
     subroutine setup_mo_object(mo, mo_coeff, ao_overlap, n_occ, irreps)
         !
         ! this subroutine sets up the given MO object the way the MO factory would,
-        ! pointing to the test-local MO coefficients
+        ! pointing to the test-local MO coefficients and AO overlap matrix
         !
         use otr_mo, only: mo_type, error_mo
 
         type(mo_type), allocatable, intent(out), target :: mo
         real(rp), intent(inout), target, contiguous :: mo_coeff(:, :, :)
-        real(rp), intent(in) :: ao_overlap(:, :)
+        real(rp), intent(in), target, contiguous :: ao_overlap(:, :)
         integer(ip), intent(in) :: n_occ(:)
         integer(ip), intent(in), optional :: irreps(:, :)
 
@@ -136,7 +136,7 @@ contains
         mo%n_mo = n_mo
         mo%n_particle = n_particle
         mo%mo_coeff => mo_coeff
-        mo%ao_overlap = ao_overlap
+        mo%ao_overlap => ao_overlap
         mo%mo_channels = masked_mo_channels(n_occ, n_mo, irreps)
         mo%n_param = &
             sum([(count(mo%mo_channels(i)%param_mask, kind=ip), i=1, n_particle)])
@@ -617,8 +617,8 @@ contains
         type(test_context_type), target :: context
         integer(ip), parameter :: n_particle = 1
 
-        real(rp), target :: mo_coeff(n_ao, n_mo)
-        real(rp) :: ao_overlap(n_ao, n_ao), mo_coeff_3d(n_ao, n_mo, n_particle)
+        real(rp), target :: mo_coeff(n_ao, n_mo), ao_overlap(n_ao, n_ao)
+        real(rp) :: mo_coeff_3d(n_ao, n_mo, n_particle)
         integer(ip) :: i_sym, error
         type(mo_settings_type) :: settings
         procedure(evaluate_dm_cs_type), pointer :: evaluate_dm_funptr
@@ -761,8 +761,7 @@ contains
         use otr_common_unit_tests, only: mock_evaluate_dm_os, wired_level
 
         type(test_context_type), target :: context
-        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle)
-        real(rp) :: ao_overlap(n_ao, n_ao)
+        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle), ao_overlap(n_ao, n_ao)
         integer(ip) :: i_sym, error
         type(mo_settings_type) :: settings
         procedure(evaluate_dm_os_type), pointer :: evaluate_dm_funptr
@@ -899,8 +898,7 @@ contains
         use otr_common_unit_tests, only: mock_evaluate_dm_cs, mock_evaluate_dm_os, &
                                          wired_level
 
-        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle_ref)
-        real(rp) :: ao_overlap(n_ao, n_ao)
+        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle_ref), ao_overlap(n_ao, n_ao)
         procedure(evaluate_dm_cs_type), pointer :: evaluate_dm_cs_funptr
         procedure(evaluate_dm_os_type), pointer :: evaluate_dm_os_funptr
         procedure(update_orbs_type), pointer :: update_orbs_mo_funptr
@@ -1048,9 +1046,9 @@ contains
                             test_mo_factory_common = .false.
                         end if
                     end do
-                    if (.not. is_at_most(norm2(mo%ao_overlap - ao_overlap), tol)) then
+                    if (.not. associated(mo%ao_overlap, ao_overlap)) then
                         write(stderr, *) "test_mo_factory_common failed: AO "// &
-                            "overlap matrix not stored "// &
+                            "overlap matrix of the caller not taken over "// &
                             trim(case_names_factory(i_case))//"."
                         test_mo_factory_common = .false.
                     end if
@@ -1448,9 +1446,8 @@ contains
 
         type(test_context_type), target :: context
         type(mo_type), allocatable, target :: mo
-        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle_ref)
-        real(rp) :: ao_overlap(n_ao, n_ao), &
-                    mo_coeff_start(n_ao, n_mo, n_particle_ref), energy, expected_energy
+        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle_ref), ao_overlap(n_ao, n_ao)
+        real(rp) :: mo_coeff_start(n_ao, n_mo, n_particle_ref), energy, expected_energy
         real(rp), allocatable :: kappa(:), rot_mo_coeff(:, :, :), dm_ao_start(:, :, :)
         integer(ip) :: n_particle, i, error
         character(len=:), allocatable :: case_name
@@ -1654,8 +1651,8 @@ contains
 
         type(test_context_type), target :: context
         type(mo_type), allocatable, target :: mo
-        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle_ref)
-        real(rp) :: ao_overlap(n_ao, n_ao), fock_mo(n_mo, n_mo), func
+        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle_ref), ao_overlap(n_ao, n_ao)
+        real(rp) :: fock_mo(n_mo, n_mo), func
         real(rp), allocatable :: mo_coeff_start(:, :, :), kappa(:), grad(:), h_diag(:)
         integer(ip) :: n_particle, i, error
         logical :: response_set
@@ -1958,9 +1955,8 @@ contains
         ! derivative it approximates
         real(rp), parameter :: step = 1e-3_rp, fd_tol = 1e-5_rp
 
-        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle_ref)
-        real(rp) :: ao_overlap(n_ao, n_ao), model_h(n_ao, n_ao), fock_mo(n_mo, n_mo), &
-                    model_scale, second_diff
+        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle_ref), ao_overlap(n_ao, n_ao)
+        real(rp) :: model_h(n_ao, n_ao), fock_mo(n_mo, n_mo), model_scale, second_diff
         real(rp), allocatable :: x(:), hess_x(:), expected_hess_x(:)
         integer(ip) :: n_particle, i_case, i, error
         character(len=:), allocatable :: case_name
@@ -2199,9 +2195,8 @@ contains
 
         type(test_context_type), target :: context
         type(mo_type), allocatable, target :: mo
-        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle)
-        real(rp) :: ao_overlap(n_ao, n_ao), expected(n_ao, n_mo, n_particle), &
-                    kappa(n_param)
+        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle), ao_overlap(n_ao, n_ao)
+        real(rp) :: expected(n_ao, n_mo, n_particle), kappa(n_param)
         integer(ip) :: error, k
 
         ! assume tests pass
@@ -2283,8 +2278,8 @@ contains
         real(rp), parameter :: fd_step = 1e-4_rp
 
         type(mo_type), allocatable, target :: mo
-        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle_ref)
-        real(rp) :: ao_overlap(n_ao, n_ao), fock_ao(n_ao, n_ao, n_particle_ref), &
+        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle_ref), ao_overlap(n_ao, n_ao)
+        real(rp) :: fock_ao(n_ao, n_ao, n_particle_ref), &
                     fock_mo(n_mo, n_mo, n_particle_ref), &
                     diag_diff(n_mo, n_mo, n_particle_ref), shell_scale, &
                     rot_mo_coeff(n_ao, n_mo, 1), energy

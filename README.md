@@ -582,8 +582,8 @@ The routine `mo_factory` constructs and returns MO versions of the orbital updat
 
 #### Required Arguments
 
-- **`mo_coeff`** (real array): Represents the starting MO coefficients, orthonormal with respect to the AO overlap matrix and with the occupied orbitals of every particle channel first, which are rotated in place throughout the calculation, with dimension (`n_ao`, `n_mo`) for closed-shell and (`n_ao`, `n_mo`, 2) for open-shell calculations, which is (`n_ao`, `n_mo`) and (2, `n_ao`, `n_mo`) in Python. The C interface expects the matrix of every particle channel in column-major order; the Python interface accepts any memory layout and precision of a writeable floating-point array and copies the rotated MO coefficients back after every orbital update if they cannot be rotated in place.
-- **`ao_overlap`** (real array): Represents the AO overlap matrix with dimension (`n_ao`, `n_ao`).
+- **`mo_coeff`** (real array): Represents the starting MO coefficients, orthonormal with respect to the AO overlap matrix and with the occupied orbitals of every particle channel first, which are rotated in place throughout the calculation, so that the MO object refers to them and they have to exist as long as it is used, which a Fortran host ensures by passing a contiguous array with the `target` attribute, with dimension (`n_ao`, `n_mo`) for closed-shell and (`n_ao`, `n_mo`, 2) for open-shell calculations, which is (`n_ao`, `n_mo`) and (2, `n_ao`, `n_mo`) in Python. The C interface expects the matrix of every particle channel in column-major order; the Python interface accepts any memory layout and precision of a writeable floating-point array and copies the rotated MO coefficients back after every orbital update if they cannot be rotated in place.
+- **`ao_overlap`** (real array): Represents the AO overlap matrix with dimension (`n_ao`, `n_ao`), to which the MO object refers rather than copying it, so that it has to exist as long as the object is used, which a Fortran host ensures by passing a contiguous array with the `target` attribute. Since the matrix is symmetric, the C interface accepts it in either memory layout, and the Python interface passes a `float64` array that is contiguous in either memory layout as it is and copies it otherwise.
 - **`n_occ`** (integer or integer array): Specifies the number of occupied orbitals, a single integer for closed-shell and one per particle channel for open-shell calculations, which may differ between the channels.
 - **`n_particle`** (integer): Specifies the number of distinct particles (1 for closed-shell, 2 for open-shell).
 - **`n_ao`** (integer): Specifies the number of AOs.
@@ -618,8 +618,7 @@ procedure(evaluate_dm_cs_type), pointer :: evaluate_dm_funptr
 procedure(update_orbs_type), pointer :: update_orbs_mo_funptr
 procedure(obj_func_type), pointer :: obj_func_mo_funptr
 integer(ip) :: n_occ, n_particle, n_ao, n_mo, n_param, error
-real(rp), allocatable, target :: mo_coeff(:, :)
-real(rp), allocatable :: ao_overlap(:, :)
+real(rp), allocatable, target :: mo_coeff(:, :), ao_overlap(:, :)
 
 ! set callback function pointers to existing implementations
 evaluate_dm_funptr => evaluate_dm
@@ -1161,8 +1160,8 @@ procedure(obj_func_type), pointer :: obj_func_mo_funptr, obj_func_density_qn_fun
 procedure(hess_x_type), pointer :: hess_x_mo_funptr
 integer(ip) :: n_occ, n_particle, n_ao, n_mo, n_param, error
 real(rp) :: func
-real(rp), allocatable, target :: mo_coeff(:, :)
-real(rp), allocatable :: ao_overlap(:, :), kappa(:), grad(:), h_diag(:)
+real(rp), allocatable, target :: mo_coeff(:, :), ao_overlap(:, :)
+real(rp), allocatable :: kappa(:), grad(:), h_diag(:)
 
 ! set callback function pointers to existing implementations, the exact density matrix
 ! evaluating function for the MO object and that of density QN

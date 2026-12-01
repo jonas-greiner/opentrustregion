@@ -42,12 +42,14 @@ module otr_mo
                                  occ_eigvals(:), virt_eigvecs(:, :), virt_eigvals(:)
     end type
 
-    ! orbitals parameterized in the MO basis, which holds its density matrix itself, at
-    ! which the pointer of the orbital basis points
+    ! orbitals parameterized in the MO basis, which points to the MO coefficients and
+    ! the AO overlap matrix of the caller and holds its density matrix itself, at which
+    ! the pointer of the orbital basis points
     type, extends(orbital_basis_type) :: mo_type
         integer(ip) :: n_mo
-        real(rp), pointer, contiguous :: mo_coeff(:, :, :) => null()
-        real(rp), allocatable :: ao_overlap(:, :), own_dm_ao(:, :, :)
+        real(rp), pointer, contiguous :: mo_coeff(:, :, :) => null(), &
+                                         ao_overlap(:, :) => null()
+        real(rp), allocatable :: own_dm_ao(:, :, :)
         type(mo_channel_type), allocatable :: mo_channels(:)
     contains
         procedure :: update_orbs => update_orbs_mo
@@ -79,16 +81,16 @@ contains
         ! which they own, whose preconditioners and extra trial vectors the solver then
         ! uses, while the projection is left to the caller, since the parameters are
         ! non-redundant, and which reads the state of the solver from the record the
-        ! host also passes to the solver; the MO coefficients are rotated in place, so
-        ! they have to outlive the calculation; if the irreps of the MOs are given,
-        ! only the occupied-virtual rotations between orbitals of the same irrep are
-        ! parameters; without a density matrix evaluating function, the orbital
-        ! updating function, objective function and Hessian linear transformation of
-        ! the object return an error when called, so that only the density QN factory
-        ! can build on it
+        ! host also passes to the solver; the MO coefficients are rotated in place and
+        ! the object refers to the AO overlap matrix, so both have to outlive the
+        ! calculation; if the irreps of the MOs are given, only the occupied-virtual
+        ! rotations between orbitals of the same irrep are parameters; without a
+        ! density matrix evaluating function, the orbital updating function, objective
+        ! function and Hessian linear transformation of the object return an error when
+        ! called, so that only the density QN factory can build on it
         !
         real(rp), intent(inout), target, contiguous :: mo_coeff(:, :)
-        real(rp), intent(in) :: ao_overlap(:, :)
+        real(rp), intent(in), target, contiguous :: ao_overlap(:, :)
         integer(ip), intent(in) :: n_occ, n_particle, n_ao, n_mo
         procedure(evaluate_dm_cs_type), intent(in), pointer :: evaluate_dm_cs
         procedure(update_orbs_type), intent(out), pointer :: update_orbs_mo_funptr
@@ -125,16 +127,17 @@ contains
         ! which they own, whose preconditioners and extra trial vectors the solver then
         ! uses, while the projection is left to the caller, since the parameters are
         ! non-redundant, and which reads the state of the solver from the record the
-        ! host also passes to the solver; the MO coefficients are rotated in place, so
-        ! they have to outlive the calculation; if the irreps of the MOs of every
-        ! particle channel are given, only the occupied-virtual rotations between
-        ! orbitals of the same irrep are parameters; without a density matrix
-        ! evaluating function, the orbital updating function, objective function and
-        ! Hessian linear transformation of the object return an error when called, so
-        ! that only the density QN factory can build on it
+        ! host also passes to the solver; the MO coefficients are rotated in place and
+        ! the object refers to the AO overlap matrix, so both have to outlive the
+        ! calculation; if the irreps of the MOs of every particle channel are given,
+        ! only the occupied-virtual rotations between orbitals of the same irrep are
+        ! parameters; without a density matrix evaluating function, the orbital
+        ! updating function, objective function and Hessian linear transformation of
+        ! the object return an error when called, so that only the density QN factory
+        ! can build on it
         !
         real(rp), intent(inout), target, contiguous :: mo_coeff(:, :, :)
-        real(rp), intent(in) :: ao_overlap(:, :)
+        real(rp), intent(in), target, contiguous :: ao_overlap(:, :)
         integer(ip), intent(in) :: n_occ(:), n_particle, n_ao, n_mo
         procedure(evaluate_dm_os_type), intent(in), pointer :: evaluate_dm_os
         procedure(update_orbs_type), intent(out), pointer :: update_orbs_mo_funptr
@@ -171,7 +174,7 @@ contains
                               evaluate_dm_missing_warning_msg
 
         real(rp), intent(inout), target, contiguous :: mo_coeff(:, :, :)
-        real(rp), intent(in) :: ao_overlap(:, :)
+        real(rp), intent(in), target, contiguous :: ao_overlap(:, :)
         integer(ip), intent(in) :: n_occ(:), n_particle, n_ao, n_mo
         procedure(evaluate_dm_cs_type), intent(in), pointer :: evaluate_dm_cs
         procedure(evaluate_dm_os_type), intent(in), pointer :: evaluate_dm_os
@@ -258,9 +261,9 @@ contains
             object%n_param = count_mo_params(n_occ, n_mo, orbsym)
 
             ! starting MO coefficients, which are rotated in place, and AO overlap
-            ! matrix
+            ! matrix, both of the caller
             object%mo_coeff => mo_coeff
-            object%ao_overlap = ao_overlap
+            object%ao_overlap => ao_overlap
 
             ! construct the starting density matrix in the AO basis from the occupied
             ! orbitals in the one the object holds

@@ -754,10 +754,9 @@ contains
                             trim(case_names(i_case))//"."
                         test_oao_factory_common = .false.
                     end if
-                    if (.not. is_at_most(norm2(oao%s_sqrt - s_sqrt), tol) .or. &
-                        .not. is_at_most(norm2(oao%s_inv_sqrt - s_inv_sqrt), tol)) then
-                        write(stderr, *) "test_oao_factory_common failed: Square "// &
-                            "roots of the overlap matrix not computed "// &
+                    if (.not. is_at_most(norm2(oao%s_inv_sqrt - s_inv_sqrt), tol)) then
+                        write(stderr, *) "test_oao_factory_common failed: Inverse "// &
+                            "square root of the overlap matrix not computed "// &
                             trim(case_names(i_case))//"."
                         test_oao_factory_common = .false.
                     end if
@@ -1053,8 +1052,7 @@ contains
 
             ! set up the OAO object of the shell with a non-orthonormal AO basis, so
             ! that the density matrix has to be transformed to the AO basis before it
-            ! is evaluated, and a different square root of the overlap matrix, which
-            ! must not be used for it
+            ! is evaluated
             allocate(oao, dm_oao(n_ao, n_ao, n_particle), kappa(n_param))
             call setup_settings(oao%settings, context)
             oao%error_origin = error_oao
@@ -1069,7 +1067,6 @@ contains
                          0.1_rp * generate_random_symm_matrix(n_ao)
             oao%dm_oao = dm_oao
             oao%s_inv_sqrt = s_inv_sqrt
-            oao%s_sqrt = identity_matrix(n_ao)
             if (n_particle == 1) then
                 oao%evaluate_dm_cs => mock_evaluate_dm_cs
             else
@@ -2667,14 +2664,14 @@ contains
         ! occupied-virtual block of a density matrix D as D M (I - D)
         !
         use otr_oao, only: project_ov
-        use otr_common_test_reference, only: n_particle, n_occ, n_ao_random => n_ao
+        use otr_common_test_reference, only: n_particle, n_occ, n_ao_ref => n_ao
         use otr_common_unit_tests, only: generate_random_density_matrix
 
         integer(ip), parameter :: n_ao = 3
         real(rp) :: matrix(n_ao, n_ao, n_particle), dm_oao(n_ao, n_ao, n_particle), &
                     expected(n_ao, n_ao, n_particle), &
-                    random_matrix(n_ao_random, n_ao_random, n_particle), &
-                    random_dm(n_ao_random, n_ao_random, n_particle)
+                    random_matrix(n_ao_ref, n_ao_ref, n_particle), &
+                    random_dm(n_ao_ref, n_ao_ref, n_particle)
         real(rp), allocatable :: projected_matrix(:, :, :)
         integer(ip) :: i
 
@@ -2720,7 +2717,7 @@ contains
         ! reference
         call random_number(random_matrix)
         do i = 1, n_particle
-            random_dm(:, :, i) = generate_random_density_matrix(n_ao_random, n_occ(i))
+            random_dm(:, :, i) = generate_random_density_matrix(n_ao_ref, n_occ(i))
         end do
         projected_matrix = project_ov(random_matrix, random_dm)
         if (any(shape(projected_matrix) /= shape(random_matrix))) then

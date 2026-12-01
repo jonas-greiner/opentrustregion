@@ -133,7 +133,7 @@ contains
                                          case_irreps, case_names
 
         real(rp), intent(inout), target, contiguous :: mo_coeff(:, :)
-        real(rp), intent(in) :: ao_overlap(:, :)
+        real(rp), intent(in), target, contiguous :: ao_overlap(:, :)
         integer(ip), intent(in) :: n_occ, n_particle, n_ao, n_mo
         procedure(evaluate_dm_cs_type), intent(in), pointer :: evaluate_dm_funptr
         procedure(update_orbs_type), intent(out), pointer :: update_orbs_mo_funptr
@@ -232,7 +232,7 @@ contains
                                          case_irreps, case_names
 
         real(rp), intent(inout), target, contiguous :: mo_coeff(:, :, :)
-        real(rp), intent(in) :: ao_overlap(:, :)
+        real(rp), intent(in), target, contiguous :: ao_overlap(:, :)
         integer(ip), intent(in) :: n_occ(:), n_particle, n_ao, n_mo
         procedure(evaluate_dm_os_type), intent(in), pointer :: evaluate_dm_funptr
         procedure(update_orbs_type), intent(out), pointer :: update_orbs_mo_funptr

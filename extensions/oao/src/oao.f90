@@ -38,9 +38,9 @@ module otr_oao
     ! orbitals parameterized in the OAO basis, which points to the density matrix of
     ! the caller, which it updates in place
     type, extends(orbital_basis_type) :: oao_type
-        real(rp), allocatable :: s_sqrt(:, :), s_inv_sqrt(:, :), dm_oao(:, :, :), &
-                                 fock_oo(:, :, :), fock_vv(:, :, :), &
-                                 hess_eigvecs(:, :, :), hess_eigvals(:, :)
+        real(rp), allocatable :: s_inv_sqrt(:, :), dm_oao(:, :, :), fock_oo(:, :, :), &
+                                 fock_vv(:, :, :), hess_eigvecs(:, :, :), &
+                                 hess_eigvals(:, :)
     contains
         procedure :: update_orbs => update_orbs_oao
         procedure :: obj_func => obj_func_oao
@@ -166,6 +166,7 @@ contains
 
         type(oao_settings_type) :: local_settings
         class(extension_type), allocatable, target :: object
+        real(rp), allocatable :: s_sqrt(:, :)
 
         ! initialize error flag and the returned functions
         error = 0
@@ -208,15 +209,17 @@ contains
             object%n_ao = n_ao
             object%n_param = n_particle * n_ao * (n_ao - 1) / 2
 
-            ! get square root and inverse square root of AO overlap matrix
-            call compute_sqrt_and_inv_sqrt(ao_overlap, object%s_sqrt, &
-                                           object%s_inv_sqrt, object%settings, error)
+            ! get square root and inverse square root of AO overlap matrix, of which
+            ! the object keeps only the latter
+            call compute_sqrt_and_inv_sqrt(ao_overlap, s_sqrt, object%s_inv_sqrt, &
+                                           object%settings, error)
             call add_error_origin(error, error_oao, local_settings)
             if (error /= 0) return
 
             ! starting density matrix, also in the orthogonalized AO basis
             object%dm_ao => dm_ao
-            object%dm_oao = symmetric_transformation(object%s_sqrt, dm_ao)
+            object%dm_oao = symmetric_transformation(s_sqrt, dm_ao)
+            deallocate(s_sqrt)
 
             ! allocate the occupied-occupied and virtual-virtual blocks of the Fock
             ! matrix, the gradient and the Hessian diagonal
@@ -933,9 +936,9 @@ contains
         real(rp), intent(out) :: rot_dm_ao(:, :, :)
         real(rp), intent(out), target, optional :: rot_dm_oao(:, :, :)
 
-        real(rp), allocatable :: kappa_full(:, :, :), temp(:, :)
+        real(rp), allocatable :: kappa_full(:, :, :), u(:, :), temp(:, :)
         real(rp), pointer :: rot_dm_oao_ptr(:, :, :)
-        real(rp), allocatable, target :: u(:, :, :), rot_dm_oao_local(:, :, :)
+        real(rp), allocatable, target :: rot_dm_oao_local(:, :, :)
         integer(ip) :: n_ao, n_particle, i
         external :: dgemm
 
@@ -946,14 +949,6 @@ contains
         n_ao = size(dm_oao, 1, kind=ip)
         n_particle = size(dm_oao, 3, kind=ip)
 
-        ! get rotation matrix
-        allocate(u(n_ao, n_ao, n_particle))
-        kappa_full = unpack_asymm(kappa, n_particle, n_ao)
-        do i = 1, n_particle
-            u(:, :, i) = matrix_exponential(kappa_full(:, :, i), settings, error)
-            if (error /= 0) return
-        end do
-
         ! prepare rotated density matrix array
         if (present(rot_dm_oao)) then
             rot_dm_oao_ptr => rot_dm_oao
@@ -962,14 +957,23 @@ contains
             rot_dm_oao_ptr => rot_dm_oao_local
         end if
 
-        ! rotate density matrix
-        allocate(temp(n_ao, n_ao))
+        ! rotate the density matrix of every particle channel by the exponential of its
+        ! rotation, which is formed and used in turn, with a work array only allocated
+        ! once the exponential is formed, so that besides the rotations only the
+        ! workspace of the exponential exists while it is formed, and the rotations are
+        ! freed before the purification and the transformation to the AO basis
+        kappa_full = unpack_asymm(kappa, n_particle, n_ao)
         do i = 1, n_particle
-            call dgemm("N", "N", n_ao, n_ao, n_ao, 1.0_rp, dm_oao(:, :, i), n_ao, &
-                       u(:, :, i), n_ao, 0.0_rp, temp, n_ao)
-            call dgemm("T", "N", n_ao, n_ao, n_ao, 1.0_rp, u(:, :, i), n_ao, temp, &
-                       n_ao, 0.0_rp, rot_dm_oao_ptr(:, :, i), n_ao)
+            u = matrix_exponential(kappa_full(:, :, i), settings, error)
+            if (error /= 0) return
+            allocate(temp(n_ao, n_ao))
+            call dgemm("N", "N", n_ao, n_ao, n_ao, 1.0_rp, dm_oao(:, :, i), n_ao, u, &
+                       n_ao, 0.0_rp, temp, n_ao)
+            call dgemm("T", "N", n_ao, n_ao, n_ao, 1.0_rp, u, n_ao, temp, n_ao, &
+                       0.0_rp, rot_dm_oao_ptr(:, :, i), n_ao)
+            deallocate(u, temp)
         end do
+        deallocate(kappa_full)
 
         ! purify density matrix
         call purify(rot_dm_oao_ptr)

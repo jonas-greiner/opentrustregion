@@ -22,9 +22,7 @@ contains
         ! this function tests the C wrapper for the MO factory for the closed- and the
         ! open-shell case, without and with irreps of the MOs
         !
-        use opentrustregion_core, only: default_solver_settings
-        use c_interface, only: solver_settings_type_c, solver_state_type_c, &
-                               assignment(=)
+        use c_interface, only: solver_settings_type_c, solver_state_type_c
         use otr_common_c_interface, only: extension_holder_type, &
                                           orbital_c_callbacks_type
         use otr_mo, only: standard_mo_factory_cs => mo_factory_cs, &
@@ -40,7 +38,8 @@ contains
         use otr_common_test_reference, only: n_ao, n_occ, n_particle, n_ao_c, &
                                              shell_names, ao_overlap_pattern
         use otr_common_c_interface_unit_tests, only: &
-            mock_evaluate_dm_cs, mock_evaluate_dm_os, check_c_factory_wiring
+            mock_evaluate_dm_cs, mock_evaluate_dm_os, check_c_factory_wiring, &
+            setup_unwired_solver_settings_c
         use c_interface_unit_tests, only: mock_logger, mock_update_orbs, mock_obj_func
         use test_reference, only: arm_host_context_c, host_context, host_context_reached
 
@@ -97,7 +96,7 @@ contains
             ! arm the host context of the MO settings, which the logging and density
             ! matrix evaluating functions receive
             call arm_host_context_c(settings_c%context)
-            solver_settings_c = default_solver_settings
+            call setup_unwired_solver_settings_c(solver_settings_c)
 
             ! set the irreps of the MOs passed to the wrapper, which an unallocated
             ! array passes as absent
@@ -208,7 +207,7 @@ contains
             ! factory has to be handed as none and the bundle must not hold
             mo_coeff_c = mo_coeff_pattern(n_ao_c, int(n_mo, kind=c_ip), n_particle_c, &
                                           0.0_c_rp)
-            solver_settings_c = default_solver_settings
+            call setup_unwired_solver_settings_c(solver_settings_c)
             mock_mo_factory_no_evaluate_dm = .true.
             test_passed = .false.
             error_c = mo_factory_c_wrapper( &
@@ -244,7 +243,7 @@ contains
             ! extension or writing back the solver settings
             mo_coeff_c = mo_coeff_pattern(n_ao_c, int(n_mo, kind=c_ip), n_particle_c, &
                                           0.0_c_rp)
-            solver_settings_c = default_solver_settings
+            call setup_unwired_solver_settings_c(solver_settings_c)
             update_orbs_c_funptr = c_funloc(mock_update_orbs)
             obj_func_c_funptr = c_funloc(mock_obj_func)
             extension_c = c_loc(state_c)
@@ -273,7 +272,7 @@ contains
         do i_case = 1, size(default_cases)
             mo_coeff_c = mo_coeff_pattern(n_ao_c, int(n_mo, kind=c_ip), 1_c_ip, &
                                           0.0_c_rp)
-            solver_settings_c = default_solver_settings
+            call setup_unwired_solver_settings_c(solver_settings_c)
             mock_mo_factory_defaults = .true.
             test_passed = .false.
             if (i_case == 1) then
@@ -318,7 +317,7 @@ contains
         ! call the factory without a record of the state, which has to produce an error
         ! without calling the factory or returning functions or an extension, which are
         ! set beforehand
-        solver_settings_c = default_solver_settings
+        call setup_unwired_solver_settings_c(solver_settings_c)
         update_orbs_c_funptr = c_funloc(mock_update_orbs)
         obj_func_c_funptr = c_funloc(mock_obj_func)
         extension_c = c_loc(state_c)

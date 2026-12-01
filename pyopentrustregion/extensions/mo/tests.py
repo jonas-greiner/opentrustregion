@@ -204,7 +204,8 @@ class MOPyInterfaceTests(unittest.TestCase):
 
         # MO coefficients stored row-major are copied back, those stored column-major
         # are rotated in place and those of a different precision are converted, like
-        # the AO overlap matrix of the same precision, with the irreps of their MOs
+        # the AO overlap matrix of the same precision and storage order, which is
+        # handed over as it is in either storage order, with the irreps of their MOs
         # passed on only if they are given
         cases = (
             ("closed-shell row-major", 1, False, np.float64, False),
@@ -217,8 +218,11 @@ class MOPyInterfaceTests(unittest.TestCase):
         )
         orbsym_passed = c_bool.in_dll(lib, "test_orbsym_passed")
         for case, n_particle, column_major, dtype, with_irreps in cases:
-            # initialize MO coefficients
+            # initialize MO coefficients and AO overlap matrix
             mo_coeff = initial_mo_coeff(n_particle, column_major, dtype)
+            case_ao_overlap = ao_overlap.astype(
+                dtype, order="F" if column_major else "C"
+            )
 
             # clear the recorded messages
             messages.clear()
@@ -230,7 +234,7 @@ class MOPyInterfaceTests(unittest.TestCase):
             mock_passed.value = False
             update_orbs_mo, obj_func_mo = mo_factory(
                 mo_coeff,
-                ao_overlap.astype(dtype),
+                case_ao_overlap,
                 n_occ[0] if n_particle == 1 else n_occ[:n_particle],
                 n_particle,
                 n_ao,
@@ -243,6 +247,21 @@ class MOPyInterfaceTests(unittest.TestCase):
                     (orbsym[0] if n_particle == 1 else orbsym) if with_irreps else None
                 ),
             )
+
+            # determine if the object refers to the AO overlap matrix of the caller in
+            # double precision and to a converted copy otherwise, which is kept alive
+            # with it
+            ao_overlap_buffer = solver_settings._extension_owner.saved_objects.get(
+                "ao_overlap_buffer"
+            )
+            if ao_overlap_buffer is None or (ao_overlap_buffer is case_ao_overlap) != (
+                dtype == np.float64
+            ):
+                print(
+                    " test_mo_factory_py_interface failed: AO overlap matrix copied "
+                    f"or not kept alive for the {case} case."
+                )
+                test_passed = False
 
             # determine if the irreps of the MOs were passed on only if they are given
             if orbsym_passed.value != with_irreps:

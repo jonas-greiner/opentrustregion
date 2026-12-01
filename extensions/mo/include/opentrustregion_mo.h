@@ -39,9 +39,12 @@ void init_mo_settings(mo_settings_type *settings);
  * @param mo_coeff_c                              Flattened MO coefficients, occupied
  *                                                first, column-major per particle
  *                                                channel (size n_ao * n_mo *
- *                                                n_particle); rotated in place
+ *                                                n_particle); rotated in place, so
+ *                                                that it has to outlive the object
  * @param ao_overlap_c                            Flattened AO overlap matrix (size
- *                                                n_ao^2)
+ *                                                n_ao^2), in either memory layout;
+ *                                                referred to, so that it has to
+ *                                                outlive the object
  * @param n_occ_c                                 Number of occupied orbitals of every
  *                                                particle channel (size n_particle)
  * @param n_particle_c                            Number of particles

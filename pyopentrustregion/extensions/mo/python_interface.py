@@ -95,7 +95,9 @@ def check_mo_coeff(
     that they can be rotated in place, and returns the column-major buffer the library
     rotates, which is the array of the caller itself if it is stored like that and a
     copy of it otherwise, whether it is the array of the caller, the occupations as a C
-    array and the AO overlap matrix as a contiguous array
+    array and the buffer of the AO overlap matrix the library refers to, which is the
+    array of the caller itself if it is a contiguous float64 array and a copy of it
+    otherwise
     """
     n_particle, n_ao, n_mo = (operator.index(n) for n in (n_particle, n_ao, n_mo))
     shape = (n_ao, n_mo) if n_particle == 1 else (n_particle, n_ao, n_mo)
@@ -117,12 +119,16 @@ def check_mo_coeff(
         )
     n_occ_c = (c_int * n_particle)(*n_occ_list)
 
-    # the AO overlap matrix is symmetric, so it needs no transposition
-    ao_overlap = np.ascontiguousarray(ao_overlap, dtype=np.float64)
-    if ao_overlap.shape != (n_ao, n_ao):
+    # the AO overlap matrix is symmetric, so it needs no transposition, and the object
+    # refers to it, so that a contiguous float64 array of either memory layout is
+    # handed over as it is rather than copied
+    ao_overlap_buffer = np.asarray(ao_overlap, dtype=np.float64)
+    if not ao_overlap_buffer.flags.forc:
+        ao_overlap_buffer = np.ascontiguousarray(ao_overlap_buffer)
+    if ao_overlap_buffer.shape != (n_ao, n_ao):
         raise ValueError(
             f"The AO overlap matrix has to be of shape ({n_ao}, {n_ao}), got shape "
-            f"{ao_overlap.shape}."
+            f"{ao_overlap_buffer.shape}."
         )
 
     # pass the MO coefficients column-major, rotating the caller's array in place if it
@@ -133,7 +139,7 @@ def check_mo_coeff(
         mo_coeff_t if in_place else np.ascontiguousarray(mo_coeff_t, dtype=np.float64)
     )
 
-    return mo_coeff_buffer, in_place, n_occ_c, ao_overlap
+    return mo_coeff_buffer, in_place, n_occ_c, ao_overlap_buffer
 
 
 def check_orbsym(
@@ -184,14 +190,14 @@ def mo_factory(
     # check the MO irreps, MO coefficients and overlap matrix against the dimensions
     # and determine if closed-shell or open-shell formalism is used
     orbsym_c = check_orbsym(orbsym, n_particle, n_mo)
-    mo_coeff_buffer, in_place, n_occ_c, ao_overlap = check_mo_coeff(
+    mo_coeff_buffer, in_place, n_occ_c, ao_overlap_buffer = check_mo_coeff(
         mo_coeff, ao_overlap, n_occ, n_particle, n_ao, n_mo
     )
     closed_shell = n_particle == 1
 
     # get pointers to arrays
     mo_coeff_ptr = mo_coeff_buffer.ctypes.data_as(POINTER(c_real))
-    ao_overlap_ptr = ao_overlap.ctypes.data_as(POINTER(c_real))
+    ao_overlap_ptr = ao_overlap_buffer.ctypes.data_as(POINTER(c_real))
 
     # define interfaces for callback functions, whose arguments the C interface cannot
     # check, without a density matrix evaluating function for an object only the
@@ -247,11 +253,12 @@ def mo_factory(
     )
 
     # the owner of the MO object, which the solver settings keep alive, keeps alive
-    # what the object calls and the MO coefficients it rotates and holds the dimensions
-    # of the orbitals and, if the library rotates a copy of the MO coefficients, the
-    # function copying them back for the density QN factory, and the returned functions
-    # are called with the context the factory has written into the solver settings,
-    # through which they reach the object, and keep the solver settings alive
+    # what the object calls, the MO coefficients it rotates and the overlap matrix it
+    # refers to and holds the dimensions of the orbitals and, if the library rotates a
+    # copy of the MO coefficients, the function copying them back for the density QN
+    # factory, and the returned functions are called with the context the factory has
+    # written into the solver settings, through which they reach the object, and keep
+    # the solver settings alive
     owner = OrbitalOwner(
         extension.value,
         solver_settings,
@@ -260,6 +267,7 @@ def mo_factory(
             "solver_state": solver_state,
             "evaluate_dm_interface": evaluate_dm_interface,
             "mo_coeff_buffer": mo_coeff_buffer,
+            "ao_overlap_buffer": ao_overlap_buffer,
         },
         n_ao,
         n_particle,

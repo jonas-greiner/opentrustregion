@@ -387,7 +387,7 @@ contains
         !
         ! this subroutine sets up the given MO and density QN objects for orbitals
         ! parameterized in the MO basis the way the MO and density QN factories would,
-        ! pointing to the test-local MO coefficients
+        ! pointing to the test-local MO coefficients and AO overlap matrix
         !
         use otr_density_qn, only: density_qn_type, density_qn_mo_type, error_density_qn
         use otr_mo, only: mo_type
@@ -397,7 +397,7 @@ contains
         class(density_qn_type), allocatable, intent(out) :: density_qn
         type(mo_type), allocatable, intent(out), target :: mo
         real(rp), intent(inout), target, contiguous :: mo_coeff(:, :, :)
-        real(rp), intent(in) :: ao_overlap(:, :)
+        real(rp), intent(in), target, contiguous :: ao_overlap(:, :)
         integer(ip), intent(in) :: n_occ(:)
         type(test_context_type), intent(inout), target :: context
 
@@ -882,8 +882,10 @@ contains
         ! while every QN method in the OAO basis has to keep the whole history in the
         ! linear system, drop the entries beyond the window of the trust radius from
         ! the non-linear system, keep them without a state, leave the non-linear system
-        ! out without a non-linear response and cache every quantity in the basis of
-        ! its own system, without evaluating the density matrix or changing the history
+        ! out without a non-linear response, leave the exact-exchange term of
+        ! multisecant SR1 out without exact exchange and store as many directions as
+        ! both systems hold, without evaluating the density matrix or changing the
+        ! history
         !
         use opentrustregion_core, only: solver_state_type
         use otr_density_qn, only: density_qn_type, qn_methods, density_qn_oao_type
@@ -910,20 +912,20 @@ contains
         logical :: passed
 
         ! trust radius of every case of the OAO basis, of which the third has no state
-        integer(ip), parameter :: n_hist = 3, n_cases = 4
+        integer(ip), parameter :: n_hist = 3, n_cases = 5
         real(rp), parameter :: case_trust_radii(n_cases) = &
-            [1.0_rp, 1e-4_rp, 0.0_rp, 1.0_rp]
+            [1.0_rp, 1e-4_rp, 0.0_rp, 1.0_rp, 1.0_rp]
 
-        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle)
-        real(rp) :: ao_overlap(n_ao, n_ao), step_mo(n_mo, n_mo, n_particle), &
+        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle), ao_overlap(n_ao, n_ao)
+        real(rp) :: step_mo(n_mo, n_mo, n_particle), &
                     v_diff_mo(n_mo, n_mo, n_particle), perturbation(n_ao, n_ao), &
                     dm_step(n_ao, n_ao), dm_hist(n_ao, n_ao, n_particle)
         real(rp), allocatable :: steps(:, :), orth(:, :), response(:), &
                                  dm_list(:, :, :, :), current(:, :, :, :), &
                                  lists(:, :, :, :, :), history_coeff(:, :), &
                                  projection(:, :)
-        integer(ip) :: n_pot, n_list, n_linear, n_nonlinear, n_systems, n_terms, i, j, &
-                       k, i_case, i_method, error
+        integer(ip) :: n_pot, n_list, n_linear, n_nonlinear, n_systems, n_terms, &
+                       n_dirs, i, j, k, i_case, i_method, error
         logical :: built
         character(len=:), allocatable :: case_qn_method, case_name
 
@@ -1073,10 +1075,11 @@ contains
         end do
         dm_hist = oao%dm_oao
 
-        ! build the model from a history of independent points within the window of
-        ! the trust radius, from one spanning very different step lengths for a trust
-        ! radius whose window only holds the short step and without a state, and from
-        ! a history of independent points without a non-linear response
+        ! build the model from a history of independent points within the window of the
+        ! trust radius, from one spanning very different step lengths for a trust
+        ! radius whose window only holds the short step and without a state, and from a
+        ! history of independent points without a non-linear response and without exact
+        ! exchange
         n_list = 2
         do i_case = 1, n_cases
             allocate(dm_list(n_ao, n_ao, n_particle, n_list), &
@@ -1090,8 +1093,10 @@ contains
             case (3)
                 case_name = &
                     "a history spanning very different step lengths without a state"
-            case default
+            case (4)
                 case_name = "a history without a non-linear response"
+            case default
+                case_name = "a history without exact exchange"
             end select
             do j = 1, n_particle
                 if (i_case == 2 .or. i_case == 3) then
@@ -1108,8 +1113,9 @@ contains
                 end if
             end do
 
-            ! potentials which are functions of the density, except for a non-linear
-            ! potential which does not change with the density
+            ! potentials which are functions of the density, except for a non-linear or
+            ! exact-exchange potential which vanishes, as for Hartree-Fock and for a
+            ! functional without exact exchange
             do i = 1, n_pot
                 current(:, :, :, i) = mock_potential(mock_potential_factors(i), &
                                                      oao%dm_oao)
@@ -1118,8 +1124,14 @@ contains
                                                           dm_list(:, :, :, k))
                 end do
             end do
-            if (i_case == 4) &
-                lists(:, :, :, :, n_pot) = spread(current(:, :, :, n_pot), 4, n_list)
+            if (i_case == 4) then
+                current(:, :, :, n_pot) = 0.0_rp
+                lists(:, :, :, :, n_pot) = 0.0_rp
+            end if
+            if (i_case == 5) then
+                current(:, :, :, 2) = 0.0_rp
+                lists(:, :, :, :, 2) = 0.0_rp
+            end if
 
             ! build the model for every QN method on a newly set up density QN object
             do i_method = 1, size(qn_methods)
@@ -1182,18 +1194,12 @@ contains
                 ! constructed
                 if (case_qn_method == "ms_sr1") then
                     built = allocated(density_qn%a_inv) .and. &
-                            allocated(density_qn%a_inv_comb) .and. &
-                            allocated(density_qn%linear_potential_dirs) .and. &
-                            allocated(density_qn%nonlinear_potential_dirs)
+                            allocated(density_qn%a_inv_comb)
+                else if (case_qn_method == "ms_sp" .or. case_qn_method == "ms_psb") then
+                    built = allocated(density_qn%a_sym) .and. &
+                            allocated(density_qn%a_sym_nonlinear)
                 else
-                    built = allocated(density_qn%dm_dirs) .and. &
-                            allocated(density_qn%dm_dirs_nonlinear)
-                    if (case_qn_method /= "ms_sp") built = &
-                        built .and. allocated(density_qn%linear_potential_dirs) .and. &
-                        allocated(density_qn%nonlinear_potential_dirs)
-                    if (case_qn_method == "ms_sp" .or. case_qn_method == "ms_psb") &
-                        built = built .and. allocated(density_qn%a_sym) .and. &
-                                allocated(density_qn%a_sym_nonlinear)
+                    built = .true.
                 end if
                 if (.not. built) then
                     write(stderr, *) test_name//" failed: Linear and non-linear "// &
@@ -1203,29 +1209,25 @@ contains
                     deallocate(density_qn)
                     cycle
                 end if
-                if (case_qn_method == "ms_sr1") then
-                    n_linear = size(density_qn%linear_potential_dirs, 2)
-                    n_nonlinear = size(density_qn%nonlinear_potential_dirs, 2)
-                else
-                    n_linear = size(density_qn%dm_dirs, 2)
-                    n_nonlinear = size(density_qn%dm_dirs_nonlinear, 2)
-                end if
+                n_linear = density_qn%n_linear_dirs
+                n_nonlinear = density_qn%n_nonlinear_dirs
 
                 ! determine if the linear system keeps the entire history, for
-                ! multisecant SR1 in both its Coulomb and its exact-exchange term,
-                ! while the non-linear system, which multisecant SR1 factorizes for
-                ! both channels together and the ARH family per channel, drops the
-                ! entries beyond the window of the trust radius and is left out without
-                ! a non-linear response
+                ! multisecant SR1 in both its Coulomb and its exact-exchange term, the
+                ! latter only with exact exchange, while the non-linear system, which
+                ! multisecant SR1 factorizes for both channels together and the ARH
+                ! family per channel, drops the entries beyond the window of the trust
+                ! radius and is left out without a non-linear response
                 n_systems = merge(1_ip, n_particle, case_qn_method == "ms_sr1")
-                n_terms = merge(2_ip, 1_ip, case_qn_method == "ms_sr1")
+                n_terms = &
+                    merge(2_ip, 1_ip, case_qn_method == "ms_sr1" .and. i_case /= 5)
                 if (n_linear /= n_terms * n_particle * n_list) then
                     write(stderr, *) test_name//" failed: The linear system does "// &
                         "not keep the entire history for "//case_qn_method//" and "// &
                         case_name//"."
                     passed = .false.
                 end if
-                if ((i_case == 1 .or. i_case == 3) .and. &
+                if ((i_case == 1 .or. i_case == 3 .or. i_case == 5) .and. &
                     n_nonlinear /= n_systems * n_list) then
                     write(stderr, *) test_name//" failed: The non-linear system "// &
                         "does not keep every independent entry for "//case_qn_method// &
@@ -1242,23 +1244,33 @@ contains
                     passed = .false.
                 end if
 
-                ! determine if every quantity follows the basis of its own system
+                ! determine if the directions of the low-rank part, with the density
+                ! matrix and the potential difference directions of both systems for
+                ! symmetrized ARH and multisecant PSB, and every quantity follow the
+                ! numbers of directions of both systems
+                n_dirs = merge(2_ip, 1_ip, case_qn_method == "symm_arh" .or. &
+                               case_qn_method == "ms_psb") * (n_linear + n_nonlinear)
+                if (size(density_qn%expansion_dirs, 2) /= n_dirs .or. &
+                    size(density_qn%coupling_matrix, 1) /= n_dirs) then
+                    write(stderr, *) test_name//" failed: Low-rank directions do "// &
+                        "not match the numbers of directions of both systems for "// &
+                        case_qn_method//" and "//case_name//"."
+                    passed = .false.
+                end if
+                if (case_qn_method == "arh") then
+                    if (size(density_qn%projection_dirs, 2) /= n_dirs) then
+                        write(stderr, *) test_name//" failed: Projection "// &
+                            "directions do not match the numbers of directions of "// &
+                            "both systems for "//case_name//"."
+                        passed = .false.
+                    end if
+                end if
                 if (case_qn_method == "ms_sr1") then
                     if (size(density_qn%a_inv, 1) /= n_linear .or. &
                         size(density_qn%a_inv_comb, 1) /= n_nonlinear) then
                         write(stderr, *) test_name//" failed: Multisecant SR1 "// &
                             "pseudoinverses do not match the potential difference "// &
                             "directions of their system for "//case_name//"."
-                        passed = .false.
-                    end if
-                else if (case_qn_method /= "ms_sp") then
-                    if (size(density_qn%linear_potential_dirs, 2) /= n_linear .or. &
-                        size(density_qn%nonlinear_potential_dirs, 2) /= n_nonlinear) &
-                        then
-                        write(stderr, *) test_name//" failed: Potential difference "// &
-                            "directions are not rebased onto the basis of the "// &
-                            "density matrix difference directions of their system "// &
-                            "for "//case_qn_method//" and "//case_name//"."
                         passed = .false.
                     end if
                 end if
@@ -2375,9 +2387,12 @@ contains
 
             ! the checks after a failed call would read quantities it did not set
             checks: block
-                ! call routine without an orbital rotation for an uninitialized object
+                ! call routine without an orbital rotation for an uninitialized object,
+                ! with a number of linear directions the model of its empty history has
+                ! to reset
                 kappa = 0.0_rp
                 mock_requests = [integer(ip) :: ]
+                density_qn%n_linear_dirs = -1
                 call density_qn%update_orbs(kappa, func, grad, h_diag, hess_x_funptr, &
                                             error, level_context(density_qn, 1_ip))
                 if (error /= 0) then
@@ -2442,7 +2457,7 @@ contains
                         " failed: Density matrix history not initialized empty."
                     passed = .false.
                 end if
-                if (.not. allocated(density_qn%dm_dirs)) then
+                if (density_qn%n_linear_dirs /= 0) then
                     write(stderr, *) test_name//" failed: Approximate Hessian "// &
                         "model not assembled for the initial point."
                     passed = .false.
@@ -2539,12 +2554,12 @@ contains
 
                 ! determine if the approximate Hessian model is assembled from the
                 ! history extended by the point the orbitals were rotated away from
-                if (density_qn%model_stale .or. .not. allocated(density_qn%dm_dirs)) &
-                    then
+                if (density_qn%model_stale .or. &
+                    .not. allocated(density_qn%expansion_dirs)) then
                     write(stderr, *) test_name// &
                         " failed: Approximate Hessian model not assembled."
                     passed = .false.
-                else if (size(density_qn%dm_dirs, 2) /= 2 * n_particle) then
+                else if (density_qn%n_linear_dirs /= 2 * n_particle) then
                     write(stderr, *) test_name//" failed: Approximate Hessian "// &
                         "model not assembled from the extended history."
                     passed = .false.
@@ -2777,8 +2792,7 @@ contains
 
         type(mo_type), allocatable, target :: mo
         class(density_qn_type), allocatable, target :: density_qn
-        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle)
-        real(rp) :: ao_overlap(n_ao, n_ao)
+        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle), ao_overlap(n_ao, n_ao)
         real(rp), allocatable :: x(:), hess_x(:), expected_hess_x(:)
         integer(ip) :: n_param, i_case, error
         character(len=:), allocatable :: case_name
@@ -2874,8 +2888,8 @@ contains
         class(density_qn_type), allocatable, target :: density_qn
         type(mo_type), allocatable, target :: mo
         type(oao_type), allocatable, target :: oao
-        real(rp), target :: bracket_mo_coeff(n_ao, n_mo, n_particle_ref)
-        real(rp) :: bracket_overlap(n_ao, n_ao)
+        real(rp), target :: bracket_mo_coeff(n_ao, n_mo, n_particle_ref), &
+                            bracket_overlap(n_ao, n_ao)
         real(rp), allocatable :: x(:), inv_x(:)
         integer(ip) :: i_basis, n_particle, inv_error, i_channel
 
@@ -3012,8 +3026,8 @@ contains
             real(rp), parameter :: mu = 0.1_rp, mo_shift = 1.5_rp, &
                                    oao_shift = 10.0_rp, low_rank_scale = 0.25_rp
 
-            real(rp), target :: mo_coeff(n_ao, n_mo, n_particle)
-            real(rp) :: ao_overlap(n_ao, n_ao), dm_oao(n_ao, n_ao, n_particle), &
+            real(rp), target :: mo_coeff(n_ao, n_mo, n_particle), ao_overlap(n_ao, n_ao)
+            real(rp) :: dm_oao(n_ao, n_ao, n_particle), &
                         fock_oo(n_ao, n_ao, n_particle), &
                         fock_vv(n_ao, n_ao, n_particle), &
                         zero_response(n_ao, n_ao, n_particle), coupling(n_dirs, n_dirs)
@@ -3381,8 +3395,7 @@ contains
 
         type(mo_type), allocatable, target :: mo
         type(density_qn_mo_type) :: density_qn
-        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle)
-        real(rp) :: ao_overlap(n_ao, n_ao)
+        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle), ao_overlap(n_ao, n_ao)
 
         ! assume tests pass
         test_construct_density_qn_mo = .true.
@@ -3586,8 +3599,8 @@ contains
         type(test_context_type), target :: context
         type(mo_type), allocatable, target :: mo
         type(density_qn_mo_type) :: density_qn
-        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle)
-        real(rp) :: ao_overlap(n_ao, n_ao), mo_coeff_before(n_ao, n_mo, n_particle), &
+        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle), ao_overlap(n_ao, n_ao)
+        real(rp) :: mo_coeff_before(n_ao, n_mo, n_particle), &
                     expected(n_ao, n_mo, n_particle), kappa(n_param), &
                     rot_dm_ao(n_ao, n_ao, n_particle), &
                     rot_dm_hist(n_mo, n_mo, n_particle), expected_dm(n_ao, n_ao)
@@ -3670,15 +3683,14 @@ contains
                                               identity_matrix
 
         type(test_context_type), target :: context
-        integer(ip), parameter :: n_param_oao = n_ao * (n_ao - 1) / 2
+        integer(ip), parameter :: n_param = n_ao * (n_ao - 1) / 2
         real(rp), parameter :: basis_scale = 1.5_rp, angle = 0.3_rp
 
         type(oao_type), allocatable, target :: oao
         type(density_qn_oao_type) :: density_qn
         real(rp), target :: dm_ao(n_ao, n_ao, 1)
-        real(rp) :: dm_oao(n_ao, n_ao, 1), kappa(n_param_oao), &
-                    rot_dm_ao(n_ao, n_ao, 1), rot_dm_hist(n_ao, n_ao, 1), &
-                    rotation(n_ao, n_ao)
+        real(rp) :: dm_oao(n_ao, n_ao, 1), kappa(n_param), rot_dm_ao(n_ao, n_ao, 1), &
+                    rot_dm_hist(n_ao, n_ao, 1), rotation(n_ao, n_ao)
         integer(ip) :: error
 
         ! assume tests pass
@@ -3691,7 +3703,7 @@ contains
         call setup_settings(oao%settings, context)
         oao%n_ao = n_ao
         oao%n_particle = 1
-        oao%n_param = n_param_oao
+        oao%n_param = n_param
         oao%s_inv_sqrt = basis_scale * identity_matrix(n_ao)
         dm_oao(:, :, 1) = generate_random_density_matrix(n_ao, n_occ(1))
         dm_ao = basis_scale**2 * dm_oao
@@ -3791,9 +3803,8 @@ contains
 
         type(mo_type), allocatable, target :: mo
         type(density_qn_mo_type) :: density_qn
-        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle)
-        real(rp) :: ao_overlap(n_ao, n_ao), history_coeff(n_ao, n_mo), &
-                    dm(n_mo, n_mo, n_particle)
+        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle), ao_overlap(n_ao, n_ao)
+        real(rp) :: history_coeff(n_ao, n_mo), dm(n_mo, n_mo, n_particle)
         integer(ip) :: k
 
         ! assume tests pass
@@ -3882,8 +3893,8 @@ contains
 
         type(mo_type), allocatable, target :: mo
         type(density_qn_mo_type) :: density_qn
-        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle)
-        real(rp) :: ao_overlap(n_ao, n_ao), matrix(n_ao, n_ao, n_particle)
+        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle), ao_overlap(n_ao, n_ao)
+        real(rp) :: matrix(n_ao, n_ao, n_particle)
         integer(ip) :: k
 
         ! assume tests pass
@@ -3979,9 +3990,8 @@ contains
 
         type(mo_type), allocatable, target :: mo
         type(density_qn_mo_type) :: density_qn
-        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle)
-        real(rp) :: ao_overlap(n_ao, n_ao), history_coeff(n_ao, n_mo), &
-                    matrix(n_ao, n_ao, n_particle)
+        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle), ao_overlap(n_ao, n_ao)
+        real(rp) :: history_coeff(n_ao, n_mo), matrix(n_ao, n_ao, n_particle)
         real(rp), allocatable :: transformed(:, :, :)
         integer(ip) :: k
 
@@ -4042,9 +4052,8 @@ contains
         type(test_context_type), target :: context
         type(mo_type), allocatable, target :: mo
         type(density_qn_mo_type) :: density_qn
-        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle_ref)
-        real(rp) :: ao_overlap(n_ao, n_ao), history_coeff(n_ao, n_mo), outside(n_ao), &
-                    tilted(n_ao), weight
+        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle_ref), ao_overlap(n_ao, n_ao)
+        real(rp) :: history_coeff(n_ao, n_mo), outside(n_ao), tilted(n_ao), weight
         real(rp), allocatable :: partition(:, :, :)
         integer(ip) :: n_particle, k, error
 
@@ -4207,8 +4216,7 @@ contains
 
         type(mo_type), allocatable, target :: mo
         type(density_qn_mo_type) :: density_qn
-        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle)
-        real(rp) :: ao_overlap(n_ao, n_ao)
+        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle), ao_overlap(n_ao, n_ao)
         real(rp), allocatable :: diff(:, :, :, :), partition(:, :, :), full(:, :, :), &
                                  cols(:, :), packed(:, :), expected(:, :)
         integer(ip), allocatable :: n_occ(:)
@@ -4550,9 +4558,9 @@ contains
 
         type(mo_type), allocatable, target :: mo
         type(density_qn_mo_type) :: density_qn
-        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle)
-        real(rp) :: ao_overlap(n_ao, n_ao), history_coeff(n_ao, n_mo), &
-                    coeff(n_ao, n_mo, n_particle), occ_dm(n_ao, n_ao)
+        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle), ao_overlap(n_ao, n_ao)
+        real(rp) :: history_coeff(n_ao, n_mo), coeff(n_ao, n_mo, n_particle), &
+                    occ_dm(n_ao, n_ao)
         real(rp), allocatable :: dm(:, :, :)
         integer(ip), allocatable :: n_occ(:)
         integer(ip) :: i_case, n_part, k
@@ -4604,84 +4612,72 @@ contains
 
     end function test_dm_from_orbitals_density_qn_mo
 
-    logical(c_bool) function test_cache_channel_split_dirs() bind(C)
+    logical(c_bool) function test_channel_split_columns() bind(C)
         !
-        ! this function tests the open-shell history-projection caching routine which
-        ! keeps the two spin channels of every packed column as separate columns,
-        ! zeroing the rows of the respective other channel, then rebases the result via
-        ! a given (map, chol) pair; undoing the rebasing by right-multiplying by chol
-        ! again must reproduce the gathered, reordered raw split columns exactly
+        ! this function tests the function which keeps the two spin channels of every
+        ! open-shell packed column as separate columns, zeroing the rows of the
+        ! respective other channel
         !
-        use otr_density_qn, only: cache_channel_split_dirs
+        use otr_density_qn, only: channel_split_columns
         use otr_common_test_reference, only: n_particle
 
         integer(ip), parameter :: n_list = 2, n_col = n_particle * n_list, &
                                   n_rows(n_particle) = [4, 3]
 
-        real(rp) :: packed(sum(n_rows), n_list), raw(sum(n_rows), n_col), &
-                    chol(n_col, n_col)
-        real(rp), allocatable :: u(:, :)
-        integer(ip) :: rows(2, n_particle), map(n_col), j, k
+        real(rp) :: packed(sum(n_rows), n_list), expected(sum(n_rows), n_col)
+        real(rp), allocatable :: raw(:, :)
+        integer(ip) :: rows(2, n_particle), j, k
 
         ! assume test passes
-        test_cache_channel_split_dirs = .true.
+        test_channel_split_columns = .true.
 
         ! generate random packed columns and the rows of both channels
         call random_number(packed)
         rows = reshape([1_ip, n_rows(1), &
                         n_rows(1) + 1_ip, sum(n_rows)], [2, 2])
 
-        ! independently reproduce the raw (un-rebased) split columns
-        raw = 0.0_rp
+        ! independently reproduce the split columns
+        expected = 0.0_rp
         do k = 1, n_list
             do j = 1, 2
-                raw(rows(1, j):rows(2, j), (j - 1) * n_list + k) = &
+                expected(rows(1, j):rows(2, j), (j - 1) * n_list + k) = &
                     packed(rows(1, j):rows(2, j), k)
             end do
         end do
 
-        ! reorder and rebase into an arbitrary orthonormalized basis
-        map = [3, 1, 4, 2]
-        chol = generate_random_cholesky_factor(n_col)
-
-        ! call routine and determine if dimensions are correct and undoing the rebasing
-        ! reproduces the gathered, reordered raw split columns
-        call cache_channel_split_dirs(packed, rows, map, chol, u)
-        if (size(u, 1) /= sum(n_rows) .or. size(u, 2) /= n_col) then
-            write(stderr, *) "test_cache_channel_split_dirs failed: Incorrect "// &
-                "dimensions of split directions."
-            test_cache_channel_split_dirs = .false.
-        else if (.not. is_at_most(norm2(matmul(u, chol) - raw(:, map)), tol)) then
-            write(stderr, *) "test_cache_channel_split_dirs failed: Split "// &
-                "directions are not rebased directions of the gathered, reordered "// &
-                "raw split columns."
-            test_cache_channel_split_dirs = .false.
+        ! call function and determine if dimensions are correct and the split columns
+        ! match
+        raw = channel_split_columns(packed, rows)
+        if (any(shape(raw) /= shape(expected))) then
+            write(stderr, *) "test_channel_split_columns failed: Incorrect "// &
+                "dimensions of split columns."
+            test_channel_split_columns = .false.
+        else if (.not. all(is_close(raw, expected, 0.0_rp))) then
+            write(stderr, *) "test_channel_split_columns failed: Incorrect split "// &
+                "columns."
+            test_channel_split_columns = .false.
         end if
-        deallocate(u)
 
-    end function test_cache_channel_split_dirs
+    end function test_channel_split_columns
 
-    logical(c_bool) function test_cache_combined_channel_dirs() bind(C)
+    logical(c_bool) function test_channel_combined_columns() bind(C)
         !
-        ! this function tests the open-shell history-projection caching routine which
-        ! combines a same-spin channel of every packed column with the opposite-spin
-        ! channel of the other spin, then rebases the result via a given (map, chol)
-        ! pair; undoing the rebasing by right-multiplying by chol again must reproduce
-        ! the gathered, reordered raw combined columns exactly
+        ! this function tests the function which combines a same-spin channel of every
+        ! open-shell packed column with the opposite-spin channel of the other spin
         !
-        use otr_density_qn, only: cache_combined_channel_dirs
+        use otr_density_qn, only: channel_combined_columns
         use otr_common_test_reference, only: n_particle
 
         integer(ip), parameter :: n_list = 2, n_col = n_particle * n_list, &
                                   n_rows(n_particle) = [4, 3]
 
         real(rp) :: same(sum(n_rows), n_list), opp(sum(n_rows), n_list), &
-                    raw(sum(n_rows), n_col), chol(n_col, n_col)
-        real(rp), allocatable :: u(:, :)
-        integer(ip) :: rows(2, n_particle), map(n_col), k
+                    expected(sum(n_rows), n_col)
+        real(rp), allocatable :: raw(:, :)
+        integer(ip) :: rows(2, n_particle), k
 
         ! assume test passes
-        test_cache_combined_channel_dirs = .true.
+        test_channel_combined_columns = .true.
 
         ! generate random packed columns and the rows of both channels
         call random_number(same)
@@ -4689,34 +4685,28 @@ contains
         rows = reshape([1_ip, n_rows(1), &
                         n_rows(1) + 1_ip, sum(n_rows)], [2, 2])
 
-        ! independently reproduce the raw (un-rebased) combined columns
+        ! independently reproduce the combined columns
         do k = 1, n_list
-            raw(:n_rows(1), k) = same(:n_rows(1), k)
-            raw(n_rows(1) + 1:, k) = opp(n_rows(1) + 1:, k)
-            raw(:n_rows(1), n_list + k) = opp(:n_rows(1), k)
-            raw(n_rows(1) + 1:, n_list + k) = same(n_rows(1) + 1:, k)
+            expected(:n_rows(1), k) = same(:n_rows(1), k)
+            expected(n_rows(1) + 1:, k) = opp(n_rows(1) + 1:, k)
+            expected(:n_rows(1), n_list + k) = opp(:n_rows(1), k)
+            expected(n_rows(1) + 1:, n_list + k) = same(n_rows(1) + 1:, k)
         end do
 
-        ! reorder and rebase into an arbitrary orthonormalized basis
-        map = [3, 1, 4, 2]
-        chol = generate_random_cholesky_factor(n_col)
-
-        ! call routine and determine if dimensions are correct and undoing the rebasing
-        ! reproduces the gathered, reordered raw combined columns
-        call cache_combined_channel_dirs(same, opp, rows, map, chol, u)
-        if (size(u, 1) /= sum(n_rows) .or. size(u, 2) /= n_col) then
-            write(stderr, *) "test_cache_combined_channel_dirs failed: Incorrect "// &
-                "dimensions of combined directions."
-            test_cache_combined_channel_dirs = .false.
-        else if (.not. is_at_most(norm2(matmul(u, chol) - raw(:, map)), tol)) then
-            write(stderr, *) "test_cache_combined_channel_dirs failed: Combined "// &
-                "directions are not rebased directions of the gathered, reordered "// &
-                "raw combined columns."
-            test_cache_combined_channel_dirs = .false.
+        ! call function and determine if dimensions are correct and the combined
+        ! columns match
+        raw = channel_combined_columns(same, opp, rows)
+        if (any(shape(raw) /= shape(expected))) then
+            write(stderr, *) "test_channel_combined_columns failed: Incorrect "// &
+                "dimensions of combined columns."
+            test_channel_combined_columns = .false.
+        else if (.not. all(is_close(raw, expected, 0.0_rp))) then
+            write(stderr, *) "test_channel_combined_columns failed: Incorrect "// &
+                "combined columns."
+            test_channel_combined_columns = .false.
         end if
-        deallocate(u)
 
-    end function test_cache_combined_channel_dirs
+    end function test_channel_combined_columns
 
     logical(c_bool) function test_discard_low_rank_hess_factors() bind(C)
         !
@@ -4726,8 +4716,9 @@ contains
         !
         use otr_density_qn, only: density_qn_type, density_qn_oao_type
         use otr_oao, only: oao_type
+        use otr_oao_test_reference, only: n_param
 
-        integer(ip), parameter :: n_param = 5, n_dirs = 3
+        integer(ip), parameter :: n_dirs = 3
 
         type(oao_type), allocatable, target :: oao
         class(density_qn_type), allocatable, target :: density_qn
@@ -4768,10 +4759,245 @@ contains
 
     end function test_discard_low_rank_hess_factors
 
+    logical(c_bool) function test_store_low_rank_dirs() bind(C)
+        !
+        ! this function tests the subroutine which stores a block of the directions of
+        ! the low-rank part of the approximate Hessian: for every QN method, it has to
+        ! store nothing for an empty block, allocate the expansion directions, and for
+        ! standard ARH alone the projection directions, for the numbers of linear and
+        ! non-linear directions of the object, store every block the method uses
+        ! rebased into the columns the method gives it, also from an offset within the
+        ! block, and leave the directions unchanged for a block the method does not use
+        !
+        use otr_density_qn, only: density_qn_type, density_qn_oao_type, qn_methods, &
+                                  dm_dirs_block, linear_potential_dirs_block, &
+                                  dm_nonlinear_dirs_block, &
+                                  nonlinear_potential_dirs_block
+        use otr_oao, only: oao_type
+        use otr_oao_test_reference, only: n_param
+        use opentrustregion_unit_tests, only: test_context_type, setup_settings
+
+        type(test_context_type), target :: context
+        integer(ip), parameter :: n_raw = 4, n_linear = 4, n_nonlinear = 2, &
+                                  n_half = n_linear / 2
+        integer(ip), parameter :: &
+            map_dm(n_linear) = [3, 1, 4, 2], map_first(n_half) = [2, 4], &
+            map_second(n_half) = [1, 3], map_nonlinear(n_nonlinear) = [4, 2]
+
+        type(oao_type), allocatable, target :: oao
+        class(density_qn_type), allocatable, target :: density_qn
+        real(rp) :: raw_dm(n_param, n_raw), raw_linear(n_param, n_raw), &
+                    raw_dm_nonlinear(n_param, n_raw), raw_nonlinear(n_param, n_raw), &
+                    chol_dm(n_linear, n_linear), chol_first(n_half, n_half), &
+                    chol_second(n_half, n_half), &
+                    chol_nonlinear(n_nonlinear, n_nonlinear)
+        real(rp), allocatable :: saved(:, :)
+        integer(ip) :: i_method, n_dirs, first_dm, first_linear, first_dm_nonlinear, &
+                       first_nonlinear
+        logical :: stored
+        character(len=:), allocatable :: case_qn_method
+
+        ! assume tests pass
+        test_store_low_rank_dirs = .true.
+
+        ! generate the random packed columns of every block and the Cholesky factors of
+        ! the orthonormalized bases they are rebased into, of the linear potential
+        ! difference directions for two parts
+        call random_number(raw_dm)
+        call random_number(raw_linear)
+        call random_number(raw_dm_nonlinear)
+        call random_number(raw_nonlinear)
+        chol_dm = generate_random_cholesky_factor(n_linear)
+        chol_first = generate_random_cholesky_factor(n_half)
+        chol_second = generate_random_cholesky_factor(n_half)
+        chol_nonlinear = generate_random_cholesky_factor(n_nonlinear)
+
+        ! set up the density QN object with the numbers of linear and non-linear
+        ! directions
+        allocate(oao)
+        oao%n_param = n_param
+        allocate(density_qn, source=density_qn_oao_type(oao))
+        call setup_settings(density_qn%settings, context)
+        density_qn%n_linear_dirs = n_linear
+        density_qn%n_nonlinear_dirs = n_nonlinear
+
+        do i_method = 1, size(qn_methods)
+            case_qn_method = trim(qn_methods(i_method))
+            density_qn%settings%qn_method = case_qn_method
+            if (allocated(density_qn%expansion_dirs)) &
+                deallocate(density_qn%expansion_dirs)
+            if (allocated(density_qn%projection_dirs)) &
+                deallocate(density_qn%projection_dirs)
+
+            ! the expected number of directions and the column before every block among
+            ! the expansion or, for the density matrix difference directions of
+            ! standard ARH, the projection directions, negative for a block the method
+            ! does not use
+            first_dm = -1
+            first_linear = -1
+            first_dm_nonlinear = -1
+            first_nonlinear = -1
+            select case (case_qn_method)
+            case ("ms_sr1")
+                n_dirs = n_linear + n_nonlinear
+                first_linear = 0
+                first_nonlinear = n_linear
+            case ("ms_sp")
+                n_dirs = n_linear + n_nonlinear
+                first_dm = 0
+                first_dm_nonlinear = n_linear
+            case ("symm_arh", "ms_psb")
+                n_dirs = 2 * (n_linear + n_nonlinear)
+                first_dm = 0
+                first_linear = n_linear
+                first_dm_nonlinear = 2 * n_linear
+                first_nonlinear = 2 * n_linear + n_nonlinear
+            case ("arh")
+                n_dirs = n_linear + n_nonlinear
+                first_linear = 0
+                first_nonlinear = n_linear
+                first_dm = 0
+                first_dm_nonlinear = n_linear
+            end select
+
+            ! call routine for an empty block and determine if no directions are
+            ! allocated
+            call density_qn%store_low_rank_dirs(linear_potential_dirs_block, &
+                                                raw_linear, [integer(ip) :: ], &
+                                                reshape([real(rp) :: ], [0, 0]))
+            if (allocated(density_qn%expansion_dirs) .or. &
+                allocated(density_qn%projection_dirs)) then
+                write(stderr, *) "test_store_low_rank_dirs failed: Directions "// &
+                    "allocated for an empty block for "//case_qn_method//"."
+                test_store_low_rank_dirs = .false.
+            end if
+
+            ! call routine for every block the method uses, the linear potential
+            ! difference directions in two parts, the second from an offset within the
+            ! block
+            if (first_dm >= 0) call density_qn%store_low_rank_dirs( &
+                dm_dirs_block, raw_dm, map_dm, chol_dm)
+            if (first_linear >= 0) then
+                call density_qn%store_low_rank_dirs(linear_potential_dirs_block, &
+                                                    raw_linear, map_first, chol_first)
+                call density_qn%store_low_rank_dirs(linear_potential_dirs_block, &
+                                                    raw_linear, map_second, &
+                                                    chol_second, n_half)
+            end if
+            if (first_dm_nonlinear >= 0) call density_qn%store_low_rank_dirs( &
+                dm_nonlinear_dirs_block, raw_dm_nonlinear, map_nonlinear, &
+                chol_nonlinear)
+            if (first_nonlinear >= 0) call density_qn%store_low_rank_dirs( &
+                nonlinear_potential_dirs_block, raw_nonlinear, map_nonlinear, &
+                chol_nonlinear)
+
+            ! determine if the expansion directions and, for standard ARH alone, the
+            ! projection directions are allocated for the numbers of directions
+            if (.not. allocated(density_qn%expansion_dirs) .or. ( &
+                allocated(density_qn%projection_dirs) .neqv. case_qn_method == "arh")) &
+                then
+                write(stderr, *) "test_store_low_rank_dirs failed: Directions not "// &
+                    "allocated for "//case_qn_method//"."
+                test_store_low_rank_dirs = .false.
+                cycle
+            end if
+            if (any(shape(density_qn%expansion_dirs) /= [n_param, n_dirs])) then
+                write(stderr, *) "test_store_low_rank_dirs failed: Incorrect "// &
+                    "dimensions of the expansion directions for "//case_qn_method//"."
+                test_store_low_rank_dirs = .false.
+                cycle
+            end if
+            if (case_qn_method == "arh") then
+                if (any(shape(density_qn%projection_dirs) /= [n_param, n_dirs])) then
+                    write(stderr, *) "test_store_low_rank_dirs failed: Incorrect "// &
+                        "dimensions of the projection directions for arh."
+                    test_store_low_rank_dirs = .false.
+                    cycle
+                end if
+            end if
+
+            ! determine if every block is stored rebased into its columns
+            stored = .true.
+            if (first_dm >= 0) then
+                if (case_qn_method == "arh") then
+                    stored = stored .and. rebased_into( &
+                        density_qn%projection_dirs, first_dm, raw_dm, map_dm, chol_dm)
+                else
+                    stored = stored .and. rebased_into( &
+                        density_qn%expansion_dirs, first_dm, raw_dm, map_dm, chol_dm)
+                end if
+            end if
+            if (first_linear >= 0) stored = stored .and. rebased_into( &
+                density_qn%expansion_dirs, first_linear, raw_linear, map_first, &
+                chol_first) .and. rebased_into(density_qn%expansion_dirs, &
+                                               first_linear + n_half, raw_linear, &
+                                               map_second, chol_second)
+            if (first_dm_nonlinear >= 0) then
+                if (case_qn_method == "arh") then
+                    stored = stored .and. rebased_into( &
+                        density_qn%projection_dirs, first_dm_nonlinear, &
+                        raw_dm_nonlinear, map_nonlinear, chol_nonlinear)
+                else
+                    stored = stored .and. rebased_into( &
+                        density_qn%expansion_dirs, first_dm_nonlinear, &
+                        raw_dm_nonlinear, map_nonlinear, chol_nonlinear)
+                end if
+            end if
+            if (first_nonlinear >= 0) stored = stored .and. rebased_into( &
+                density_qn%expansion_dirs, first_nonlinear, raw_nonlinear, &
+                map_nonlinear, chol_nonlinear)
+            if (.not. stored) then
+                write(stderr, *) "test_store_low_rank_dirs failed: Blocks not "// &
+                    "stored rebased into their columns for "//case_qn_method//"."
+                test_store_low_rank_dirs = .false.
+            end if
+
+            ! call routine for every block the method does not use, which only the
+            ! expansion directions could hold, and determine if they are unchanged
+            saved = density_qn%expansion_dirs
+            if (first_dm < 0) call density_qn%store_low_rank_dirs( &
+                dm_dirs_block, raw_dm, map_dm, chol_dm)
+            if (first_linear < 0) call density_qn%store_low_rank_dirs( &
+                linear_potential_dirs_block, raw_linear, map_dm, chol_dm)
+            if (first_dm_nonlinear < 0) call density_qn%store_low_rank_dirs( &
+                dm_nonlinear_dirs_block, raw_dm_nonlinear, map_nonlinear, &
+                chol_nonlinear)
+            if (first_nonlinear < 0) call density_qn%store_low_rank_dirs( &
+                nonlinear_potential_dirs_block, raw_nonlinear, map_nonlinear, &
+                chol_nonlinear)
+            if (.not. all(is_close(density_qn%expansion_dirs, saved, 0.0_rp))) then
+                write(stderr, *) "test_store_low_rank_dirs failed: Block the "// &
+                    "method does not use stored for "//case_qn_method//"."
+                test_store_low_rank_dirs = .false.
+            end if
+        end do
+
+        ! deallocate density QN and OAO objects
+        deallocate(density_qn, oao)
+
+    contains
+
+        logical function rebased_into(dirs, first, raw, map, chol)
+            !
+            ! this function returns whether the columns of a set of directions after
+            ! the given one hold the given packed columns gathered and reordered by map
+            ! and rebased by the Cholesky factor, which right-multiplying by it undoes
+            !
+            real(rp), intent(in) :: dirs(:, :), raw(:, :), chol(:, :)
+            integer(ip), intent(in) :: first, map(:)
+
+            rebased_into = is_at_most(norm2( &
+                matmul(dirs(:, first + 1:first + size(map)), chol) - raw(:, map)), tol)
+
+        end function rebased_into
+
+    end function test_store_low_rank_dirs
+
     logical(c_bool) function test_get_low_rank_hess_factors() bind(C)
         !
-        ! this function tests the subroutine which assembles the low-rank part of the
-        ! approximate Hessian
+        ! this function tests the subroutine which assembles the coupling of the
+        ! low-rank part of the approximate Hessian for the numbers of linear and
+        ! non-linear directions of the object
         !
         use otr_density_qn, only: density_qn_type, density_qn_oao_type, qn_methods
         use otr_oao, only: oao_type
@@ -4787,37 +5013,26 @@ contains
 
         type(oao_type), allocatable, target :: oao
         class(density_qn_type), allocatable, target :: density_qn
-        real(rp) :: density(n_param, n_diff), density_nl(n_param, n_diff_nl), &
-                    linear(n_param, n_diff), nonlinear(n_param, n_diff_nl), &
-                    a_sym(n_diff, n_diff), a_sym_nl(n_diff_nl, n_diff_nl), &
+        real(rp) :: a_sym(n_diff, n_diff), a_sym_nl(n_diff_nl, n_diff_nl), &
                     a_inv(n_diff, n_diff), a_inv_comb(n_diff_nl, n_diff_nl), scale
-        real(rp), allocatable :: expansion(:, :), projection(:, :), coupling(:, :)
+        real(rp), allocatable :: coupling(:, :)
         integer(ip) :: i_method, n_particle
         character(len=:), allocatable :: case_qn_method, case_name
 
         ! assume tests pass
         test_get_low_rank_hess_factors = .true.
 
-        ! generate the packed history directions and the small dense matrices the
-        ! coupling matrices are assembled from
-        call random_number(density)
-        call random_number(density_nl)
-        call random_number(linear)
-        call random_number(nonlinear)
+        ! generate the small dense matrices the coupling matrices are assembled from
         a_sym = generate_random_symm_matrix(n_diff)
         a_sym_nl = generate_random_symm_matrix(n_diff_nl)
         a_inv = generate_random_symm_matrix(n_diff)
         a_inv_comb = generate_random_symm_matrix(n_diff_nl)
 
-        ! set up the density QN object with the cached quantities the assembly requires
+        ! set up the density QN object with the quantities the assembly requires
         allocate(oao)
         oao%n_param = n_param
         allocate(density_qn, source=density_qn_oao_type(oao))
         call setup_settings(density_qn%settings, context)
-        density_qn%dm_dirs = density
-        density_qn%dm_dirs_nonlinear = density_nl
-        density_qn%linear_potential_dirs = linear
-        density_qn%nonlinear_potential_dirs = nonlinear
         density_qn%a_sym = a_sym
         density_qn%a_sym_nonlinear = a_sym_nl
         density_qn%a_inv = a_inv
@@ -4825,35 +5040,32 @@ contains
 
         ! call routine for every QN method and both shells, whose coupling matrices
         ! differ by a factor of two, and for an empty history, and determine if the
-        ! factors match
+        ! coupling matrix matches
         do i_method = 1, size(qn_methods)
             case_qn_method = trim(qn_methods(i_method))
+            density_qn%n_linear_dirs = n_diff
+            density_qn%n_nonlinear_dirs = n_diff_nl
             do n_particle = 1, n_particle_ref
                 case_name = case_qn_method//" in the "// &
                             trim(shell_names(n_particle))//" case"
                 scale = merge(8.0_rp, 4.0_rp, n_particle == 1)
-                if (allocated(projection)) deallocate(projection)
 
-                ! the expected factors: every system (linear and non-linear) has its
+                ! the expected coupling: every system (linear and non-linear) has its
                 ! own block of directions, which no coupling mixes across systems
                 select case (case_qn_method)
                 ! multisecant SR1 couples the potential difference histories of each
                 ! system through its own pseudoinverse
                 case ("ms_sr1")
-                    expansion = reshape([linear, nonlinear], [n_param, n_both])
                     coupling = block_diagonal_matrix(scale * a_inv, scale * a_inv_comb)
                 ! subspace-projected multisecant couples the density difference
                 ! histories of each system through its symmetrized A matrix
                 case ("ms_sp")
-                    expansion = reshape([density, density_nl], [n_param, n_both])
                     coupling = block_diagonal_matrix(scale * a_sym, scale * a_sym_nl)
                 ! symmetrized ARH couples the density and potential difference
                 ! histories of each system in both directions with half the identity,
                 ! and multisecant PSB with the identity, adding a density-density block
                 ! subtracting the doubly counted curvature
                 case ("symm_arh", "ms_psb")
-                    expansion = reshape([density, linear, density_nl, nonlinear], &
-                                        [n_param, 2 * n_both])
                     coupling = merge(0.5_rp, 1.0_rp, case_qn_method == "symm_arh") * &
                                scale * block_diagonal_matrix( &
                                    cshift(identity_matrix(2 * n_diff), n_diff), &
@@ -4865,96 +5077,49 @@ contains
                 ! standard ARH expands in the potential and contracts against the
                 ! density difference history of each system with the identity
                 case ("arh")
-                    expansion = reshape([linear, nonlinear], [n_param, n_both])
-                    projection = reshape([density, density_nl], [n_param, n_both])
                     coupling = scale * identity_matrix(n_both)
                 end select
 
-                ! call routine on an object without factors and determine if the
-                ! factors match, the projection directions held apart for standard ARH
-                ! alone
+                ! call routine on an object without a coupling and determine if the
+                ! coupling matches
                 oao%n_particle = n_particle
                 density_qn%settings%qn_method = case_qn_method
-                call clear_factors()
+                if (allocated(density_qn%coupling_matrix)) &
+                    deallocate(density_qn%coupling_matrix)
                 call density_qn%get_low_rank_hess_factors()
-                if (.not. (allocated(density_qn%expansion_dirs) .and. &
-                           allocated(density_qn%coupling_matrix)) .or. &
-                    (allocated(density_qn%projection_dirs) .neqv. &
-                     case_qn_method == "arh")) then
+                if (.not. allocated(density_qn%coupling_matrix)) then
                     write(stderr, *) "test_get_low_rank_hess_factors failed: "// &
-                        "Factors not assembled for "//case_name//"."
+                        "Coupling not assembled for "//case_name//"."
                     test_get_low_rank_hess_factors = .false.
-                    cycle
-                end if
-                if (.not. allocated(projection)) projection = expansion
-                if (.not. allocated(density_qn%projection_dirs)) &
-                    density_qn%projection_dirs = density_qn%expansion_dirs
-                if (any(shape(density_qn%expansion_dirs) /= shape(expansion)) .or. &
-                    any(shape(density_qn%projection_dirs) /= shape(projection)) .or. &
-                    any(shape(density_qn%coupling_matrix) /= shape(coupling))) then
+                else if (any(shape(density_qn%coupling_matrix) /= shape(coupling))) then
                     write(stderr, *) "test_get_low_rank_hess_factors failed: "// &
-                        "Incorrect dimensions of the factors for "//case_name//"."
+                        "Incorrect dimensions of the coupling for "//case_name//"."
                     test_get_low_rank_hess_factors = .false.
-                else
-                    if (.not. is_at_most(norm2(density_qn%expansion_dirs - expansion), &
-                                         tol)) then
-                        write(stderr, *) "test_get_low_rank_hess_factors failed: "// &
-                            "Incorrect expansion directions for "//case_name//"."
-                        test_get_low_rank_hess_factors = .false.
-                    end if
-                    if (.not. is_at_most( &
-                        norm2(density_qn%projection_dirs - projection), tol)) then
-                        write(stderr, *) "test_get_low_rank_hess_factors failed: "// &
-                            "Incorrect projection directions for "//case_name//"."
-                        test_get_low_rank_hess_factors = .false.
-                    end if
-                    if (.not. is_at_most(norm2(density_qn%coupling_matrix - coupling), &
-                                         tol)) then
-                        write(stderr, *) "test_get_low_rank_hess_factors failed: "// &
-                            "Incorrect coupling matrix for "//case_name//"."
-                        test_get_low_rank_hess_factors = .false.
-                    end if
+                else if (.not. is_at_most( &
+                    norm2(density_qn%coupling_matrix - coupling), tol)) then
+                    write(stderr, *) "test_get_low_rank_hess_factors failed: "// &
+                        "Incorrect coupling matrix for "//case_name//"."
+                    test_get_low_rank_hess_factors = .false.
                 end if
             end do
 
-            ! an empty history has to leave every factor of the method unallocated
-            call clear_factors()
-            density_qn%dm_dirs = density(:, :0)
-            density_qn%dm_dirs_nonlinear = density_nl(:, :0)
-            density_qn%linear_potential_dirs = linear(:, :0)
-            density_qn%nonlinear_potential_dirs = nonlinear(:, :0)
+            ! an empty history has to leave the coupling unallocated
+            if (allocated(density_qn%coupling_matrix)) &
+                deallocate(density_qn%coupling_matrix)
+            density_qn%n_linear_dirs = 0
+            density_qn%n_nonlinear_dirs = 0
             call density_qn%get_low_rank_hess_factors()
-            if (allocated(density_qn%expansion_dirs) .or. &
-                allocated(density_qn%projection_dirs) .or. &
-                allocated(density_qn%coupling_matrix)) then
-                write(stderr, *) "test_get_low_rank_hess_factors failed: Factors "// &
-                    "were assembled for an empty history for "//case_qn_method//"."
+            if (allocated(density_qn%coupling_matrix)) then
+                write(stderr, *) "test_get_low_rank_hess_factors failed: Coupling "// &
+                    "assembled for an empty history for "//case_qn_method//"."
                 test_get_low_rank_hess_factors = .false.
             end if
-            density_qn%dm_dirs = density
-            density_qn%dm_dirs_nonlinear = density_nl
-            density_qn%linear_potential_dirs = linear
-            density_qn%nonlinear_potential_dirs = nonlinear
         end do
 
         ! deallocate density QN and OAO objects
         deallocate(density_qn, oao)
 
     contains
-
-        subroutine clear_factors()
-            !
-            ! this subroutine deallocates the factors of the object, so that the
-            ! routine assembles them anew
-            !
-            if (allocated(density_qn%expansion_dirs)) &
-                deallocate(density_qn%expansion_dirs)
-            if (allocated(density_qn%projection_dirs)) &
-                deallocate(density_qn%projection_dirs)
-            if (allocated(density_qn%coupling_matrix)) &
-                deallocate(density_qn%coupling_matrix)
-
-        end subroutine clear_factors
 
         function block_diagonal_matrix(a, b) result(matrix)
             !
@@ -5401,24 +5566,21 @@ contains
         integer(ip), parameter :: n_rows = 4, n_diff = 3, n_rows_os = 8, n_diff_os = 2
         real(rp), parameter :: max_step = 5.0_rp
 
-        real(rp) :: dm_cols(n_rows, n_diff), v_cols(n_rows, n_diff), &
-                    dm_cols_os(n_rows_os, n_diff_os), v_cols_os(n_rows_os, n_diff_os)
+        real(rp) :: dm_cols(n_rows, n_diff), dm_cols_os(n_rows_os, n_diff_os)
         logical, allocatable :: keep(:)
 
         ! assume tests pass
         test_history_step_mask = .true.
 
         ! initialize a history whose second step is exactly as long as the longest step
-        ! the window admits and whose third is far longer, with random non-linear
-        ! responses
+        ! the window admits and whose third is far longer
         dm_cols = 0.0_rp
         dm_cols(1, 1) = 1.0_rp
         dm_cols(3, 2) = max_step
         dm_cols(2, 3) = 1e4_rp
-        call random_number(v_cols)
 
         ! call routine and determine that only the entry beyond the window is dropped
-        keep = history_step_mask(dm_cols, v_cols, max_step)
+        keep = history_step_mask(dm_cols, max_step)
         if (size(keep) /= n_diff) then
             write(stderr, *) "test_history_step_mask failed: Incorrect number of "// &
                 "entries."
@@ -5438,13 +5600,13 @@ contains
 
         ! a window shorter than every step drops the entire history, which an
         ! unbounded window keeps
-        keep = history_step_mask(dm_cols, v_cols, 0.5_rp)
+        keep = history_step_mask(dm_cols, 0.5_rp)
         if (any(keep)) then
             write(stderr, *) "test_history_step_mask failed: An entry beyond a "// &
                 "window shorter than every step was kept."
             test_history_step_mask = .false.
         end if
-        keep = history_step_mask(dm_cols, v_cols, huge(1.0_rp))
+        keep = history_step_mask(dm_cols, huge(1.0_rp))
         if (.not. all(keep)) then
             write(stderr, *) "test_history_step_mask failed: The history was not "// &
                 "kept in full for an unbounded window."
@@ -5457,28 +5619,10 @@ contains
         dm_cols_os(1, 1) = 1.0_rp
         dm_cols_os(1, 2) = 1.0_rp
         dm_cols_os(6, 2) = 1e4_rp
-        call random_number(v_cols_os)
-        keep = history_step_mask(dm_cols_os, v_cols_os, max_step)
+        keep = history_step_mask(dm_cols_os, max_step)
         if (.not. keep(1) .or. keep(2)) then
             write(stderr, *) "test_history_step_mask failed: An entry beyond the "// &
                 "window only through its second spin channel was not dropped."
-            test_history_step_mask = .false.
-        end if
-
-        ! without non-linear responses, every entry is dropped, also within the window,
-        ! while a single non-vanishing response keeps the decision to the window
-        v_cols = 0.0_rp
-        keep = history_step_mask(dm_cols, v_cols, huge(1.0_rp))
-        if (any(keep)) then
-            write(stderr, *) "test_history_step_mask failed: An entry was kept "// &
-                "without non-linear responses."
-            test_history_step_mask = .false.
-        end if
-        v_cols(4, 3) = 1.0_rp
-        keep = history_step_mask(dm_cols, v_cols, max_step)
-        if (.not. (keep(1) .and. keep(2)) .or. keep(3)) then
-            write(stderr, *) "test_history_step_mask failed: The window does not "// &
-                "decide for a single non-vanishing non-linear response."
             test_history_step_mask = .false.
         end if
 
@@ -5622,38 +5766,45 @@ contains
 
     logical(c_bool) function test_rebase_dirs() bind(C)
         !
-        ! this function tests the function which re-expresses a set of packed
+        ! this function tests the subroutine which re-expresses a set of packed
         ! history-direction columns in the orthonormalized basis defined by a Cholesky
-        ! factor: selecting, reordering and right-dividing by the factor should be
-        ! exactly undone by right-multiplying by the factor again
+        ! factor into the given columns: selecting, reordering and right-dividing by
+        ! the factor should be exactly undone by right-multiplying by the factor again,
+        ! and the columns around the given ones have to stay unchanged
         !
         use otr_density_qn, only: rebase_dirs
 
-        integer(ip), parameter :: n_param = 3, n_dm = 3, n_accepted = 2
+        integer(ip), parameter :: n_param = 3, n_dm = 3, n_accepted = 2, n_cols = 4
 
-        real(rp) :: dirs(n_param, n_dm), chol(n_accepted, n_accepted)
+        real(rp) :: dirs(n_param, n_dm), chol(n_accepted, n_accepted), &
+                    rebased(n_param, n_cols), saved(n_param, n_cols)
         integer(ip) :: map(n_accepted)
-        real(rp), allocatable :: rebased(:, :)
 
         ! assume tests pass
         test_rebase_dirs = .true.
 
         call random_number(dirs)
+        call random_number(rebased)
+        saved = rebased
         chol = generate_random_cholesky_factor(n_accepted)
         map = [3, 1]
 
-        rebased = rebase_dirs(dirs, map, chol)
-        if (size(rebased, 1) /= n_param .or. size(rebased, 2) /= n_accepted) then
-            write(stderr, *) "test_rebase_dirs failed: Incorrect dimensions."
-            test_rebase_dirs = .false.
-            return
-        end if
+        ! call routine for the columns in the middle of a larger set of directions
+        call rebase_dirs(dirs, map, chol, rebased(:, 2:n_accepted + 1))
 
         ! undoing the right-division by right-multiplying by the same factor must
         ! reproduce the gathered, reordered columns exactly
-        if (.not. is_at_most(norm2(matmul(rebased, chol) - dirs(:, map)), tol)) then
+        if (.not. is_at_most( &
+            norm2(matmul(rebased(:, 2:n_accepted + 1), chol) - dirs(:, map)), tol)) then
             write(stderr, *) "test_rebase_dirs failed: Rebased directions do not "// &
                 "invert back to the gathered, reordered original columns."
+            test_rebase_dirs = .false.
+        end if
+        if (.not. all(is_close(rebased(:, 1), saved(:, 1), 0.0_rp)) .or. .not. all( &
+            is_close(rebased(:, n_accepted + 2:), saved(:, n_accepted + 2:), 0.0_rp))) &
+            then
+            write(stderr, *) "test_rebase_dirs failed: Columns around the given "// &
+                "ones changed."
             test_rebase_dirs = .false.
         end if
 
@@ -5835,239 +5986,11 @@ contains
 
     end function test_get_ms_a_inv
 
-    logical(c_bool) function test_get_ms_a_inv_jk_cs() bind(C)
-        !
-        ! this function tests the subroutine which computes the closed-shell
-        ! multisecant SR1 term of the linear potential as the difference of a Coulomb
-        ! and an exact-exchange term: for a history in an orthonormalized basis that is
-        ! known exactly (S = Q R) and positive semidefinite kernels, the model has to
-        ! fulfill the secant condition of the linear kernel on the history, which only
-        ! holds if both terms are assembled from the responses of their own kernel, and
-        ! leave out the exact-exchange term without exact exchange
-        !
-        use otr_density_qn, only: get_ms_a_inv_jk_cs, density_qn_settings_type
-        use opentrustregion_unit_tests, only: test_context_type, setup_settings
-        use otr_common_unit_tests, only: generate_random_orthogonal_matrix
-
-        type(test_context_type), target :: context
-        integer(ip), parameter :: n_rows = 6, n_diff = 3
-
-        real(rp) :: coulomb(n_rows, n_rows), exchange(n_rows, n_rows), &
-                    dm_cols(n_rows, n_diff), chol(n_diff, n_diff), &
-                    v_coulomb_cols(n_rows, n_diff), v_exchange_cols(n_rows, n_diff)
-        real(rp), allocatable :: a_inv(:, :), dirs(:, :), orth(:, :)
-        integer(ip) :: map(n_diff), i, error
-        type(density_qn_settings_type) :: settings
-
-        ! assume tests pass
-        test_get_ms_a_inv_jk_cs = .true.
-
-        ! setup settings object
-        call setup_settings(settings, context)
-
-        ! history S = Q R in identity order, so that R is the Cholesky factor of its
-        ! metric, positive semidefinite kernels of a lower rank than the history space
-        ! and their responses, which also serve as packed columns
-        orth = generate_random_orthogonal_matrix(n_rows)
-        chol = generate_random_cholesky_factor(n_diff)
-        dm_cols = matmul(orth(:, :n_diff), chol)
-        map = [(i, i=1, n_diff)]
-        coulomb = generate_random_psd_matrix(n_rows, 4_ip)
-        exchange = generate_random_psd_matrix(n_rows, 2_ip)
-        v_coulomb_cols = matmul(coulomb, dm_cols)
-        v_exchange_cols = matmul(exchange, dm_cols)
-
-        ! call routine and determine if it fulfills the secant condition and the bounds
-        ! of both terms
-        call get_ms_a_inv_jk_cs(ref_build_a_part(dm_cols, v_coulomb_cols), &
-                                ref_build_a_part(dm_cols, v_exchange_cols), .false., &
-                                v_coulomb_cols, v_exchange_cols, map, chol, a_inv, &
-                                dirs, settings, error)
-        if (error /= 0) then
-            write(stderr, *) "test_get_ms_a_inv_jk_cs failed: Produced error."
-            test_get_ms_a_inv_jk_cs = .false.
-        else if (size(a_inv, 1) /= 2 * n_diff .or. size(dirs, 2) /= 2 * n_diff) then
-            write(stderr, *) "test_get_ms_a_inv_jk_cs failed: Incorrect dimensions."
-            test_get_ms_a_inv_jk_cs = .false.
-        else if (.not. is_at_most( &
-            norm2(matmul(matmul(dirs, matmul(a_inv, transpose(dirs))), dm_cols) - &
-                  (v_coulomb_cols - v_exchange_cols)), tol)) then
-            write(stderr, *) "test_get_ms_a_inv_jk_cs failed: Secant condition not "// &
-                "fulfilled."
-            test_get_ms_a_inv_jk_cs = .false.
-        end if
-
-        ! call routine without exact exchange and determine if the exact-exchange term
-        ! is left out and the Coulomb term alone fulfills the secant condition
-        v_exchange_cols = 0.0_rp
-        call get_ms_a_inv_jk_cs(ref_build_a_part(dm_cols, v_coulomb_cols), &
-                                ref_build_a_part(dm_cols, v_exchange_cols), .true., &
-                                v_coulomb_cols, v_exchange_cols, map, chol, a_inv, &
-                                dirs, settings, error)
-        if (error /= 0) then
-            write(stderr, *) "test_get_ms_a_inv_jk_cs failed: Produced error "// &
-                "without exact exchange."
-            test_get_ms_a_inv_jk_cs = .false.
-        else if (size(a_inv, 1) /= n_diff .or. size(dirs, 2) /= n_diff) then
-            write(stderr, *) "test_get_ms_a_inv_jk_cs failed: Exact-exchange term "// &
-                "not left out without exact exchange."
-            test_get_ms_a_inv_jk_cs = .false.
-        else if (.not. is_at_most(norm2(matmul(matmul(dirs, matmul( &
-            a_inv, transpose(dirs))), dm_cols) - v_coulomb_cols), tol)) then
-            write(stderr, *) "test_get_ms_a_inv_jk_cs failed: Secant condition not "// &
-                "fulfilled without exact exchange."
-            test_get_ms_a_inv_jk_cs = .false.
-        end if
-
-    end function test_get_ms_a_inv_jk_cs
-
-    logical(c_bool) function test_get_ms_a_inv_jk_os() bind(C)
-        !
-        ! this function tests the subroutine which computes the open-shell multisecant
-        ! SR1 term of the linear potential as the difference of a Coulomb and an
-        ! exact-exchange term on the spin-separated density difference directions: for
-        ! per-channel histories in orthonormalized bases that are known exactly, a
-        ! Coulomb kernel acting through the total density on both channels and an
-        ! exact-exchange kernel acting within every channel, the model has to fulfill
-        ! the secant condition of the linear kernel on every spin-separated direction,
-        ! which only holds if both terms are assembled from the responses of their own
-        ! kernel and channels, and leave out the exact-exchange term without exact
-        ! exchange
-        !
-        use otr_density_qn, only: get_ms_a_inv_jk_os, density_qn_settings_type
-        use opentrustregion_unit_tests, only: test_context_type, setup_settings
-        use otr_common_unit_tests, only: generate_random_orthogonal_matrix
-
-        type(test_context_type), target :: context
-        integer(ip), parameter :: n_rows(2) = [4, 3], n_diff = 2, n_common = 3, &
-                                  n_flat = sum(n_rows)
-
-        real(rp) :: &
-            transform(n_common, n_flat), coulomb(n_flat, n_flat), &
-            exchange(n_flat, n_flat), dm_cols(n_flat, n_diff), &
-            directions(n_flat, 2 * n_diff), chol(2 * n_diff, 2 * n_diff), &
-            v_coulomb_alpha_cols(n_flat, n_diff), v_coulomb_beta_cols(n_flat, n_diff), &
-            v_exchange_cols(n_flat, n_diff), a_coulomb(2 * n_diff, 2 * n_diff), &
-            a_exchange(2 * n_diff, 2 * n_diff)
-        real(rp), allocatable :: a_inv(:, :), dirs(:, :), orth(:, :)
-        integer(ip) :: rows(2, 2), map(2 * n_diff), i, k, error
-        type(density_qn_settings_type) :: settings
-
-        ! assume tests pass
-        test_get_ms_a_inv_jk_os = .true.
-
-        ! setup settings object
-        call setup_settings(settings, context)
-
-        ! rows of the two channels, which the packed columns share
-        rows = reshape([1_ip, n_rows(1), &
-                        n_rows(1) + 1_ip, n_flat], [2, 2])
-
-        ! per-channel histories S = Q R in identity order, whose factors combine
-        ! block-diagonally as the per-channel factorizations do
-        chol = 0.0_rp
-        dm_cols = 0.0_rp
-        orth = generate_random_orthogonal_matrix(n_rows(1))
-        chol(:n_diff, :n_diff) = generate_random_cholesky_factor(n_diff)
-        dm_cols(rows(1, 1):rows(2, 1), :) = matmul(orth(:, :n_diff), &
-                                                   chol(:n_diff, :n_diff))
-        orth = generate_random_orthogonal_matrix(n_rows(2))
-        chol(n_diff + 1:, n_diff + 1:) = generate_random_cholesky_factor(n_diff)
-        dm_cols(rows(1, 2):rows(2, 2), :) = matmul(orth(:, :n_diff), &
-                                                   chol(n_diff + 1:, n_diff + 1:))
-        map = [(i, i=1, 2 * n_diff)]
-
-        ! spin-separated directions, the alpha directions first
-        directions = 0.0_rp
-        directions(rows(1, 1):rows(2, 1), :n_diff) = dm_cols(rows(1, 1):rows(2, 1), :)
-        directions(rows(1, 2):rows(2, 2), n_diff + 1:) = &
-            dm_cols(rows(1, 2):rows(2, 2), :)
-
-        ! positive semidefinite kernels: the Coulomb kernel maps the density of both
-        ! channels to a total density, on which a positive semidefinite kernel acts, and
-        ! back to both channels, the exact-exchange kernel is block-diagonal
-        call random_number(transform)
-        coulomb = matmul(transpose(transform), matmul( &
-            generate_random_psd_matrix(n_common, n_common), transform))
-        exchange = 0.0_rp
-        exchange(rows(1, 1):rows(2, 1), rows(1, 1):rows(2, 1)) = &
-            generate_random_psd_matrix(n_rows(1), 2_ip)
-        exchange(rows(1, 2):rows(2, 2), rows(1, 2):rows(2, 2)) = &
-            generate_random_psd_matrix(n_rows(2), 2_ip)
-
-        ! Coulomb responses of the alpha and beta directions in both channels and
-        ! exact-exchange responses of every channel's direction in that channel, which
-        ! also serve as packed columns
-        v_coulomb_alpha_cols = matmul(coulomb, directions(:, :n_diff))
-        v_coulomb_beta_cols = matmul(coulomb, directions(:, n_diff + 1:))
-        v_exchange_cols = matmul(exchange, directions(:, :n_diff)) + &
-                          matmul(exchange, directions(:, n_diff + 1:))
-
-        ! A = S^T Y of both kernels over both channels, the products of the density
-        ! differences of every channel with the Coulomb responses of the alpha and beta
-        ! directions in that channel and with the exact-exchange responses within it
-        a_exchange = 0.0_rp
-        do k = 1, 2
-            a_coulomb((k - 1) * n_diff + 1:k * n_diff, :n_diff) = matmul( &
-                transpose(dm_cols(rows(1, k):rows(2, k), :)), &
-                v_coulomb_alpha_cols(rows(1, k):rows(2, k), :))
-            a_coulomb((k - 1) * n_diff + 1:k * n_diff, n_diff + 1:) = matmul( &
-                transpose(dm_cols(rows(1, k):rows(2, k), :)), &
-                v_coulomb_beta_cols(rows(1, k):rows(2, k), :))
-            a_exchange((k - 1) * n_diff + 1:k * n_diff, (k - 1) * n_diff + 1:k * &
-                       n_diff) = matmul(transpose(dm_cols(rows(1, k):rows(2, k), :)), &
-                                        v_exchange_cols(rows(1, k):rows(2, k), :))
-        end do
-
-        ! call routine and determine if it fulfills the secant condition and the bounds
-        ! of both terms
-        call get_ms_a_inv_jk_os(a_coulomb, a_exchange, .false., v_coulomb_alpha_cols, &
-                                v_coulomb_beta_cols, v_exchange_cols, rows, map, chol, &
-                                a_inv, dirs, settings, error)
-        if (error /= 0) then
-            write(stderr, *) "test_get_ms_a_inv_jk_os failed: Produced error."
-            test_get_ms_a_inv_jk_os = .false.
-        else if (size(a_inv, 1) /= 4 * n_diff .or. size(dirs, 2) /= 4 * n_diff) then
-            write(stderr, *) "test_get_ms_a_inv_jk_os failed: Incorrect dimensions."
-            test_get_ms_a_inv_jk_os = .false.
-        else if (.not. is_at_most( &
-            norm2(matmul(matmul(dirs, matmul(a_inv, transpose(dirs))), directions) - &
-                  matmul(coulomb - exchange, directions)), tol)) then
-            write(stderr, *) "test_get_ms_a_inv_jk_os failed: Secant condition not "// &
-                "fulfilled."
-            test_get_ms_a_inv_jk_os = .false.
-        end if
-
-        ! call routine without exact exchange and determine if the exact-exchange term
-        ! is left out and the Coulomb term alone fulfills the secant condition
-        v_exchange_cols = 0.0_rp
-        a_exchange = 0.0_rp
-        call get_ms_a_inv_jk_os(a_coulomb, a_exchange, .true., v_coulomb_alpha_cols, &
-                                v_coulomb_beta_cols, v_exchange_cols, rows, map, chol, &
-                                a_inv, dirs, settings, error)
-        if (error /= 0) then
-            write(stderr, *) "test_get_ms_a_inv_jk_os failed: Produced error "// &
-                "without exact exchange."
-            test_get_ms_a_inv_jk_os = .false.
-        else if (size(a_inv, 1) /= 2 * n_diff .or. size(dirs, 2) /= 2 * n_diff) then
-            write(stderr, *) "test_get_ms_a_inv_jk_os failed: Exact-exchange term "// &
-                "not left out without exact exchange."
-            test_get_ms_a_inv_jk_os = .false.
-        else if (.not. is_at_most( &
-            norm2(matmul(matmul(dirs, matmul(a_inv, transpose(dirs))), directions) - &
-                  matmul(coulomb, directions)), tol)) then
-            write(stderr, *) "test_get_ms_a_inv_jk_os failed: Secant condition not "// &
-                "fulfilled without exact exchange."
-            test_get_ms_a_inv_jk_os = .false.
-        end if
-
-    end function test_get_ms_a_inv_jk_os
-
     logical(c_bool) function test_get_ms_jk_inv() bind(C)
         !
-        ! this function tests the subroutine which assembles the coupling and the
-        ! directions of the multisecant SR1 term of the linear potential from a Coulomb
-        ! and an exact-exchange A: both pseudoinverses with a joint noise floor, the
+        ! this function tests the subroutine which assembles the coupling of the
+        ! multisecant SR1 term of the linear potential from a Coulomb and an
+        ! exact-exchange A: both pseudoinverses with a joint noise floor, the
         ! exact-exchange term left out without exact exchange, an exact-exchange A of
         ! noise against the Coulomb A and negative eigenvalues not inverted, and an
         ! empty history
@@ -6076,14 +5999,13 @@ contains
         use opentrustregion_unit_tests, only: test_context_type, setup_settings
 
         type(test_context_type), target :: context
-        integer(ip), parameter :: n_diff = 3, n_accepted = 2, n_param = 5
+        integer(ip), parameter :: n_diff = 3, n_accepted = 2
         real(rp), parameter :: noise = 1e-20_rp
 
         real(rp) :: a_coulomb(n_diff, n_diff), a_exchange(n_diff, n_diff), &
-                    chol(n_accepted, n_accepted), dirs_coulomb(n_param, n_accepted), &
-                    dirs_exchange(n_param, n_accepted), scale
-        real(rp), allocatable :: a_inv(:, :), dirs(:, :), expected(:, :), &
-                                 a_tilde_coulomb(:, :), a_tilde_exchange(:, :)
+                    chol(n_accepted, n_accepted), scale
+        real(rp), allocatable :: a_inv(:, :), expected(:, :), a_tilde_coulomb(:, :), &
+                                 a_tilde_exchange(:, :)
         integer(ip) :: map(n_accepted), error
         type(density_qn_settings_type) :: settings
 
@@ -6094,13 +6016,11 @@ contains
         call setup_settings(settings, context)
 
         ! reorder and rebase into an arbitrary orthonormalized basis that also drops
-        ! one history entry, and random directions of both terms
+        ! one history entry
         map = [3, 1]
         chol = generate_random_cholesky_factor(n_accepted)
         a_coulomb = generate_random_psd_matrix(n_diff, n_diff)
         a_exchange = generate_random_psd_matrix(n_diff, n_diff)
-        call random_number(dirs_coulomb)
-        call random_number(dirs_exchange)
 
         ! the expected coupling is assembled independently of the routine, with the
         ! noise floor relative to the larger of both spectra
@@ -6113,49 +6033,46 @@ contains
         expected(n_accepted + 1:, n_accepted + 1:) = &
             -ref_psd_pinv(a_tilde_exchange, scale)
 
-        ! call routine and determine if the coupling and directions of both terms match
-        call get_ms_jk_inv(a_coulomb, a_exchange, dirs_coulomb, dirs_exchange, &
-                           .false., map, chol, a_inv, dirs, settings, error)
+        ! call routine and determine if the coupling of both terms matches
+        call get_ms_jk_inv(a_coulomb, a_exchange, .false., map, chol, a_inv, settings, &
+                           error)
         if (error /= 0) then
             write(stderr, *) "test_get_ms_jk_inv failed: Produced error."
             test_get_ms_jk_inv = .false.
-        else if ( &
-            .not. is_at_most(norm2(a_inv - expected), &
-                             tol * (1.0_rp + norm2(expected))) .or. &
-            .not. is_at_most(norm2(dirs(:, :n_accepted) - dirs_coulomb), tol) .or. &
-            .not. is_at_most(norm2(dirs(:, n_accepted + 1:) - dirs_exchange), tol)) then
-            write(stderr, *) "test_get_ms_jk_inv failed: Incorrect coupling or "// &
-                "directions."
+        else if (any(shape(a_inv) /= shape(expected))) then
+            write(stderr, *) "test_get_ms_jk_inv failed: Incorrect dimensions."
+            test_get_ms_jk_inv = .false.
+        else if (.not. is_at_most(norm2(a_inv - expected), &
+                                  tol * (1.0_rp + norm2(expected)))) then
+            write(stderr, *) "test_get_ms_jk_inv failed: Incorrect coupling."
             test_get_ms_jk_inv = .false.
         end if
 
         ! call routine without exact exchange and determine if only the Coulomb term is
         ! returned
-        call get_ms_jk_inv(a_coulomb, 0.0_rp * a_exchange, dirs_coulomb, &
-                           dirs_exchange, .true., map, chol, a_inv, dirs, settings, &
-                           error)
+        call get_ms_jk_inv(a_coulomb, 0.0_rp * a_exchange, .true., map, chol, a_inv, &
+                           settings, error)
         expected = ref_psd_pinv(a_tilde_coulomb, spectral_scale(a_tilde_coulomb))
         if (error /= 0) then
             write(stderr, *) "test_get_ms_jk_inv failed: Produced error without "// &
                 "exact exchange."
             test_get_ms_jk_inv = .false.
-        else if (size(a_inv, 1) /= n_accepted .or. size(dirs, 2) /= n_accepted) then
+        else if (size(a_inv, 1) /= n_accepted) then
             write(stderr, *) "test_get_ms_jk_inv failed: Exact-exchange term not "// &
                 "left out without exact exchange."
             test_get_ms_jk_inv = .false.
         else if (.not. is_at_most(norm2(a_inv - expected), &
-                                  tol * (1.0_rp + norm2(expected))) .or. &
-                 .not. is_at_most(norm2(dirs - dirs_coulomb), tol)) then
-            write(stderr, *) "test_get_ms_jk_inv failed: Incorrect coupling or "// &
-                "directions without exact exchange."
+                                  tol * (1.0_rp + norm2(expected)))) then
+            write(stderr, *) "test_get_ms_jk_inv failed: Incorrect coupling "// &
+                "without exact exchange."
             test_get_ms_jk_inv = .false.
         end if
 
         ! call routine for an exact-exchange A at the level of rounding noise against
         ! the Coulomb A and determine if it is not inverted, which a noise floor
         ! relative to its own spectrum would do
-        call get_ms_jk_inv(a_coulomb, noise * a_exchange, dirs_coulomb, dirs_exchange, &
-                           .false., map, chol, a_inv, dirs, settings, error)
+        call get_ms_jk_inv(a_coulomb, noise * a_exchange, .false., map, chol, a_inv, &
+                           settings, error)
         if (error /= 0) then
             write(stderr, *) "test_get_ms_jk_inv failed: Produced error for an "// &
                 "exact-exchange A of noise."
@@ -6170,8 +6087,8 @@ contains
         ! call routine for a negative definite exact-exchange A and determine if its
         ! eigenvalues, which a positive semidefinite matrix only has below the noise
         ! floor, are not inverted however large they are
-        call get_ms_jk_inv(a_coulomb, -a_exchange, dirs_coulomb, dirs_exchange, &
-                           .false., map, chol, a_inv, dirs, settings, error)
+        call get_ms_jk_inv(a_coulomb, -a_exchange, .false., map, chol, a_inv, &
+                           settings, error)
         if (error /= 0) then
             write(stderr, *) "test_get_ms_jk_inv failed: Produced error for a "// &
                 "negative definite exact-exchange A."
@@ -6183,15 +6100,13 @@ contains
             test_get_ms_jk_inv = .false.
         end if
 
-        ! call routine for an empty history and determine if the coupling and the
-        ! directions are empty
-        call get_ms_jk_inv(a_coulomb(:0, :0), a_exchange(:0, :0), dirs_coulomb(:, :0), &
-                           dirs_exchange(:, :0), .false., [integer(ip) :: ], reshape( &
-                               [real(rp) :: ], [0, 0]), a_inv, dirs, settings, error)
-        if (error /= 0 .or. size(a_inv) /= 0 .or. size(dirs, 1) /= n_param .or. &
-            size(dirs, 2) /= 0) then
-            write(stderr, *) "test_get_ms_jk_inv failed: Incorrect coupling or "// &
-                "directions for empty history."
+        ! call routine for an empty history and determine if the coupling is empty
+        call get_ms_jk_inv(a_coulomb(:0, :0), a_exchange(:0, :0), .false., &
+                           [integer(ip) :: ], reshape([real(rp) :: ], [0, 0]), a_inv, &
+                           settings, error)
+        if (error /= 0 .or. size(a_inv) /= 0) then
+            write(stderr, *) "test_get_ms_jk_inv failed: Incorrect coupling for "// &
+                "empty history."
             test_get_ms_jk_inv = .false.
         end if
 
@@ -6508,6 +6423,75 @@ contains
         end subroutine check_columns
 
     end function test_difference_columns
+
+    logical(c_bool) function test_vanishing_potentials() bind(C)
+        !
+        ! this function tests the subroutine which returns whether the exact-exchange
+        ! and the non-linear potential vanish at the current point and at every history
+        ! entry
+        !
+        use otr_common_test_reference, only: n_particle
+
+        integer(ip), parameter :: n_hist = 3, n_tri = n_hist * (n_hist + 1) / 2, &
+                                  n_list = 2
+
+        type(mock_orbital_basis_type), target :: basis
+        type(recording_density_qn_type) :: density_qn
+        logical :: no_exchange, no_nonlinear
+        integer(ip) :: k
+
+        ! assume tests pass
+        test_vanishing_potentials = .true.
+
+        ! set up the density QN object for orbitals of every particle channel with a
+        ! history and a current point whose exact-exchange and non-linear potentials
+        ! vanish
+        basis%n_particle = n_particle
+        density_qn%orbitals => basis
+        density_qn%n_hist = n_hist
+        allocate(density_qn%history(n_list))
+        do k = 1, n_list
+            allocate(density_qn%history(k)%v_exchange(n_tri, n_particle), &
+                     density_qn%history(k)%v_nonlinear(n_tri, n_particle))
+            density_qn%history(k)%v_exchange = 0.0_rp
+            density_qn%history(k)%v_nonlinear = 0.0_rp
+        end do
+        allocate(density_qn%v_exchange(n_tri, n_particle), &
+                 density_qn%v_nonlinear(n_tri, n_particle))
+        density_qn%v_exchange = 0.0_rp
+        density_qn%v_nonlinear = 0.0_rp
+
+        ! call routine and determine if both potentials are found to vanish
+        call density_qn%vanishing_potentials(no_exchange, no_nonlinear)
+        if (.not. (no_exchange .and. no_nonlinear)) then
+            write(stderr, *) "test_vanishing_potentials failed: Vanishing "// &
+                "potentials not detected."
+            test_vanishing_potentials = .false.
+        end if
+
+        ! call routine with an exact-exchange potential which only an element of the
+        ! last history entry does not let vanish and determine if only it is found not
+        ! to vanish
+        density_qn%history(n_list)%v_exchange(n_tri, n_particle) = 1.0_rp
+        call density_qn%vanishing_potentials(no_exchange, no_nonlinear)
+        if (no_exchange .or. .not. no_nonlinear) then
+            write(stderr, *) "test_vanishing_potentials failed: An exact-exchange "// &
+                "potential not vanishing in a history entry not detected alone."
+            test_vanishing_potentials = .false.
+        end if
+        density_qn%history(n_list)%v_exchange = 0.0_rp
+
+        ! call routine with a non-linear potential which only an element of the current
+        ! point does not let vanish and determine if only it is found not to vanish
+        density_qn%v_nonlinear(1, 1) = 1.0_rp
+        call density_qn%vanishing_potentials(no_exchange, no_nonlinear)
+        if (.not. no_exchange .or. no_nonlinear) then
+            write(stderr, *) "test_vanishing_potentials failed: A non-linear "// &
+                "potential not vanishing at the current point not detected alone."
+            test_vanishing_potentials = .false.
+        end if
+
+    end function test_vanishing_potentials
 
     logical(c_bool) function test_history_channel_rows() bind(C)
         !

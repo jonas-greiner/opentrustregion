@@ -113,9 +113,8 @@ contains
         ! closed-shell MO object and an open-shell OAO object, held by holders whose
         ! level of the solver is the context of the C solver settings
         !
-        use opentrustregion_core, only: default_solver_settings, verbosity_error
-        use c_interface, only: solver_settings_type_c, solver_state_type_c, &
-                               assignment(=)
+        use opentrustregion_core, only: verbosity_error
+        use c_interface, only: solver_settings_type_c, solver_state_type_c
         use otr_common, only: extension_type, orbital_basis_type
         use otr_common_c_interface, only: extension_holder_type
         use otr_mo, only: mo_type
@@ -130,7 +129,8 @@ contains
             mock_density_qn_factory_common, mock_density_qn_factory_error, &
             mock_density_qn_factory_defaults, received_density_qn_level, test_passed
         use otr_density_qn_test_reference, only: get_reference_density_qn_values
-        use otr_common_c_interface_unit_tests, only: check_c_factory_wiring
+        use otr_common_c_interface_unit_tests, only: check_c_factory_wiring, &
+                                                     setup_unwired_solver_settings_c
         use c_interface_unit_tests, only: mock_logger, mock_update_orbs, mock_obj_func
         use test_reference, only: arm_host_context_c, host_context, host_context_reached
 
@@ -184,7 +184,7 @@ contains
             ! arm the host context of the density QN settings, which the logging and
             ! density matrix evaluating functions receive
             call arm_host_context_c(settings_c%context)
-            solver_settings_c = default_solver_settings
+            call setup_unwired_solver_settings_c(solver_settings_c)
             solver_settings_c%context = c_loc(orbitals_holder%solver_level)
 
             ! call density QN factory C wrapper
@@ -256,7 +256,7 @@ contains
             ! call the factory with a mock factory which produces an error, which has
             ! to be returned without functions, an extension or writing back the solver
             ! settings
-            solver_settings_c = default_solver_settings
+            call setup_unwired_solver_settings_c(solver_settings_c)
             solver_settings_c%context = c_loc(orbitals_holder%solver_level)
             update_orbs_c_funptr = c_funloc(mock_update_orbs)
             obj_func_c_funptr = c_funloc(mock_obj_func)
@@ -281,7 +281,7 @@ contains
         ! which the density matrix evaluating function is found, which the mock checks,
         ! and the bundle keeps no logging function or host context
         do i_case = 1, size(default_cases)
-            solver_settings_c = default_solver_settings
+            call setup_unwired_solver_settings_c(solver_settings_c)
             solver_settings_c%context = c_loc(orbitals_holder%solver_level)
             mock_density_qn_factory_defaults = .true.
             test_passed = .false.
@@ -323,7 +323,7 @@ contains
 
         ! call the factory for C solver settings without a context, which no factory
         ! wired, for which the factory has to be handed no level
-        solver_settings_c = default_solver_settings
+        call setup_unwired_solver_settings_c(solver_settings_c)
         error_c = density_qn_factory_c_wrapper( &
             evaluate_dm_c_funptr, update_orbs_c_funptr, obj_func_c_funptr, &
             extension_c, solver_settings_c, c_loc(state_c), settings_c)
@@ -345,7 +345,7 @@ contains
         settings_c%verbose = int(verbosity_error, kind=c_ip)
         do i_case = 1, size(missing_input_names)
             call arm_host_context_c(settings_c%context)
-            solver_settings_c = default_solver_settings
+            call setup_unwired_solver_settings_c(solver_settings_c)
             update_orbs_c_funptr = c_funloc(mock_update_orbs)
             obj_func_c_funptr = c_funloc(mock_obj_func)
             extension_c = c_loc(state_c)

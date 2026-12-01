@@ -256,6 +256,25 @@ contains
 
     end subroutine setup_mock_extension_holder
 
+    subroutine setup_unwired_solver_settings_c(settings_c)
+        !
+        ! this subroutine sets up C solver settings as a host passes them to a factory
+        ! before any factory wired them, with the reference values, without callback
+        ! functions and without host contexts, field by field rather than through the
+        ! conversion routines, which the tests of these routines cover
+        !
+        use c_interface, only: solver_settings_type_c
+        use test_reference, only: get_reference_solver_values, unset_callbacks
+
+        type(solver_settings_type_c), intent(out) :: settings_c
+
+        call get_reference_solver_values(settings_c)
+        call unset_callbacks(settings_c)
+        settings_c%context = c_null_ptr
+        settings_c%stability_settings%context = c_null_ptr
+
+    end subroutine setup_unwired_solver_settings_c
+
     function check_c_factory_wiring(test_name, holder, state_c, update_orbs_c_funptr, &
                                     obj_func_c_funptr, solver_settings_c, case_name) &
         result(test_passed)

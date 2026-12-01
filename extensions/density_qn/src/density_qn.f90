@@ -86,25 +86,34 @@ module otr_density_qn
                                  v_nonlinear(:, :), step(:)
     end type
 
+    ! blocks of the directions of the low-rank part of the approximate Hessian, the
+    ! density matrix and the potential difference directions of the linear and the
+    ! non-linear system, which the model builders store in the columns the QN method
+    ! gives them among the expansion or projection directions
+    integer(ip), parameter :: dm_dirs_block = 1, linear_potential_dirs_block = 2, &
+                              dm_nonlinear_dirs_block = 3, &
+                              nonlinear_potential_dirs_block = 4
+
     ! density QN object, holding the approximate Hessian model built from the history
     ! of the orbitals it points to; the operations on the orbital basis which only
     ! density QN needs are type-bound procedures of the types extending it for the MO
     ! and the OAO basis, which point to the quantities of the object holding the
     ! orbitals that these operations need; the history is kept in a fixed orthonormal
-    ! basis of the orbital space, the history basis, of dimension n_hist, and holds
-    ! the current point, like the history entries, as the triangles of its matrices
+    ! basis of the orbital space, the history basis, of dimension n_hist, and holds the
+    ! current point, like the history entries, as the triangles of its matrices; the
+    ! low-rank part of the model holds the numbers of directions of its linear and
+    ! non-linear system, the potential difference directions of multisecant SR1
+    ! counting those of the Coulomb and the exact-exchange term
     type, abstract, extends(extension_type) :: density_qn_type
         type(density_qn_settings_type) :: settings
         logical :: evaluation_stale = .true., model_stale = .false., &
                    current_in_history = .false.
-        integer(ip) :: n_hist
+        integer(ip) :: n_hist, n_linear_dirs = 0, n_nonlinear_dirs = 0
         class(orbital_basis_type), pointer :: orbitals => null()
         real(rp), allocatable :: &
             dm_current(:, :), v_coulomb(:, :), v_exchange(:, :), v_nonlinear(:, :), &
             a_sym(:, :), a_sym_nonlinear(:, :), a_inv(:, :), a_inv_comb(:, :), &
-            linear_potential_dirs(:, :), nonlinear_potential_dirs(:, :), &
-            dm_dirs(:, :), dm_dirs_nonlinear(:, :), expansion_dirs(:, :), &
-            projection_dirs(:, :), coupling_matrix(:, :), &
+            expansion_dirs(:, :), projection_dirs(:, :), coupling_matrix(:, :), &
             rotated_expansion_dirs(:, :), rotated_projection_dirs(:, :)
         type(history_entry_type), allocatable :: history(:)
         real(rp) :: step_norm_ratio = 1.0_rp
@@ -124,10 +133,12 @@ module otr_density_qn
         procedure :: build_hess_model_os
         procedure :: rebuild_stale_hess_model
         procedure :: discard_low_rank_hess_factors
+        procedure :: store_low_rank_dirs
         procedure :: get_low_rank_hess_factors
         procedure :: history_window
         procedure :: find_trial
         procedure :: difference_columns
+        procedure :: vanishing_potentials
         procedure :: history_channel_rows
         procedure(rotate_trial_density_qn_type), deferred :: rotate_trial
         procedure(history_dm_density_qn_type), deferred :: history_dm
@@ -589,9 +600,12 @@ contains
         real(rp) :: energy
 
         integer(ip) :: n_ao, n_particle
+        logical :: add_to_history
         real(rp), allocatable :: rot_dm_ao(:, :, :), rot_dm_hist(:, :, :), &
                                  v_coulomb_ao(:, :, :), v_exchange_ao(:, :, :), &
-                                 v_nonlinear_ao(:, :, :)
+                                 v_nonlinear_ao(:, :, :), dm_triangle(:, :), &
+                                 v_coulomb_triangle(:, :), v_exchange_triangle(:, :), &
+                                 v_nonlinear_triangle(:, :)
 
         ! initialize error flag and energy in case of error
         error = 0
@@ -608,16 +622,25 @@ contains
         n_ao = self%orbitals%n_ao
         n_particle = self%orbitals%n_particle
 
-        ! get rotated density matrix in the AO and history basis
+        ! the point is added to the history unless it is the current point (a zero
+        ! step) or there already, which only depends on the step
+        add_to_history = allocated(self%history) .and. sum(abs(kappa)) > 0.0_rp
+        if (add_to_history) add_to_history = self%find_trial(kappa) == 0
+
+        ! get rotated density matrix in the AO and history basis, of which only the
+        ! triangles the history holds are kept in the latter, and only if the point is
+        ! added to the history
         allocate(rot_dm_ao(n_ao, n_ao, n_particle), &
-                 rot_dm_hist(self%n_hist, self%n_hist, n_particle), &
-                 v_coulomb_ao(n_ao, n_ao, n_particle), &
-                 v_exchange_ao(n_ao, n_ao, n_particle), &
-                 v_nonlinear_ao(n_ao, n_ao, n_particle))
+                 rot_dm_hist(self%n_hist, self%n_hist, n_particle))
         call self%rotate_trial(kappa, rot_dm_ao, rot_dm_hist, error)
         if (error /= 0) return
+        if (add_to_history) dm_triangle = upper_to_triangle(rot_dm_hist)
+        deallocate(rot_dm_hist)
 
         ! calculate mean-field energy
+        allocate(v_coulomb_ao(n_ao, n_ao, n_particle), &
+                 v_exchange_ao(n_ao, n_ao, n_particle), &
+                 v_nonlinear_ao(n_ao, n_ao, n_particle))
         if (self%orbitals%n_particle == 1) then
             call invoke_density_qn_evaluate_dm_cs( &
                 self%evaluate_dm_cs, rot_dm_ao(:, :, 1), energy, self%settings, &
@@ -630,18 +653,23 @@ contains
                 v_exchange=v_exchange_ao, v_nonlinear=v_nonlinear_ao)
         end if
         if (error /= 0) return
+        deallocate(rot_dm_ao)
 
-        ! an energy that is not finite rejects the step, so the potentials of the point
-        ! are not added to the history
-        if (.not. ieee_is_finite(energy)) return
+        ! the point is only added to the history with a finite energy, since an energy
+        ! that is not finite rejects the step, and if it is neither the current point
+        ! nor there yet
+        if (.not. (ieee_is_finite(energy) .and. add_to_history)) return
 
-        ! add the point to the history unless it is the current point or there already
-        if (.not. allocated(self%history) .or. .not. sum(abs(kappa)) > 0.0_rp) return
-        if (self%find_trial(kappa) /= 0) return
-        call prepend(self%history, upper_to_triangle(rot_dm_hist), &
-                     upper_to_triangle(self%to_history_basis(v_coulomb_ao)), &
-                     upper_to_triangle(self%to_history_basis(v_exchange_ao)), &
-                     upper_to_triangle(self%to_history_basis(v_nonlinear_ao)), kappa)
+        ! add the point to the history, its potentials taken to the triangles of the
+        ! history basis one at a time, each freed once it is taken
+        v_coulomb_triangle = upper_to_triangle(self%to_history_basis(v_coulomb_ao))
+        deallocate(v_coulomb_ao)
+        v_exchange_triangle = upper_to_triangle(self%to_history_basis(v_exchange_ao))
+        deallocate(v_exchange_ao)
+        v_nonlinear_triangle = upper_to_triangle(self%to_history_basis(v_nonlinear_ao))
+        deallocate(v_nonlinear_ao)
+        call prepend(self%history, dm_triangle, v_coulomb_triangle, &
+                     v_exchange_triangle, v_nonlinear_triangle, kappa)
         self%model_stale = .true.
 
     end function obj_func_density_qn
@@ -698,6 +726,11 @@ contains
 
             ! history entry of the trial point the step leads to, if any
             i_entry = self%find_trial(kappa)
+
+            ! the low-rank part of the model of the current orbitals is of no use once
+            ! they move, so it is discarded before the evaluation at the rotated
+            ! orbitals
+            call self%discard_low_rank_hess_factors()
 
             ! rotate orbitals, which have not been evaluated until this succeeds, and
             ! keep their density matrix in the history basis; once the orbitals moved,
@@ -783,23 +816,18 @@ contains
     subroutine build_hess_model_cs(self, error)
         !
         ! this subroutine assembles the closed-shell approximate Hessian model of the
-        ! object from its history relative to the current point; the history columns of
-        ! the density matrix differences are kept for the whole build, while those of
-        ! every potential are formed, used and freed in turn, so that besides the
-        ! former the columns of only one potential exist at a time
+        ! object from its history relative to the current point
         !
         class(density_qn_type), intent(inout) :: self
         integer(ip), intent(out) :: error
 
         integer(ip) :: n_list, n_acc, n_acc_nonlinear
         real(rp), allocatable :: dm_cols(:, :), v_cols(:, :), dm_packed(:, :), &
-                                 v_coulomb_packed(:, :), v_exchange_packed(:, :), &
-                                 v_linear_packed(:, :), v_nonlinear_packed(:, :), &
-                                 a_coulomb(:, :), a_exchange(:, :), chol(:, :), &
-                                 chol_nonlinear(:, :), partition(:, :, :)
+                                 v_packed(:, :), a_coulomb(:, :), a_exchange(:, :), &
+                                 chol(:, :), chol_nonlinear(:, :), partition(:, :, :)
         integer(ip), allocatable :: map(:), map_nonlinear(:)
         logical, allocatable :: keep_nonlinear(:)
-        logical :: no_exchange
+        logical :: no_exchange, no_nonlinear
 
         ! initialize error flag
         error = 0
@@ -814,7 +842,9 @@ contains
         call add_error_origin(error, self%error_origin, self%settings)
         if (error /= 0) return
 
-        ! express the density matrix differences as history columns
+        ! express the density matrix differences as history columns, which the whole
+        ! build uses, while the columns of every potential below are formed, used and
+        ! freed in turn
         n_list = size(self%history, kind=ip)
         call self%difference_columns(dm=dm_cols)
 
@@ -824,93 +854,136 @@ contains
         ! resulting orthonormalized basis via a single triangular solve
         call factorize_history(dm_cols, chol, map, n_acc)
 
-        ! express the differences of the non-linear (XC) potential, which is kept apart
-        ! from the linear one, as history and packed columns, and factorize the
-        ! density-matrix-difference history again for the non-linear part, restricted
-        ! to the entries within the window of the trust radius, since its response is a
-        ! secant whose error grows with the step length
-        call self%difference_columns(v_nonlinear=v_cols)
-        call self%pack_differences(v_cols, partition, v_nonlinear_packed)
-        keep_nonlinear = history_step_mask(dm_cols, v_cols, self%history_window())
+        ! whether the exact-exchange and the non-linear potential vanish so that the
+        ! numbers of directions, and with them the columns of every block of
+        ! directions, are known before any potential is formed
+        call self%vanishing_potentials(no_exchange, no_nonlinear)
+
+        ! factorize the density-matrix-difference history again for the non-linear (XC)
+        ! part, which is kept apart from the linear one, restricted to the entries
+        ! within the window of the trust radius, since its response is a secant whose
+        ! error grows with the step length, and to none without a non-linear response,
+        ! as for Hartree-Fock, so that the system is omitted like the exact-exchange
+        ! term of a functional without exact exchange
+        keep_nonlinear = history_step_mask(dm_cols, self%history_window()) .and. &
+                         .not. no_nonlinear
         call factorize_history(dm_cols, chol_nonlinear, map_nonlinear, &
                                n_acc_nonlinear, keep_nonlinear)
 
         ! MS-SR1
         if (self%settings%qn_method == "ms_sr1") then
+            ! numbers of the linear directions, of the Coulomb and, with exact
+            ! exchange, the exact-exchange term, and of the non-linear directions,
+            ! which fix the columns of every block; every potential below is formed,
+            ! used for its A = S^T Y, packed and stored in turn, the Coulomb potential
+            ! last although its directions come first: the density matrix difference
+            ! columns are freed once the last potential has its A, before its packing,
+            ! which in the open shell is by far the largest for the Coulomb potential,
+            ! and the closed shell keeps the same order
+            self%n_linear_dirs = merge(1_ip, 2_ip, no_exchange) * n_acc
+            self%n_nonlinear_dirs = n_acc_nonlinear
+
             ! non-linear part: kept on its own system so that it contracts against its
             ! own inverse and the exact linear secant relationship is not averaged with
-            ! the approximate one
+            ! the approximate one; its directions come behind the linear ones
+            call self%difference_columns(v_nonlinear=v_cols)
             call get_ms_a_inv(dm_cols, v_cols, map_nonlinear, chol_nonlinear, &
                               self%a_inv_comb, self%settings, error)
             call add_error_origin(error, self%error_origin, self%settings)
             if (error /= 0) return
-
-            ! cache the packed non-linear potential difference directions, rebased into
-            ! the orthonormalized S-basis
-            self%nonlinear_potential_dirs = &
-                rebase_dirs(v_nonlinear_packed, map_nonlinear, chol_nonlinear)
-            deallocate(v_nonlinear_packed)
-
-            ! A = S^T Y of the Coulomb and of the exact-exchange potential, whose
-            ! difference is the linear potential
-            allocate(a_coulomb(n_list, n_list), a_exchange(n_list, n_list))
-            call self%difference_columns(v_coulomb=v_cols)
-            call self%pack_differences(v_cols, partition, v_coulomb_packed)
-            call build_a_part(dm_cols, v_cols, a_coulomb)
-            call self%difference_columns(v_exchange=v_cols)
-            call self%pack_differences(v_cols, partition, v_exchange_packed)
-            call build_a_part(dm_cols, v_cols, a_exchange)
-            no_exchange = all(v_cols == 0.0_rp)
+            call self%pack_differences(v_cols, partition, v_packed)
             deallocate(v_cols)
+            call self%store_low_rank_dirs(nonlinear_potential_dirs_block, v_packed, &
+                                          map_nonlinear, chol_nonlinear)
+            deallocate(v_packed)
+
+            ! A = S^T Y of the exact-exchange potential and its directions, behind
+            ! those of the Coulomb term among the linear ones, both only with exact
+            ! exchange
+            allocate(a_coulomb(n_list, n_list), a_exchange(n_list, n_list))
+            if (no_exchange) then
+                a_exchange = 0.0_rp
+            else
+                call self%difference_columns(v_exchange=v_cols)
+                call build_a_part(dm_cols, v_cols, a_exchange)
+                call self%pack_differences(v_cols, partition, v_packed)
+                deallocate(v_cols)
+                call self%store_low_rank_dirs(linear_potential_dirs_block, v_packed, &
+                                              map, chol, n_acc)
+                deallocate(v_packed)
+            end if
+
+            ! A = S^T Y of the Coulomb potential, the last use of the density matrix
+            ! difference columns, and its directions, the first linear ones
+            call self%difference_columns(v_coulomb=v_cols)
+            call build_a_part(dm_cols, v_cols, a_coulomb)
+            deallocate(dm_cols)
+            call self%pack_differences(v_cols, partition, v_packed)
+            deallocate(v_cols)
+            call self%store_low_rank_dirs(linear_potential_dirs_block, v_packed, map, &
+                                          chol)
+            deallocate(v_packed)
 
             ! linear part: the difference of a Coulomb and an exact-exchange
             ! multisecant term, each exact since Coulomb and exact exchange are linear
             ! in the density matrix, and each bounded by its kernel, which is positive
-            ! semidefinite, unlike the linear kernel itself; this also caches the
-            ! packed potential difference directions the low-rank Hessian factors are
-            ! assembled from, rebased into the orthonormalized S-basis
-            call get_ms_a_inv_jk_cs(a_coulomb, a_exchange, no_exchange, &
-                                    v_coulomb_packed, v_exchange_packed, map, chol, &
-                                    self%a_inv, self%linear_potential_dirs, &
-                                    self%settings, error)
+            ! semidefinite, unlike the linear kernel itself
+            call get_ms_jk_inv(a_coulomb, a_exchange, no_exchange, map, chol, &
+                               self%a_inv, self%settings, error)
             call add_error_origin(error, self%error_origin, self%settings)
             if (error /= 0) return
-            deallocate(v_coulomb_packed, v_exchange_packed)
         ! ARH and related methods
         else
-            ! construct A = S^T Y for the non-linear and the linear system,
-            ! congruence-transformed into its own orthonormalized S-basis, the latter
-            ! from the linear potential, the difference of the Coulomb and the
-            ! exact-exchange potential, which the ARH family takes
+            ! construct A = S^T Y for the non-linear system from the differences of the
+            ! non-linear potential, congruence-transformed into its own orthonormalized
+            ! S-basis
+            call self%difference_columns(v_nonlinear=v_cols)
             if (self%settings%qn_method == "ms_sp" .or. &
                 self%settings%qn_method == "ms_psb") self%a_sym_nonlinear = &
                 build_a_transformed(dm_cols, v_cols, map_nonlinear, chol_nonlinear)
+
+            ! store the non-linear potential difference directions, rebased into the
+            ! orthonormalized S-basis of their system, which subspace-projected
+            ! multisecant does not use
+            self%n_linear_dirs = n_acc
+            self%n_nonlinear_dirs = n_acc_nonlinear
+            if (self%settings%qn_method /= "ms_sp") then
+                call self%pack_differences(v_cols, partition, v_packed)
+                call self%store_low_rank_dirs(nonlinear_potential_dirs_block, &
+                                              v_packed, map_nonlinear, chol_nonlinear)
+                deallocate(v_packed)
+            end if
+            deallocate(v_cols)
+
+            ! construct A = S^T Y for the linear system from the linear potential, the
+            ! difference of the Coulomb and the exact-exchange potential, which the ARH
+            ! family takes, and store its directions likewise
             call self%difference_columns(v_linear=v_cols)
-            call self%pack_differences(v_cols, partition, v_linear_packed)
             if (self%settings%qn_method == "ms_sp" .or. &
                 self%settings%qn_method == "ms_psb") &
                 self%a_sym = build_a_transformed(dm_cols, v_cols, map, chol)
+            if (self%settings%qn_method /= "ms_sp") then
+                call self%pack_differences(v_cols, partition, v_packed)
+                call self%store_low_rank_dirs(linear_potential_dirs_block, v_packed, &
+                                              map, chol)
+                deallocate(v_packed)
+            end if
             deallocate(v_cols)
 
-            ! cache the packed history-projection directions the low-rank Hessian
-            ! factors are assembled from, rebased into the orthonormalized S-basis
-            ! belonging to the linear and non-linear systems, the density matrix
-            ! differences packed only here, where they are used
+            ! store the density matrix difference directions of both systems, rebased
+            ! into their orthonormalized S-basis, the density matrix differences packed
+            ! only here, where they are used
             call self%pack_differences(dm_cols, partition, dm_packed)
-            self%dm_dirs = rebase_dirs(dm_packed, map, chol)
-            self%dm_dirs_nonlinear = &
-                rebase_dirs(dm_packed, map_nonlinear, chol_nonlinear)
+            deallocate(dm_cols)
+            call self%store_low_rank_dirs(dm_dirs_block, dm_packed, map, chol)
+            call self%store_low_rank_dirs(dm_nonlinear_dirs_block, dm_packed, &
+                                          map_nonlinear, chol_nonlinear)
             deallocate(dm_packed)
-            if (self%settings%qn_method /= "ms_sp") then
-                self%linear_potential_dirs = rebase_dirs(v_linear_packed, map, chol)
-                self%nonlinear_potential_dirs = &
-                    rebase_dirs(v_nonlinear_packed, map_nonlinear, chol_nonlinear)
-            end if
-            deallocate(v_linear_packed, v_nonlinear_packed)
         end if
-        deallocate(dm_cols, partition)
+        deallocate(partition)
 
-        ! assemble the low-rank (response) part of the approximate Hessian
+        ! assemble the coupling of the low-rank (response) part of the approximate
+        ! Hessian
         call self%get_low_rank_hess_factors()
 
         ! the model now reflects the whole history
@@ -921,11 +994,7 @@ contains
     subroutine build_hess_model_os(self, error)
         !
         ! this subroutine assembles the open-shell approximate Hessian model of the
-        ! object from its history relative to the current point; the history columns of
-        ! the density matrix differences are kept for the whole build, while those of
-        ! every potential are formed, used and freed in turn, so that besides the
-        ! former the columns of only one potential and of one copy of it exist at a
-        ! time
+        ! object from its history relative to the current point
         !
         class(density_qn_type), intent(inout) :: self
         integer(ip), intent(out) :: error
@@ -935,16 +1004,14 @@ contains
                                     map1_nl(:), map2_nl(:), map_comb_nl(:), &
                                     history_rows(:, :), packed_rows(:, :)
         logical, allocatable :: keep_nonlinear(:)
-        logical :: no_exchange
+        logical :: no_exchange, no_nonlinear
         real(rp), allocatable :: &
             dm_cols(:, :), v_cols(:, :), v_copy(:, :), dm_cols1(:, :), dm_cols2(:, :), &
-            dm_packed(:, :), v_coulomb_alpha_packed(:, :), &
-            v_coulomb_beta_packed(:, :), v_exchange_packed(:, :), &
-            v_same_spin_packed(:, :), v_opposite_spin_packed(:, :), &
-            v_nonlinear_packed(:, :), a_coulomb(:, :), a_exchange(:, :), &
-            a_same_spin(:, :), a_opposite_spin(:, :), chol1(:, :), chol2(:, :), &
-            chol1_nl(:, :), chol2_nl(:, :), chol_comb(:, :), chol_comb_nl(:, :), &
-            chol_nl(:, :), partition(:, :, :)
+            dm_packed(:, :), v_packed(:, :), v_same_spin_packed(:, :), &
+            v_opposite_spin_packed(:, :), raw(:, :), a_coulomb(:, :), &
+            a_exchange(:, :), a_same_spin(:, :), a_opposite_spin(:, :), chol1(:, :), &
+            chol2(:, :), chol1_nl(:, :), chol2_nl(:, :), chol_comb(:, :), &
+            chol_comb_nl(:, :), chol_nl(:, :), partition(:, :, :)
 
         ! initialize error flag
         error = 0
@@ -965,8 +1032,10 @@ contains
         call add_error_origin(error, self%error_origin, self%settings)
         if (error /= 0) return
 
-        ! express the density matrix differences as history columns, and copy the rows
-        ! of the individual spin channels, which are factorized per channel
+        ! express the density matrix differences as history columns, which the whole
+        ! build uses, while the columns of every potential below are formed, used and
+        ! freed in turn, and copy the rows of the individual spin channels, which are
+        ! factorized per channel
         call self%difference_columns(dm=dm_cols)
         dm_cols1 = dm_cols(history_rows(1, 1):history_rows(2, 1), :)
         dm_cols2 = dm_cols(history_rows(1, 2):history_rows(2, 2), :)
@@ -983,78 +1052,108 @@ contains
         call factorize_history(dm_cols2, chol2, map2, n_acc2)
         call combine_channels(chol1, map1, chol2, map2, n_list, chol_comb, map_comb)
 
-        ! express the differences of the non-linear potential as history and packed
-        ! columns and select the history entries within the window of the trust radius
-        ! for it: the non-linear potential is kept separate from the Coulomb and
+        ! whether the exact-exchange and the non-linear potential vanish so that the
+        ! numbers of directions, and with them the columns of every block of
+        ! directions, are known before any potential is formed
+        call self%vanishing_potentials(no_exchange, no_nonlinear)
+
+        ! select the history entries within the window of the trust radius for the
+        ! non-linear potential, and none without a non-linear response, as for
+        ! Hartree-Fock: the non-linear potential is kept separate from the Coulomb and
         ! exact-exchange potentials, since the latter are exact at any distance from
         ! the current density and therefore take the full history, while the non-linear
         ! one describes a drifting Hessian and is fitted only to the selected entries
-        call self%difference_columns(v_nonlinear=v_cols)
-        call self%pack_differences(v_cols, partition, v_nonlinear_packed)
-        keep_nonlinear = history_step_mask(dm_cols, v_cols, self%history_window())
+        keep_nonlinear = history_step_mask(dm_cols, self%history_window()) .and. &
+                         .not. no_nonlinear
 
         ! MS-SR1
         if (self%settings%qn_method == "ms_sr1") then
-            ! non-linear part: get spin-combined multisecant SR1 matrix; the non-linear
-            ! response mixes both channels at once, so this needs its own, separate
-            ! combined-flat factorization of the history within the window of the
-            ! trust radius
+            ! the non-linear response mixes both channels at once, so the non-linear
+            ! part needs its own, separate combined-flat factorization of the history
+            ! within the window of the trust radius
             call factorize_history(dm_cols, chol_nl, map_nl, n_acc_nl, keep_nonlinear)
+            deallocate(dm_cols1, dm_cols2)
+
+            ! numbers of the linear directions, of the Coulomb and, with exact
+            ! exchange, the exact-exchange term, and of the non-linear directions,
+            ! which fix the columns of every block; every potential below is formed,
+            ! used for its A = S^T Y, packed and stored in turn, the Coulomb potential
+            ! last although its directions come first: the density matrix difference
+            ! columns are freed once the last potential has its A, before its packing,
+            ! which is by far the largest for the Coulomb potential, packed in a copy
+            ! for every channel
+            self%n_linear_dirs = merge(1_ip, 2_ip, no_exchange) * size(map_comb)
+            self%n_nonlinear_dirs = n_acc_nl
+
+            ! non-linear part: kept on its own system so that it contracts against its
+            ! own inverse and the exact linear secant relationship is not averaged with
+            ! the approximate one, spin-combined; its potential differences need no
+            ! channel-splitting, and their directions come behind the linear ones
+            call self%difference_columns(v_nonlinear=v_cols)
             call get_ms_a_inv(dm_cols, v_cols, map_nl, chol_nl, self%a_inv_comb, &
                               self%settings, error)
             call add_error_origin(error, self%error_origin, self%settings)
             if (error /= 0) return
-            deallocate(dm_cols1, dm_cols2)
+            call self%pack_differences(v_cols, partition, v_packed)
+            deallocate(v_cols)
+            call self%store_low_rank_dirs(nonlinear_potential_dirs_block, v_packed, &
+                                          map_nl, chol_nl)
+            deallocate(v_packed)
 
-            ! cache the packed non-linear potential difference directions, which need
-            ! no channel-splitting, rebased into the orthonormalized S-basis
-            self%nonlinear_potential_dirs = &
-                rebase_dirs(v_nonlinear_packed, map_nl, chol_nl)
-            deallocate(v_nonlinear_packed)
+            ! A = S^T Y of the exact-exchange potential of every channel's density
+            ! difference, which acts on that channel only, and its directions, split
+            ! into the channels of their density differences, behind those of the
+            ! Coulomb term among the linear ones, both only with exact exchange
+            if (no_exchange) then
+                allocate(a_exchange(2 * n_list, 2 * n_list))
+                a_exchange = 0.0_rp
+            else
+                call self%difference_columns(v_exchange=v_cols)
+                a_exchange = &
+                    channel_products(dm_cols, v_cols, history_rows, .true., .false.)
+                call self%pack_differences(v_cols, partition, v_packed)
+                deallocate(v_cols)
+                raw = channel_split_columns(v_packed, packed_rows)
+                deallocate(v_packed)
+                call self%store_low_rank_dirs(linear_potential_dirs_block, raw, &
+                                              map_comb, chol_comb, size(map_comb))
+                deallocate(raw)
+            end if
 
             ! A = S^T Y of the Coulomb potential of the alpha and beta density
-            ! differences, which acts on both channels, and of the exact-exchange
-            ! potential of every channel's density difference, which acts on that
-            ! channel only, and the packed Coulomb potentials of the alpha and the
-            ! beta density differences in both channels; the history basis is shared
-            ! by both channels, so that a potential can be moved between them
+            ! differences, which acts on both channels, the last use of the density
+            ! matrix difference columns, and the packed Coulomb potentials of the alpha
+            ! and the beta density differences in both channels, side by side, as the
+            ! first linear directions; the history basis is shared by both channels, so
+            ! that a potential can be moved between them
             call self%difference_columns(v_coulomb=v_cols)
             a_coulomb = channel_products(dm_cols, v_cols, history_rows, .true., .true.)
+            deallocate(dm_cols)
+            allocate(raw(self%orbitals%n_param, 2 * n_list))
             do i_spin = 1, 2
                 allocate(v_copy, mold=v_cols)
                 v_copy(history_rows(1, 1):history_rows(2, 1), :) = &
                     v_cols(history_rows(1, i_spin):history_rows(2, i_spin), :)
                 v_copy(history_rows(1, 2):history_rows(2, 2), :) = &
                     v_cols(history_rows(1, i_spin):history_rows(2, i_spin), :)
-                if (i_spin == 1) then
-                    call self%pack_differences(v_copy, partition, &
-                                               v_coulomb_alpha_packed)
-                else
-                    call self%pack_differences(v_copy, partition, v_coulomb_beta_packed)
-                end if
+                call self%pack_differences(v_copy, partition, v_packed)
                 deallocate(v_copy)
+                raw(:, (i_spin - 1) * n_list + 1:i_spin * n_list) = v_packed
+                deallocate(v_packed)
             end do
-            call self%difference_columns(v_exchange=v_cols)
-            call self%pack_differences(v_cols, partition, v_exchange_packed)
-            a_exchange = &
-                channel_products(dm_cols, v_cols, history_rows, .true., .false.)
-            no_exchange = all(v_cols == 0.0_rp)
             deallocate(v_cols)
+            call self%store_low_rank_dirs(linear_potential_dirs_block, raw, map_comb, &
+                                          chol_comb)
+            deallocate(raw)
 
             ! linear part: spin-separated, which is exact since Coulomb and exact
             ! exchange are linear in the density matrix, and the difference of a
             ! Coulomb and an exact-exchange multisecant term, each bounded by its
-            ! kernel, which is positive semidefinite, unlike the linear kernel itself;
-            ! this also caches the packed potential difference directions the low-rank
-            ! Hessian factors are assembled from, rebased into the orthonormalized
-            ! S-basis
-            call get_ms_a_inv_jk_os( &
-                a_coulomb, a_exchange, no_exchange, v_coulomb_alpha_packed, &
-                v_coulomb_beta_packed, v_exchange_packed, packed_rows, map_comb, &
-                chol_comb, self%a_inv, self%linear_potential_dirs, self%settings, error)
+            ! kernel, which is positive semidefinite, unlike the linear kernel itself
+            call get_ms_jk_inv(a_coulomb, a_exchange, no_exchange, map_comb, &
+                               chol_comb, self%a_inv, self%settings, error)
             call add_error_origin(error, self%error_origin, self%settings)
             if (error /= 0) return
-            deallocate(v_coulomb_alpha_packed, v_coulomb_beta_packed, v_exchange_packed)
         ! ARH and related methods
         else
             ! per-channel factorization of the history within the window of the trust
@@ -1070,56 +1169,82 @@ contains
                                   chol_comb_nl, map_comb_nl)
             deallocate(dm_cols1, dm_cols2)
 
-            ! construct A = S^T Y of the non-linear system, congruence-transformed into
-            ! its own combined orthonormalized S-basis
+            ! construct A = S^T Y of the non-linear system from the differences of the
+            ! non-linear potential, congruence-transformed into its own combined
+            ! orthonormalized S-basis
+            call self%difference_columns(v_nonlinear=v_cols)
             if (self%settings%qn_method == "ms_sp" .or. &
                 self%settings%qn_method == "ms_psb") &
                 self%a_sym_nonlinear = build_a_block_nonlinear_os( &
                     dm_cols, v_cols, history_rows, map_comb_nl, chol_comb_nl)
 
-            ! the linear potential of every channel, its own Coulomb minus
-            ! exact-exchange potential (same-spin), and the Coulomb potential of the
-            ! other channel (opposite-spin) as packed columns and their A = S^T Y
-            ! within and across the channels; the history basis is shared by both
-            ! channels, so that a potential can be moved between them
-            call self%difference_columns(v_coulomb=v_cols)
-            a_opposite_spin = &
-                channel_products(dm_cols, v_cols, history_rows, .false., .true.)
-            allocate(v_copy, mold=v_cols)
-            v_copy(history_rows(1, 1):history_rows(2, 1), :) = &
-                v_cols(history_rows(1, 2):history_rows(2, 2), :)
-            v_copy(history_rows(1, 2):history_rows(2, 2), :) = &
-                v_cols(history_rows(1, 1):history_rows(2, 1), :)
-            deallocate(v_cols)
-            call self%pack_differences(v_copy, partition, v_opposite_spin_packed)
-            deallocate(v_copy)
-            call self%difference_columns(v_linear=v_cols)
-            call self%pack_differences(v_cols, partition, v_same_spin_packed)
-            a_same_spin = &
-                channel_products(dm_cols, v_cols, history_rows, .true., .false.)
+            ! store the non-linear potential difference directions per channel, which
+            ! has no opposite-spin counterpart, rebased into the S-basis of their
+            ! system, which subspace-projected multisecant does not use
+            self%n_linear_dirs = size(map_comb)
+            self%n_nonlinear_dirs = size(map_comb_nl)
+            if (self%settings%qn_method /= "ms_sp") then
+                call self%pack_differences(v_cols, partition, v_packed)
+                raw = channel_split_columns(v_packed, packed_rows)
+                deallocate(v_packed)
+                call self%store_low_rank_dirs(nonlinear_potential_dirs_block, raw, &
+                                              map_comb_nl, chol_comb_nl)
+                deallocate(raw)
+            end if
             deallocate(v_cols)
 
-            ! cache the packed history-projection directions the low-rank Hessian
-            ! factors are assembled from, per channel for the density matrix and the
-            ! non-linear potential, which has no opposite-spin counterpart, and
-            ! channel-combined for the linear potential, each rebased into the S-basis
-            ! of its own system, the density matrix differences packed only here, where
-            ! they are used
-            call self%pack_differences(dm_cols, partition, dm_packed)
-            call cache_channel_split_dirs(dm_packed, packed_rows, map_comb, chol_comb, &
-                                          self%dm_dirs)
-            call cache_channel_split_dirs(dm_packed, packed_rows, map_comb_nl, &
-                                          chol_comb_nl, self%dm_dirs_nonlinear)
-            deallocate(dm_packed)
+            ! the linear potential of every channel, its own Coulomb minus
+            ! exact-exchange potential (same-spin), and the Coulomb potential of the
+            ! other channel (opposite-spin) and, for subspace-projected multisecant and
+            ! multisecant PSB, their A = S^T Y within and across the channels; the
+            ! history basis is shared by both channels, so that a potential can be
+            ! moved between them; unless subspace-projected multisecant, which does not
+            ! use them, their packed columns are stored channel-combined as the linear
+            ! potential difference directions, rebased into the S-basis of their system
+            call self%difference_columns(v_coulomb=v_cols)
+            if (self%settings%qn_method == "ms_sp" .or. &
+                self%settings%qn_method == "ms_psb") a_opposite_spin = &
+                channel_products(dm_cols, v_cols, history_rows, .false., .true.)
             if (self%settings%qn_method /= "ms_sp") then
-                call cache_combined_channel_dirs( &
-                    v_same_spin_packed, v_opposite_spin_packed, packed_rows, map_comb, &
-                    chol_comb, self%linear_potential_dirs)
-                call cache_channel_split_dirs(v_nonlinear_packed, packed_rows, &
-                                              map_comb_nl, chol_comb_nl, &
-                                              self%nonlinear_potential_dirs)
+                allocate(v_copy, mold=v_cols)
+                v_copy(history_rows(1, 1):history_rows(2, 1), :) = &
+                    v_cols(history_rows(1, 2):history_rows(2, 2), :)
+                v_copy(history_rows(1, 2):history_rows(2, 2), :) = &
+                    v_cols(history_rows(1, 1):history_rows(2, 1), :)
+                deallocate(v_cols)
+                call self%pack_differences(v_copy, partition, v_opposite_spin_packed)
+                deallocate(v_copy)
+            else
+                deallocate(v_cols)
             end if
-            deallocate(v_same_spin_packed, v_opposite_spin_packed, v_nonlinear_packed)
+            call self%difference_columns(v_linear=v_cols)
+            if (self%settings%qn_method == "ms_sp" .or. &
+                self%settings%qn_method == "ms_psb") a_same_spin = &
+                channel_products(dm_cols, v_cols, history_rows, .true., .false.)
+            if (self%settings%qn_method /= "ms_sp") then
+                call self%pack_differences(v_cols, partition, v_same_spin_packed)
+                deallocate(v_cols)
+                raw = channel_combined_columns(v_same_spin_packed, &
+                                               v_opposite_spin_packed, packed_rows)
+                deallocate(v_same_spin_packed, v_opposite_spin_packed)
+                call self%store_low_rank_dirs(linear_potential_dirs_block, raw, &
+                                              map_comb, chol_comb)
+                deallocate(raw)
+            else
+                deallocate(v_cols)
+            end if
+
+            ! store the density matrix difference directions of both systems per
+            ! channel, rebased into the S-basis of their system, the density matrix
+            ! differences packed only here, where they are used
+            call self%pack_differences(dm_cols, partition, dm_packed)
+            deallocate(dm_cols)
+            raw = channel_split_columns(dm_packed, packed_rows)
+            deallocate(dm_packed)
+            call self%store_low_rank_dirs(dm_dirs_block, raw, map_comb, chol_comb)
+            call self%store_low_rank_dirs(dm_nonlinear_dirs_block, raw, map_comb_nl, &
+                                          chol_comb_nl)
+            deallocate(raw)
 
             ! construct A = S^T Y for the linear system, congruence-transformed into
             ! its own combined orthonormalized S-basis
@@ -1128,9 +1253,10 @@ contains
                 self%a_sym = build_a_block_linear_os(a_same_spin, a_opposite_spin, &
                                                      map_comb, chol_comb)
         end if
-        deallocate(dm_cols, partition)
+        deallocate(partition)
 
-        ! assemble the low-rank (response) part of the approximate Hessian
+        ! assemble the coupling of the low-rank (response) part of the approximate
+        ! Hessian
         call self%get_low_rank_hess_factors()
 
         ! the model now reflects the whole history
@@ -1333,11 +1459,11 @@ contains
             !
             real(rp), intent(in) :: eig_expansion_dirs(:, :), eig_projection_dirs(:, :)
 
-            integer(ip) :: j, info
+            integer(ip) :: j, first, n_rows, block_rows, info
             character(len=300) :: msg
-            real(rp), allocatable :: weighted_projection(:, :), dirs_overlap(:, :), &
-                                     bracket_matrix(:, :), projected_x(:), &
-                                     bracket_rhs(:), bracket_solution(:)
+            real(rp), allocatable :: weighted_projection(:, :), expansion_rows(:, :), &
+                                     dirs_overlap(:, :), bracket_matrix(:, :), &
+                                     projected_x(:), bracket_rhs(:), bracket_solution(:)
             integer(ip), allocatable :: ipiv(:)
             external :: dgemv, dgemm, dgesv
 
@@ -1346,16 +1472,27 @@ contains
             call dgemv("T", n_param, n_dirs, 1.0_rp, eig_projection_dirs, n_param, &
                        scaled_x, 1_ip, 0.0_rp, projected_x, 1_ip)
 
-            ! dirs_overlap = P^T D^-1 E
-            allocate(weighted_projection(n_param, n_dirs))
-            do j = 1, n_param
-                weighted_projection(j, :) = eig_projection_dirs(j, :) / divisors(j)
+            ! dirs_overlap = P^T D^-1 E, accumulated over blocks of rows with as many
+            ! entries as a single direction, so that the projection directions weighted
+            ! by D^-1 are only formed block by block, while every direction is still
+            ! read once
+            block_rows = (n_param - 1) / max(n_dirs, 1_ip) + 1
+            allocate(weighted_projection(block_rows, n_dirs), &
+                     expansion_rows(block_rows, n_dirs), dirs_overlap(n_dirs, n_dirs))
+            dirs_overlap = 0.0_rp
+            do first = 1, n_param, block_rows
+                n_rows = min(block_rows, n_param - first + 1)
+                do j = 1, n_rows
+                    weighted_projection(j, :) = &
+                        eig_projection_dirs(first + j - 1, :) / divisors(first + j - 1)
+                end do
+                expansion_rows(:n_rows, :) = &
+                    eig_expansion_dirs(first:first + n_rows - 1, :)
+                call dgemm("T", "N", n_dirs, n_dirs, n_rows, 1.0_rp, &
+                           weighted_projection, block_rows, expansion_rows, &
+                           block_rows, 1.0_rp, dirs_overlap, n_dirs)
             end do
-            allocate(dirs_overlap(n_dirs, n_dirs))
-            call dgemm("T", "N", n_dirs, n_dirs, n_param, 1.0_rp, weighted_projection, &
-                       n_param, eig_expansion_dirs, n_param, 0.0_rp, dirs_overlap, &
-                       n_dirs)
-            deallocate(weighted_projection)
+            deallocate(weighted_projection, expansion_rows)
 
             ! solve (I + C * P^T D^-1 E) bracket_solution = C * projected_x
             allocate(bracket_matrix(n_dirs, n_dirs))
@@ -1438,7 +1575,7 @@ contains
     function construct_density_qn_mo(mo) result(density_qn)
         !
         ! this function returns the density QN object for the MO basis pointing to the
-        ! given MO object and to those of its quantities which are allocated
+        ! given MO object and to those of its quantities which are set
         !
         use otr_common, only: provided_roles_type
 
@@ -1458,13 +1595,13 @@ contains
 
         ! associate matrices and particle channels
         if (associated(mo%mo_coeff)) density_qn%mo_coeff => mo%mo_coeff
-        if (allocated(mo%ao_overlap)) density_qn%ao_overlap => mo%ao_overlap
+        if (associated(mo%ao_overlap)) density_qn%ao_overlap => mo%ao_overlap
         if (allocated(mo%mo_channels)) density_qn%mo_channels => mo%mo_channels
 
         ! keep the current MOs of the first particle channel, which span the MOs of
         ! every channel, as the history basis, together with their product with the AO
         ! overlap matrix, which takes density matrices and orbitals to it
-        if (associated(mo%mo_coeff) .and. allocated(mo%ao_overlap)) then
+        if (associated(mo%mo_coeff) .and. associated(mo%ao_overlap)) then
             n_ao = size(mo%mo_coeff, 1, kind=ip)
             density_qn%n_hist = size(mo%mo_coeff, 2, kind=ip)
             density_qn%history_coeff = mo%mo_coeff(:, :, 1)
@@ -1907,20 +2044,18 @@ contains
 
     end function dm_from_orbitals_density_qn_mo
 
-    subroutine cache_channel_split_dirs(packed, rows, map, chol, dirs)
+    function channel_split_columns(packed, rows) result(raw)
         !
-        ! this subroutine caches the open-shell history projections one spin channel at
-        ! a time: column i holds channel 1 of packed column i, column n_list+i holds
+        ! this function returns the open-shell packed columns one spin channel at a
+        ! time: column i holds channel 1 of packed column i, column n_list+i holds
         ! channel 2; the two are never summed, since the per-channel metric contraction
-        ! does not mix channels; the concatenated columns are then rebased into the
-        ! orthonormalized basis defined by map and chol
+        ! does not mix channels
         !
-        real(rp), intent(in) :: packed(:, :), chol(:, :)
-        integer(ip), intent(in) :: rows(:, :), map(:)
-        real(rp), intent(out), allocatable :: dirs(:, :)
+        real(rp), intent(in) :: packed(:, :)
+        integer(ip), intent(in) :: rows(:, :)
+        real(rp), allocatable :: raw(:, :)
 
         integer(ip) :: n_list
-        real(rp), allocatable :: raw(:, :)
 
         ! place every channel in its own set of columns, zeroing the other channel
         n_list = size(packed, 2, kind=ip)
@@ -1929,39 +2064,29 @@ contains
         raw(rows(1, 1):rows(2, 1), :n_list) = packed(rows(1, 1):rows(2, 1), :)
         raw(rows(1, 2):rows(2, 2), n_list + 1:) = packed(rows(1, 2):rows(2, 2), :)
 
-        ! rebase into the orthonormalized basis
-        dirs = rebase_dirs(raw, map, chol)
+    end function channel_split_columns
 
-    end subroutine cache_channel_split_dirs
-
-    subroutine cache_combined_channel_dirs(same, opp, rows, map, chol, dirs)
+    function channel_combined_columns(same, opp, rows) result(raw)
         !
-        ! this subroutine caches the open-shell history projections two channels at a
-        ! time: column i combines channel 1 of the same-spin potential with channel 2
-        ! of the opposite-spin potential, column n_list+i the mirror image; the
-        ! combined columns are then rebased into the orthonormalized basis defined by
-        ! map and chol
+        ! this function returns the open-shell packed columns two channels at a time:
+        ! column i combines channel 1 of the same-spin potential with channel 2 of the
+        ! opposite-spin potential, column n_list+i the mirror image
         !
-        real(rp), intent(in) :: same(:, :), opp(:, :), chol(:, :)
-        integer(ip), intent(in) :: rows(:, :), map(:)
-        real(rp), intent(out), allocatable :: dirs(:, :)
+        real(rp), intent(in) :: same(:, :), opp(:, :)
+        integer(ip), intent(in) :: rows(:, :)
+        real(rp), allocatable :: raw(:, :)
 
         integer(ip) :: n_list
-        real(rp), allocatable :: raw(:, :)
 
         ! combine the channels of the same-spin and opposite-spin potentials
         n_list = size(same, 2, kind=ip)
         allocate(raw(size(same, 1), 2 * n_list))
-        raw = 0.0_rp
         raw(rows(1, 1):rows(2, 1), :n_list) = same(rows(1, 1):rows(2, 1), :)
         raw(rows(1, 2):rows(2, 2), :n_list) = opp(rows(1, 2):rows(2, 2), :)
         raw(rows(1, 1):rows(2, 1), n_list + 1:) = opp(rows(1, 1):rows(2, 1), :)
         raw(rows(1, 2):rows(2, 2), n_list + 1:) = same(rows(1, 2):rows(2, 2), :)
 
-        ! rebase into the orthonormalized basis
-        dirs = rebase_dirs(raw, map, chol)
-
-    end subroutine cache_combined_channel_dirs
+    end function channel_combined_columns
 
     subroutine discard_low_rank_hess_factors(self)
         !
@@ -1981,6 +2106,107 @@ contains
 
     end subroutine discard_low_rank_hess_factors
 
+    subroutine store_low_rank_dirs(self, block, raw, map, chol, offset)
+        !
+        ! this subroutine stores a block of the directions of the low-rank part of the
+        ! approximate Hessian, packed columns rebased into the orthonormalized basis
+        ! given by map and chol, in the columns the QN method gives the block among the
+        ! expansion or projection directions, from the given offset within the block
+        ! on; the directions are allocated with the first block stored into them, for
+        ! the numbers of linear and non-linear directions of the object, and a block
+        ! the QN method does not use is not stored:
+        ! - multisecant SR1 expands in and contracts against the linear and the
+        !   non-linear potential difference directions
+        ! - subspace-projected multisecant expands in and contracts against the linear
+        !   and the non-linear density matrix difference directions
+        ! - symmetrized ARH and multisecant PSB expand in and contract against the
+        !   density matrix and the potential difference directions of the linear and
+        !   then of the non-linear system
+        ! - standard ARH expands in the potential and contracts against the density
+        !   matrix difference directions of both systems, the only method whose
+        !   projection directions are held apart
+        !
+        class(density_qn_type), intent(inout) :: self
+        integer(ip), intent(in) :: block, map(:)
+        real(rp), intent(in) :: raw(:, :), chol(:, :)
+        integer(ip), intent(in), optional :: offset
+
+        integer(ip) :: n_linear, n_nonlinear, n_dirs, first
+        logical :: projection
+
+        ! nothing to store for an empty block
+        if (size(map) == 0) return
+
+        ! numbers of linear and non-linear directions
+        n_linear = self%n_linear_dirs
+        n_nonlinear = self%n_nonlinear_dirs
+
+        ! number of expansion directions of the QN method and the column before the
+        ! block, whose directions are projection directions only for standard ARH
+        projection = .false.
+        select case (self%settings%qn_method)
+        case ("ms_sr1")
+            n_dirs = n_linear + n_nonlinear
+            select case (block)
+            case (linear_potential_dirs_block)
+                first = 0
+            case (nonlinear_potential_dirs_block)
+                first = n_linear
+            case default
+                return
+            end select
+        case ("ms_sp")
+            n_dirs = n_linear + n_nonlinear
+            select case (block)
+            case (dm_dirs_block)
+                first = 0
+            case (dm_nonlinear_dirs_block)
+                first = n_linear
+            case default
+                return
+            end select
+        case ("symm_arh", "ms_psb")
+            n_dirs = 2 * (n_linear + n_nonlinear)
+            select case (block)
+            case (dm_dirs_block)
+                first = 0
+            case (linear_potential_dirs_block)
+                first = n_linear
+            case (dm_nonlinear_dirs_block)
+                first = 2 * n_linear
+            case (nonlinear_potential_dirs_block)
+                first = 2 * n_linear + n_nonlinear
+            end select
+        case ("arh")
+            n_dirs = n_linear + n_nonlinear
+            projection = block == dm_dirs_block .or. block == dm_nonlinear_dirs_block
+            select case (block)
+            case (linear_potential_dirs_block, dm_dirs_block)
+                first = 0
+            case (nonlinear_potential_dirs_block, dm_nonlinear_dirs_block)
+                first = n_linear
+            end select
+        end select
+        if (present(offset)) first = first + offset
+
+        ! allocate the directions with the first block stored into them
+        if (.not. allocated(self%expansion_dirs)) then
+            allocate(self%expansion_dirs(self%orbitals%n_param, n_dirs))
+            if (self%settings%qn_method == "arh") &
+                allocate(self%projection_dirs(self%orbitals%n_param, n_dirs))
+        end if
+
+        ! rebase the packed columns into the columns of the block
+        if (projection) then
+            call rebase_dirs(raw, map, chol, &
+                             self%projection_dirs(:, first + 1:first + size(map)))
+        else
+            call rebase_dirs(raw, map, chol, &
+                             self%expansion_dirs(:, first + 1:first + size(map)))
+        end if
+
+    end subroutine store_low_rank_dirs
+
     subroutine get_low_rank_hess_factors(self)
         !
         ! this subroutine assembles the low-rank part of the approximate Hessian in the
@@ -1988,9 +2214,10 @@ contains
         !
         !     G_low_rank = expansion_dirs * coupling_matrix * transpose(projection_dirs)
         !
-        ! by constructing expansion_dirs, coupling_matrix, and projection_dirs, which
-        ! are held apart only where they differ from the expansion directions, for
-        ! standard ARH, and are the expansion directions otherwise
+        ! by constructing coupling_matrix for the expansion_dirs and projection_dirs
+        ! the model builders stored (store_low_rank_dirs), the latter held apart only
+        ! where they differ from the expansion directions, for standard ARH, and the
+        ! expansion directions otherwise
         !
         ! the response is defined through Frobenius inner products
         ! <history_k, delta_dm(x)> of a history matrix with the density response to the
@@ -2023,20 +2250,19 @@ contains
         ! set scaling factor for closed- and open-shell systems
         shell_scale = merge(1.0_rp, 0.5_rp, self%orbitals%n_particle == 1)
 
+        ! numbers of linear and non-linear directions
+        n_linear = self%n_linear_dirs
+        n_nonlinear = self%n_nonlinear_dirs
+
         select case (self%settings%qn_method)
         ! multisecant SR1: the linear and non-linear parts of the potential enter as
         ! independent blocks, each contracted against its own inverse rather than
         ! against a single inverse of the summed potential
         case ("ms_sr1")
-            n_linear = size(self%linear_potential_dirs, 2)
-            n_nonlinear = size(self%nonlinear_potential_dirs, 2)
             n_total = n_linear + n_nonlinear
             if (n_total == 0) return
 
-            allocate(self%expansion_dirs(self%orbitals%n_param, n_total), &
-                     self%coupling_matrix(n_total, n_total))
-            self%expansion_dirs(:, :n_linear) = self%linear_potential_dirs
-            self%expansion_dirs(:, n_linear + 1:) = self%nonlinear_potential_dirs
+            allocate(self%coupling_matrix(n_total, n_total))
             self%coupling_matrix = 0.0_rp
             self%coupling_matrix(:n_linear, :n_linear) = 8.0_rp * shell_scale * &
                                                          self%a_inv
@@ -2046,15 +2272,10 @@ contains
         ! subspace-projected multisecant: the response both expands in and contracts
         ! against the density difference history alone
         case ("ms_sp")
-            n_linear = size(self%dm_dirs, 2)
-            n_nonlinear = size(self%dm_dirs_nonlinear, 2)
             n_total = n_linear + n_nonlinear
             if (n_total == 0) return
 
-            allocate(self%expansion_dirs(self%orbitals%n_param, n_total), &
-                     self%coupling_matrix(n_total, n_total))
-            self%expansion_dirs(:, :n_linear) = self%dm_dirs
-            self%expansion_dirs(:, n_linear + 1:) = self%dm_dirs_nonlinear
+            allocate(self%coupling_matrix(n_total, n_total))
             self%coupling_matrix = 0.0_rp
             self%coupling_matrix(:n_linear, :n_linear) = 8.0_rp * shell_scale * &
                                                          self%a_sym
@@ -2065,20 +2286,10 @@ contains
         ! both directions, so the coupling matrix is purely off-diagonal; also
         ! introduces an additional factor of 1/2
         case ("symm_arh")
-            n_linear = size(self%dm_dirs, 2)
-            n_nonlinear = size(self%dm_dirs_nonlinear, 2)
             n_total = 2 * (n_linear + n_nonlinear)
             if (n_total == 0) return
 
-            allocate(self%expansion_dirs(self%orbitals%n_param, n_total), &
-                     self%coupling_matrix(n_total, n_total))
-            self%expansion_dirs(:, :n_linear) = self%dm_dirs
-            self%expansion_dirs(:, n_linear + 1:2 * n_linear) = &
-                self%linear_potential_dirs
-            self%expansion_dirs(:, 2 * n_linear + 1:2 * n_linear + n_nonlinear) = &
-                self%dm_dirs_nonlinear
-            self%expansion_dirs(:, 2 * n_linear + n_nonlinear + 1:) = &
-                self%nonlinear_potential_dirs
+            allocate(self%coupling_matrix(n_total, n_total))
             ! the metric scaling collapses in the orthonormalized S-basis
             self%coupling_matrix = 0.0_rp
             do i = 1, n_linear
@@ -2095,20 +2306,10 @@ contains
         ! multisecant PSB: the symmetrized ARH coupling with an additional
         ! density-density block subtracting the doubly counted curvature
         case ("ms_psb")
-            n_linear = size(self%dm_dirs, 2)
-            n_nonlinear = size(self%dm_dirs_nonlinear, 2)
             n_total = 2 * (n_linear + n_nonlinear)
             if (n_total == 0) return
 
-            allocate(self%expansion_dirs(self%orbitals%n_param, n_total), &
-                     self%coupling_matrix(n_total, n_total))
-            self%expansion_dirs(:, :n_linear) = self%dm_dirs
-            self%expansion_dirs(:, n_linear + 1:2 * n_linear) = &
-                self%linear_potential_dirs
-            self%expansion_dirs(:, 2 * n_linear + 1:2 * n_linear + n_nonlinear) = &
-                self%dm_dirs_nonlinear
-            self%expansion_dirs(:, 2 * n_linear + n_nonlinear + 1:) = &
-                self%nonlinear_potential_dirs
+            allocate(self%coupling_matrix(n_total, n_total))
             self%coupling_matrix = 0.0_rp
             self%coupling_matrix(:n_linear, :n_linear) = -8.0_rp * shell_scale * &
                                                          self%a_sym
@@ -2132,18 +2333,10 @@ contains
         ! contracting against the density difference history, so unlike every other
         ! method the two sets of directions differ
         case ("arh")
-            n_linear = size(self%dm_dirs, 2)
-            n_nonlinear = size(self%dm_dirs_nonlinear, 2)
             n_total = n_linear + n_nonlinear
             if (n_total == 0) return
 
-            allocate(self%expansion_dirs(self%orbitals%n_param, n_total), &
-                     self%projection_dirs(self%orbitals%n_param, n_total), &
-                     self%coupling_matrix(n_total, n_total))
-            self%expansion_dirs(:, :n_linear) = self%linear_potential_dirs
-            self%expansion_dirs(:, n_linear + 1:) = self%nonlinear_potential_dirs
-            self%projection_dirs(:, :n_linear) = self%dm_dirs
-            self%projection_dirs(:, n_linear + 1:) = self%dm_dirs_nonlinear
+            allocate(self%coupling_matrix(n_total, n_total))
             self%coupling_matrix = 0.0_rp
             ! the metric scaling collapses in the orthonormalized S-basis
             do i = 1, n_total
@@ -2367,16 +2560,14 @@ contains
 
     end function history_window
 
-    function history_step_mask(dm_cols, v_cols, max_step) result(keep)
+    function history_step_mask(dm_cols, max_step) result(keep)
         !
         ! this function returns, for every history column, whether the non-linear
         ! multisecant system may use it: the non-linear response is a secant whose
         ! error grows with the step length, so only the columns within the given step
-        ! length are used, and none if the non-linear responses vanish, as for
-        ! Hartree-Fock, so that the system is omitted like the exact-exchange term of a
-        ! functional without exact exchange
+        ! length are used
         !
-        real(rp), intent(in) :: dm_cols(:, :), v_cols(:, :), max_step
+        real(rp), intent(in) :: dm_cols(:, :), max_step
         logical, allocatable :: keep(:)
 
         integer(ip) :: n_list, i
@@ -2384,10 +2575,6 @@ contains
 
         n_list = size(dm_cols, 2, kind=ip)
         allocate(keep(n_list))
-        if (all(v_cols == 0.0_rp)) then
-            keep = .false.
-            return
-        end if
         do i = 1, n_list
             keep(i) = dnrm2(size(dm_cols, 1, kind=ip), dm_cols(:, i), 1_ip) <= max_step
         end do
@@ -2486,9 +2673,9 @@ contains
 
     end subroutine factorize_history
 
-    function rebase_dirs(dirs, map, chol) result(rebased)
+    subroutine rebase_dirs(dirs, map, chol, rebased)
         !
-        ! this function re-expresses a set of packed history-direction columns in the
+        ! this subroutine re-expresses a set of packed history-direction columns in the
         ! orthonormalized basis by selecting and reordering the accepted columns via
         ! map, then applying a single triangular solve by the Cholesky factor,
         ! equivalent to right-multiplying by the inverse of the (implicit)
@@ -2496,14 +2683,13 @@ contains
         !
         real(rp), intent(in) :: dirs(:, :), chol(:, :)
         integer(ip), intent(in) :: map(:)
-        real(rp), allocatable :: rebased(:, :)
+        real(rp), intent(out) :: rebased(:, :)
 
         integer(ip) :: n_param, n_accepted, j
         external :: dtrsm
 
         n_param = size(dirs, 1)
         n_accepted = size(map)
-        allocate(rebased(n_param, n_accepted))
         do j = 1, n_accepted
             rebased(:, j) = dirs(:, map(j))
         end do
@@ -2511,7 +2697,7 @@ contains
         if (n_accepted > 0) call dtrsm("R", "U", "N", "N", n_param, n_accepted, &
                                        1.0_rp, chol, n_accepted, rebased, n_param)
 
-    end function rebase_dirs
+    end subroutine rebase_dirs
 
     function congruence_transform(a, map, chol) result(a_tilde)
         !
@@ -2632,105 +2818,35 @@ contains
 
     end subroutine get_ms_a_inv
 
-    subroutine get_ms_a_inv_jk_cs(a_coulomb, a_exchange, no_exchange, &
-                                  v_coulomb_packed, v_exchange_packed, map, chol, &
-                                  a_inv, dirs, settings, error)
+    subroutine get_ms_jk_inv(a_coulomb, a_exchange, no_exchange, map, chol, a_inv, &
+                             settings, error)
         !
-        ! this subroutine computes the closed-shell multisecant SR1 term of the linear
-        ! potential as the difference Y_J A_J^+ Y_J^T - Y_K A_K^+ Y_K^T of a Coulomb
-        ! and an exact-exchange term from their A = S^T Y, instead of a single term of
-        ! the indefinite linear kernel, without the exact-exchange term if there is no
-        ! exact exchange; returns the coupling and the matching packed potential
-        ! difference directions rebased into the orthonormalized S-basis
+        ! this subroutine returns the coupling of the multisecant SR1 term of the
+        ! linear potential, diag(A_J^+, -A_K^+) for the Coulomb and exact-exchange
+        ! potential difference directions [Y_J, Y_K] rebased into the orthonormalized
+        ! S-basis, or A_J^+ for Y_J alone without exact exchange, where A_J = S^T Y_J
+        ! and A_K = S^T Y_K
         !
-        real(rp), intent(in) :: a_coulomb(:, :), a_exchange(:, :), &
-                                v_coulomb_packed(:, :), v_exchange_packed(:, :), &
-                                chol(:, :)
-        logical, intent(in) :: no_exchange
-        integer(ip), intent(in) :: map(:)
-        real(rp), intent(out), allocatable :: a_inv(:, :), dirs(:, :)
-        type(density_qn_settings_type), intent(in) :: settings
-        integer(ip), intent(out) :: error
-
-        ! pseudoinverses and directions of both terms
-        call get_ms_jk_inv(a_coulomb, a_exchange, rebase_dirs( &
-            v_coulomb_packed, map, chol), rebase_dirs(v_exchange_packed, map, chol), &
-                           no_exchange, map, chol, a_inv, dirs, settings, error)
-
-    end subroutine get_ms_a_inv_jk_cs
-
-    subroutine get_ms_a_inv_jk_os(a_coulomb, a_exchange, no_exchange, &
-                                  v_coulomb_alpha_packed, v_coulomb_beta_packed, &
-                                  v_exchange_packed, packed_rows, map, chol, a_inv, &
-                                  dirs, settings, error)
+        ! the term is the difference of a Coulomb and an exact-exchange term rather
+        ! than a single term of the linear kernel: both kernels are positive
+        ! semidefinite, so that each term lies between zero and its kernel and a small
+        ! eigenvalue of its A only comes with a small response, which the indefinite
+        ! linear kernel cannot guarantee
         !
-        ! this subroutine computes the open-shell multisecant SR1 term of the linear
-        ! potential as the difference of a Coulomb and an exact-exchange term on the
-        ! spin-separated density difference directions, those of every channel with the
-        ! other channel set to zero, whose per-channel factorizations map and chol
-        ! combine, from their A = S^T Y over both channels (channel_products), without
-        ! the exact-exchange term if there is no exact exchange; the Coulomb potential
-        ! of the alpha and beta density differences acts on both channels, which
-        ! couples the directions of the two channels, the exact-exchange potential acts
-        ! on the channel of its density difference only; returns the coupling and the
-        ! matching packed potential difference directions rebased into the
-        ! orthonormalized S-basis
-        !
-        real(rp), intent(in) :: &
-            a_coulomb(:, :), a_exchange(:, :), v_coulomb_alpha_packed(:, :), &
-            v_coulomb_beta_packed(:, :), v_exchange_packed(:, :), chol(:, :)
-        logical, intent(in) :: no_exchange
-        integer(ip), intent(in) :: packed_rows(:, :), map(:)
-        real(rp), intent(out), allocatable :: a_inv(:, :), dirs(:, :)
-        type(density_qn_settings_type), intent(in) :: settings
-        integer(ip), intent(out) :: error
-
-        integer(ip) :: n_dm
-        real(rp), allocatable :: raw(:, :), dirs_exchange(:, :)
-
-        ! number of history entries
-        n_dm = size(v_coulomb_alpha_packed, 2, kind=ip)
-
-        ! the Coulomb responses of the alpha and the beta directions fill both
-        ! channels, the exact-exchange responses stay in their own channel
-        allocate(raw(size(v_coulomb_alpha_packed, 1), 2 * n_dm))
-        raw(:, :n_dm) = v_coulomb_alpha_packed
-        raw(:, n_dm + 1:) = v_coulomb_beta_packed
-        call cache_channel_split_dirs(v_exchange_packed, packed_rows, map, chol, &
-                                      dirs_exchange)
-
-        ! pseudoinverses and directions of both terms
-        call get_ms_jk_inv(a_coulomb, a_exchange, rebase_dirs(raw, map, chol), &
-                           dirs_exchange, no_exchange, map, chol, a_inv, dirs, &
-                           settings, error)
-
-    end subroutine get_ms_a_inv_jk_os
-
-    subroutine get_ms_jk_inv(a_coulomb, a_exchange, dirs_coulomb, dirs_exchange, &
-                             no_exchange, map, chol, a_inv, dirs, settings, error)
-        !
-        ! this subroutine returns the coupling and directions of the multisecant SR1
-        ! term of the linear potential as the difference of a Coulomb and an
-        ! exact-exchange term: both kernels are positive semidefinite, so that each
-        ! term lies between zero and its kernel and a small eigenvalue of its A only
-        ! comes with a small response, which a single term of the indefinite linear
-        ! kernel cannot guarantee; both A are congruence-transformed into the
-        ! orthonormalized S-basis and inverted on their eigenvalues above a noise floor
-        ! relative to the larger of both spectra, so that an exact-exchange A of
-        ! rounding noise is never inverted; the coupling is diag(A_J^+, -A_K^+) for the
-        ! directions [Y_J, Y_K], or A_J^+ for Y_J alone without exact exchange
+        ! both A are congruence-transformed into the orthonormalized S-basis and
+        ! inverted on their eigenvalues above a noise floor relative to the larger of
+        ! both spectra, so that an exact-exchange A of rounding noise is never inverted
         !
         use opentrustregion_core, only: symm_mat_diag
 
-        real(rp), intent(in) :: a_coulomb(:, :), a_exchange(:, :), dirs_coulomb(:, :), &
-                                dirs_exchange(:, :), chol(:, :)
+        real(rp), intent(in) :: a_coulomb(:, :), a_exchange(:, :), chol(:, :)
         logical, intent(in) :: no_exchange
         integer(ip), intent(in) :: map(:)
-        real(rp), intent(out), allocatable :: a_inv(:, :), dirs(:, :)
+        real(rp), intent(out), allocatable :: a_inv(:, :)
         type(density_qn_settings_type), intent(in) :: settings
         integer(ip), intent(out) :: error
 
-        integer(ip) :: n_accepted, n_param, i
+        integer(ip) :: n_accepted, i
         real(rp) :: eig_val_thresh
         real(rp), allocatable :: a_tilde_coulomb(:, :), a_tilde_exchange(:, :), &
                                  eig_vals_coulomb(:), eig_vals_exchange(:), &
@@ -2742,9 +2858,8 @@ contains
 
         ! handle empty history
         n_accepted = size(map)
-        n_param = size(dirs_coulomb, 1, kind=ip)
         if (n_accepted == 0) then
-            allocate(a_inv(0, 0), dirs(n_param, 0))
+            allocate(a_inv(0, 0))
             return
         end if
 
@@ -2780,21 +2895,17 @@ contains
                 eig_vals_inv_exchange(i) = 1.0_rp / eig_vals_exchange(i)
         end do
 
-        ! assemble the coupling and the directions, without the exact-exchange term if
-        ! there is no exact exchange
+        ! assemble the coupling, without the exact-exchange term if there is no exact
+        ! exchange
         if (no_exchange) then
             a_inv = spectral_to_dense(eig_vecs_coulomb, eig_vals_inv_coulomb)
-            dirs = dirs_coulomb
         else
-            allocate(a_inv(2 * n_accepted, 2 * n_accepted), &
-                     dirs(n_param, 2 * n_accepted))
+            allocate(a_inv(2 * n_accepted, 2 * n_accepted))
             a_inv = 0.0_rp
             a_inv(:n_accepted, :n_accepted) = &
                 spectral_to_dense(eig_vecs_coulomb, eig_vals_inv_coulomb)
             a_inv(n_accepted + 1:, n_accepted + 1:) = &
                 -spectral_to_dense(eig_vecs_exchange, eig_vals_inv_exchange)
-            dirs(:, :n_accepted) = dirs_coulomb
-            dirs(:, n_accepted + 1:) = dirs_exchange
         end if
 
     end subroutine get_ms_jk_inv
@@ -2955,6 +3066,29 @@ contains
         end do
 
     end subroutine difference_columns
+
+    subroutine vanishing_potentials(self, no_exchange, no_nonlinear)
+        !
+        ! this subroutine returns whether the exact-exchange and the non-linear
+        ! potential vanish at the current point and at every history entry, as they do
+        ! for a functional without exact exchange and for Hartree-Fock, from the
+        ! triangles the object holds, so that a model build knows the numbers of its
+        ! directions before it forms the difference columns of any potential
+        !
+        class(density_qn_type), intent(in) :: self
+        logical, intent(out) :: no_exchange, no_nonlinear
+
+        integer(ip) :: i
+
+        ! the potentials of the current point and of every history entry
+        no_exchange = all(self%v_exchange == 0.0_rp)
+        no_nonlinear = all(self%v_nonlinear == 0.0_rp)
+        do i = 1, size(self%history, kind=ip)
+            no_exchange = no_exchange .and. all(self%history(i)%v_exchange == 0.0_rp)
+            no_nonlinear = no_nonlinear .and. all(self%history(i)%v_nonlinear == 0.0_rp)
+        end do
+
+    end subroutine vanishing_potentials
 
     function history_channel_rows(self) result(rows)
         !

@@ -43,9 +43,8 @@ contains
         !
         ! this function tests the C wrapper for the rotation QN factory
         !
-        use opentrustregion_core, only: default_solver_settings, verbosity_error
-        use c_interface, only: solver_settings_type_c, solver_state_type_c, &
-                               assignment(=)
+        use opentrustregion_core, only: verbosity_error
+        use c_interface, only: solver_settings_type_c, solver_state_type_c
         use otr_common_c_interface, only: extension_holder_type
         use otr_rotation_qn, only: &
             standard_rotation_qn_factory => rotation_qn_factory, error_rotation_qn
@@ -57,8 +56,8 @@ contains
             mock_rotation_qn_factory_defaults, &
             test_passed_mock_rotation_qn_factory => test_passed
         use otr_rotation_qn_test_reference, only: get_reference_rotation_qn_values
-        use otr_common_c_interface_unit_tests, only: check_c_factory_wiring, &
-                                                     mock_obj_func_grad
+        use otr_common_c_interface_unit_tests, only: &
+            check_c_factory_wiring, mock_obj_func_grad, setup_unwired_solver_settings_c
         use c_interface_unit_tests, only: mock_update_orbs, mock_obj_func, &
                                           mock_logger, mock_hess_x, mock_precond
         use test_reference, only: arm_host_context_c, host_context, host_context_reached
@@ -98,7 +97,7 @@ contains
         ! of the solver settings, which the orbital update and objective function
         ! receive
         call arm_host_context_c(settings%context)
-        solver_settings_c = default_solver_settings
+        call setup_unwired_solver_settings_c(solver_settings_c)
         solver_settings_c%context = c_loc(host_context)
 
         ! call rotation QN factory C wrapper
@@ -209,7 +208,7 @@ contains
         ! which the factory is handed the default settings and the bundle keeps no
         ! callback function of the settings and no host context
         do i_case = 1, size(default_cases)
-            solver_settings_c = default_solver_settings
+            call setup_unwired_solver_settings_c(solver_settings_c)
             mock_rotation_qn_factory_defaults = .true.
             test_passed_mock_rotation_qn_factory = .false.
             if (i_case == 1) then
@@ -263,7 +262,7 @@ contains
         settings%verbose = int(verbosity_error, kind=c_ip)
         do i_case = 1, size(missing_input_names)
             call arm_host_context_c(settings%context)
-            solver_settings_c = default_solver_settings
+            call setup_unwired_solver_settings_c(solver_settings_c)
             update_orbs_rotation_qn_c_funptr = c_funloc(mock_update_orbs)
             obj_func_rotation_qn_c_funptr = c_funloc(mock_obj_func)
             extension_c = c_loc(state_c)
@@ -297,7 +296,7 @@ contains
         ! checks, with the armed host context, which has to be returned without
         ! functions, an extension or writing back the solver settings
         call arm_host_context_c(settings%context)
-        solver_settings_c = default_solver_settings
+        call setup_unwired_solver_settings_c(solver_settings_c)
         solver_settings_c%context = c_loc(host_context)
         update_orbs_rotation_qn_c_funptr = c_funloc(mock_update_orbs)
         obj_func_rotation_qn_c_funptr = c_funloc(mock_obj_func)
