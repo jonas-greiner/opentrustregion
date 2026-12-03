@@ -24,7 +24,9 @@ module otr_common_c_interface
     implicit none
 
     ! C-interoperable interfaces for the density matrix evaluating functions and the
-    ! response functions they return, which the orbital bases share
+    ! response functions they return, which the orbital bases share; the response C
+    ! function is intent(inout), since the wrappers pass it as a null pointer, which a
+    ! C function that provides none leaves
     abstract interface
         function evaluate_dm_c_type(dm_ao_c, energy_c, fock_c, get_response_c_funptr, &
                                     context_c) result(error_c) bind(C)
@@ -33,7 +35,7 @@ module otr_common_c_interface
             real(c_rp), intent(in), target :: dm_ao_c(*)
             real(c_rp), intent(out) :: energy_c
             real(c_rp), intent(out), optional :: fock_c(*)
-            type(c_funptr), intent(out), optional :: get_response_c_funptr
+            type(c_funptr), intent(inout), optional :: get_response_c_funptr
             type(c_ptr), intent(in), value :: context_c
             integer(c_ip) :: error_c
         end function evaluate_dm_c_type
@@ -129,8 +131,6 @@ module otr_common_c_interface
         conv_check_c_wrapper
     procedure(hess_x_c_type), pointer :: stability_hess_x_c_wrapper_ptr => &
         stability_hess_x_c_wrapper
-    procedure(hess_x_c_type), pointer :: approx_hess_x_c_wrapper_ptr => &
-        approx_hess_x_c_wrapper
     procedure(logger_c_type), pointer :: logger_c_wrapper_ptr => logger_c_wrapper
     procedure(evaluate_dm_cs_type), pointer :: evaluate_dm_cs_f_wrapper_ptr => &
         evaluate_dm_cs_f_wrapper
@@ -237,7 +237,6 @@ contains
                           c_associated(nested_c%project) .or. &
                           c_associated(nested_c%logger) .or. &
                           c_associated(nested_c%get_extra_trial_vectors) .or. &
-                          c_associated(nested_c%approx_hess_x) .or. &
                           c_associated(nested_c%conv_check))
         end associate
         if (.not. nested_own) &
@@ -398,8 +397,6 @@ contains
                 if (associated(nested%get_extra_trial_vectors)) &
                     nested_c%get_extra_trial_vectors = &
                     c_funloc(get_extra_trial_vectors_c_wrapper)
-                if (associated(nested%approx_hess_x)) &
-                    nested_c%approx_hess_x = c_funloc(approx_hess_x_c_wrapper)
                 if (associated(nested%conv_check)) &
                     nested_c%conv_check = c_funloc(conv_check_c_wrapper)
                 if (associated(nested%logger)) &
@@ -857,37 +854,6 @@ contains
 
     end function stability_hess_x_c_wrapper
 
-    recursive function approx_hess_x_c_wrapper(x_c, hess_x_c, context_c) &
-        result(error_c) bind(C)
-        !
-        ! this function forwards the approximate Hessian linear transformation for C
-        ! hosts straight to the host's C function in the bundle of the level of a
-        ! holder at the address it receives as context, with the host context of the
-        ! level
-        !
-        real(c_rp), intent(in), target :: x_c(*)
-        real(c_rp), intent(out), target :: hess_x_c(*)
-        type(c_ptr), intent(in), value :: context_c
-        integer(c_ip) :: error_c
-
-        type(holder_level_type), pointer :: held
-        procedure(hess_x_c_type), pointer :: host_approx_hess_x
-
-        ! find the level of the holder, without which there is nothing to call
-        held => holder_level(context_c)
-        if (.not. associated(held)) then
-            error_c = 1
-            return
-        end if
-
-        ! call the host's C function with the host context of the level, through a
-        ! local procedure pointer, since gfortran rejects assumed-size arrays as
-        ! arguments of a procedure pointer component
-        host_approx_hess_x => held%callbacks%approx_hess_x
-        error_c = host_approx_hess_x(x_c, hess_x_c, held%callbacks%host_context)
-
-    end function approx_hess_x_c_wrapper
-
     recursive subroutine logger_c_wrapper(message_c, context_c) bind(C)
         !
         ! this subroutine forwards the logging function for C hosts straight to the
@@ -936,7 +902,8 @@ contains
             call evaluate_dm_os_f_wrapper(dm_3d, energy, fock_3d, get_response_funptr, &
                                           error, context)
             get_response_cs_funptr => null()
-            if (error == 0) get_response_cs_funptr => get_response_cs_f_wrapper
+            if (associated(get_response_funptr)) &
+                get_response_cs_funptr => get_response_cs_f_wrapper
         else
             call evaluate_dm_os_f_wrapper(dm_3d, energy, fock_3d, error=error, &
                                           context=context)
@@ -966,17 +933,15 @@ contains
         ! the bundle holds the C function
         energy = 0.0_rp
         error = 1
+        get_response_c_funptr = c_null_funptr
         if (present(get_response_funptr)) get_response_funptr => null()
         if (.not. associated(context)) return
         select type (callbacks => context)
         type is (orbital_c_callbacks_type)
-            ! call density matrix evaluating C function and keep the response C
-            ! function it returns in the bundle
+            ! call density matrix evaluating C function
             if (present(get_response_funptr)) then
                 error_c = callbacks%evaluate_dm( &
                     dm, energy, fock, get_response_c_funptr, callbacks%host_context)
-                if (error_c == 0) call c_f_procpointer(cptr=get_response_c_funptr, &
-                                                       fptr=callbacks%get_response)
             else
                 error_c = callbacks%evaluate_dm(dm, energy, fock, &
                                                 context_c=callbacks%host_context)
@@ -984,12 +949,17 @@ contains
 
             ! convert error code to Fortran kind
             error = int(error_c, kind=ip)
-        end select
 
-        ! associate the Fortran procedure pointer with the wrapper of the response
-        ! function
-        if (present(get_response_funptr) .and. error == 0) &
-            get_response_funptr => get_response_os_f_wrapper
+            ! keep the response C function in the bundle and associate the Fortran
+            ! procedure pointer with its wrapper if the C function succeeded and
+            ! provided one, otherwise leave it disassociated so that the caller reports
+            ! the missing one
+            if (error == 0 .and. c_associated(get_response_c_funptr)) then
+                call c_f_procpointer(cptr=get_response_c_funptr, &
+                                     fptr=callbacks%get_response)
+                get_response_funptr => get_response_os_f_wrapper
+            end if
+        end select
 
     end subroutine evaluate_dm_os_f_wrapper
 

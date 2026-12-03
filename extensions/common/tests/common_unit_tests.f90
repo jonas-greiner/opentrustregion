@@ -235,24 +235,6 @@ contains
 
     end subroutine mock_host_stability_hess_x
 
-    subroutine mock_host_approx_hess_x(x, hess_x, error, context)
-        !
-        ! this subroutine is a mock host approximate Hessian linear transformation,
-        ! which behaves like the Hessian linear transformation but is a different
-        ! function
-        !
-        use otr_common_mock, only: mock_hess_x, host_called
-
-        real(rp), intent(in), target :: x(:)
-        real(rp), intent(out), target :: hess_x(:)
-        integer(ip), intent(out) :: error
-        class(*), intent(in), pointer :: context
-
-        call mock_hess_x(x, hess_x, error, context)
-        host_called = "approx_hess_x"
-
-    end subroutine mock_host_approx_hess_x
-
     subroutine mock_host_logger(message, context)
         !
         ! this subroutine is a mock host logging function of the solver, which appends
@@ -664,6 +646,56 @@ contains
 
     end subroutine mock_evaluate_dm_os
 
+    subroutine mock_evaluate_dm_no_response_cs(dm, energy, fock, get_response_funptr, &
+                                               error, context)
+        !
+        ! this subroutine is a mock density matrix evaluating function for the
+        ! closed-shell case which returns the energy and a Fock matrix but a requested
+        ! response function disassociated, as the wrapper of a C or Python host that
+        ! provides none does
+        !
+        use otr_common, only: get_response_cs_type
+
+        real(rp), intent(in), target, contiguous :: dm(:, :)
+        real(rp), intent(out) :: energy
+        real(rp), intent(out), optional, target, contiguous :: fock(:, :)
+        procedure(get_response_cs_type), intent(out), optional, pointer :: &
+            get_response_funptr
+        integer(ip), intent(out) :: error
+        class(*), intent(in), pointer :: context
+
+        error = 0
+        energy = sum(dm)
+        if (present(fock)) fock = mock_factor(mock_fock_factor) * dm
+        if (present(get_response_funptr)) get_response_funptr => null()
+
+    end subroutine mock_evaluate_dm_no_response_cs
+
+    subroutine mock_evaluate_dm_no_response_os(dm, energy, fock, get_response_funptr, &
+                                               error, context)
+        !
+        ! this subroutine is a mock density matrix evaluating function for the
+        ! open-shell case which returns the energy and a Fock matrix but a requested
+        ! response function disassociated, as the wrapper of a C or Python host that
+        ! provides none does
+        !
+        use otr_common, only: get_response_os_type
+
+        real(rp), intent(in), target :: dm(:, :, :)
+        real(rp), intent(out) :: energy
+        real(rp), intent(out), optional, target :: fock(:, :, :)
+        procedure(get_response_os_type), intent(out), optional, pointer :: &
+            get_response_funptr
+        integer(ip), intent(out) :: error
+        class(*), intent(in), pointer :: context
+
+        error = 0
+        energy = sum(dm)
+        if (present(fock)) fock = mock_factor(mock_fock_factor) * dm
+        if (present(get_response_funptr)) get_response_funptr => null()
+
+    end subroutine mock_evaluate_dm_no_response_os
+
     subroutine mock_basis_update_orbs(self, kappa, func, grad, h_diag, hess_x_funptr, &
                                       error, context)
         !
@@ -886,7 +918,6 @@ contains
             host%get_extra_trial_vectors => mock_get_extra_trial_vectors
             host%conv_check => mock_host_conv_check
             host%stability_hess_x => mock_host_stability_hess_x
-            host%approx_hess_x => mock_host_approx_hess_x
             host%logger => mock_host_logger
         end associate
         associate (host => extension%stability_level%host)
@@ -900,7 +931,6 @@ contains
             host%get_extra_trial_vectors => mock_host_stability_get_extra_trial_vectors
             host%conv_check => mock_host_stability_conv_check
             host%stability_hess_x => mock_host_stability_hess_x
-            host%approx_hess_x => mock_host_approx_hess_x
             host%logger => mock_host_stability_logger
         end associate
 
@@ -1330,6 +1360,26 @@ contains
         end if
         context%nan_output = 0
 
+        ! let the function return no response function although one was requested,
+        ! leaving the pointer associated with the response function of an earlier call,
+        ! which has to be reported with the origin of the object and an error message
+        evaluate_dm_cs => mock_evaluate_dm_no_response_cs
+        evaluate_dm_os => mock_evaluate_dm_no_response_os
+        get_response_cs => mock_get_response_cs
+        get_response_os => mock_get_response_os
+        context%log_message = ""
+        call evaluate()
+        if (error /= error_origin + 1) then
+            write(stderr, *) "test_"//test_name//" failed: Missing response "// &
+                "function not reported with the origin of the object"//suffix
+            test_passed = .false.
+        end if
+        if (len_trim(context%log_message) == 0) then
+            write(stderr, *) "test_"//test_name//" failed: No error message "// &
+                "printed for a missing response function"//suffix
+            test_passed = .false.
+        end if
+
     contains
 
         subroutine evaluate()
@@ -1461,8 +1511,8 @@ contains
                               provided_roles_type, precond_callback, &
                               precond_pd_callback, project_callback, &
                               get_extra_trial_vectors_callback, conv_check_callback, &
-                              stability_hess_x_callback, approx_hess_x_callback, &
-                              logger_callback, update_orbs_callback, obj_func_callback
+                              stability_hess_x_callback, logger_callback, &
+                              update_orbs_callback, obj_func_callback
         use otr_common_test_reference, only: same_callbacks
         use otr_common_mock, only: mock_update_orbs, mock_obj_func, mock_precond, &
                                    mock_precond_pd, mock_get_extra_trial_vectors
@@ -1485,10 +1535,9 @@ contains
              "update", "settings another extension wired and the host's energy", &
              "settings no extension wired and a returned update", &
              "settings no extension wired and a returned energy"]
-        character(len=41), parameter :: nested_fields(7) = &
-            [character(len=41) :: "context", "preconditioner", "projection", &
-             "logging function", "extra trial vector function", &
-             "approximate Hessian linear transformation", "convergence check"]
+        character(len=27), parameter :: nested_fields(6) = &
+            [character(len=27) :: "context", "preconditioner", "projection", &
+             "logging function", "extra trial vector function", "convergence check"]
 
         ! assume tests pass
         test_wire_solver_settings_extension = .true.
@@ -1510,10 +1559,9 @@ contains
 
         ! wire solver settings with every callback function of the solver whose nested
         ! settings provide a context, a preconditioner, an extra trial vector function
-        ! and a convergence check but no projection, logging function or approximate
-        ! Hessian linear transformation of their own, which have to be inherited from
-        ! the solver or left unset, and solver settings whose nested settings provide
-        ! nothing of their own and have to be left untouched
+        ! and a convergence check but no projection or logging function of their own,
+        ! which have to be inherited from the solver, and solver settings whose nested
+        ! settings provide nothing of their own and have to be left untouched
         do i_case = 1, size(case_names)
             call setup_host_solver_settings()
             if (i_case == 1) then
@@ -1676,9 +1724,6 @@ contains
                         mock_host_stability_get_extra_trial_vectors
                     expected_stability_settings%get_extra_trial_vectors => &
                         get_extra_trial_vectors_callback
-                case ("approximate Hessian linear transformation")
-                    nested%approx_hess_x => mock_host_approx_hess_x
-                    expected_stability_settings%approx_hess_x => approx_hess_x_callback
                 case ("convergence check")
                     nested%conv_check => mock_host_stability_conv_check
                     expected_stability_settings%conv_check => conv_check_callback
@@ -2879,68 +2924,6 @@ contains
 
     end function test_stability_hess_x_callback
 
-    logical(c_bool) function test_approx_hess_x_callback() bind(C)
-        !
-        ! this function tests the approximate Hessian linear transformation, which
-        ! forwards to the host's one saved in the level of an extension object it
-        ! receives as context
-        !
-        use opentrustregion_unit_tests, only: test_context_type
-        use otr_common, only: approx_hess_x_callback
-        use test_reference, only: n_param
-
-        type(mock_extension_type), target :: extension
-        type(test_context_type), target :: contexts(2)
-        class(*), pointer :: context
-        real(rp) :: x(n_param), hess_x(n_param)
-        integer(ip) :: error, i_level
-        character(len=*), parameter :: host_callbacks(2) = &
-            [character(len=13) :: "approx_hess_x", "approx_hess_x"]
-
-        ! assume tests pass
-        test_approx_hess_x_callback = .true.
-
-        ! set up a vector
-        call random_number(x)
-
-        ! call the approximate Hessian linear transformation with the levels of the
-        ! solver and of the stability check as context and determine if it forwards to
-        ! the host's one of the level with its host context and returns its results and
-        ! error
-        do i_level = 1, 2
-            call setup_mock_extension(extension, contexts(1), contexts(2))
-            contexts(i_level)%mock_error = 3
-            context => level_context(extension, i_level)
-            call approx_hess_x_callback(x, hess_x, error, context)
-            if (error /= 3) then
-                write(stderr, *) "test_approx_hess_x_callback failed: Error of the "// &
-                    "host's callback function not passed on for the "// &
-                    trim(level_names(i_level))//"."
-                test_approx_hess_x_callback = .false.
-            end if
-            if (.not. all(is_close(hess_x, 4.0_rp * x))) then
-                write(stderr, *) "test_approx_hess_x_callback failed: Result of "// &
-                    "the host's callback function not returned for the "// &
-                    trim(level_names(i_level))//"."
-                test_approx_hess_x_callback = .false.
-            end if
-            if (.not. check_forwarded("approx_hess_x_callback", i_level, &
-                                      trim(host_callbacks(i_level)), contexts)) &
-                test_approx_hess_x_callback = .false.
-        end do
-
-        ! call the approximate Hessian linear transformation without a level, which has
-        ! to produce an error
-        context => null()
-        call approx_hess_x_callback(x, hess_x, error, context)
-        if (error /= 1) then
-            write(stderr, *) "test_approx_hess_x_callback failed: No error "// &
-                "produced without a level."
-            test_approx_hess_x_callback = .false.
-        end if
-
-    end function test_approx_hess_x_callback
-
     logical(c_bool) function test_logger_callback() bind(C)
         !
         ! this function tests the logging function, which forwards to the host's one
@@ -3760,12 +3743,13 @@ contains
     logical(c_bool) function test_compute_sqrt_and_inv_sqrt() bind(C)
         !
         ! this function tests the subroutine which calculates the square root and
-        ! inverse square root of a matrix
+        ! inverse square root of a matrix and refuses a matrix which is not positive
+        ! definite
         !
         use otr_common, only: compute_sqrt_and_inv_sqrt
         use opentrustregion_core, only: solver_settings_type
         use opentrustregion_unit_tests, only: test_context_type, setup_settings, &
-                                              identity_matrix
+                                              setup_error_logging, identity_matrix
 
         type(test_context_type), target :: context
         integer(ip), parameter :: n = 3
@@ -3815,6 +3799,23 @@ contains
             test_compute_sqrt_and_inv_sqrt = .false.
         end if
         deallocate(sqrt_a, inv_sqrt_a)
+
+        ! call routine for the matrix with a negative diagonal element, which no
+        ! positive definite matrix has, and determine if an error is returned with an
+        ! error message
+        call setup_error_logging(settings, context)
+        a(1, 1) = -a(1, 1)
+        call compute_sqrt_and_inv_sqrt(a, sqrt_a, inv_sqrt_a, settings, error)
+        if (error /= 1) then
+            write(stderr, *) "test_compute_sqrt_and_inv_sqrt failed: No error "// &
+                "returned for a matrix which is not positive definite."
+            test_compute_sqrt_and_inv_sqrt = .false.
+        end if
+        if (len_trim(context%log_message) == 0) then
+            write(stderr, *) "test_compute_sqrt_and_inv_sqrt failed: No error "// &
+                "message printed for a matrix which is not positive definite."
+            test_compute_sqrt_and_inv_sqrt = .false.
+        end if
 
     end function test_compute_sqrt_and_inv_sqrt
 
@@ -3961,7 +3962,7 @@ contains
             case (2)
                 a(1, 2) = ieee_value(1.0_rp, ieee_positive_inf)
             case (3)
-                a(1, 2) = 0.5_rp * huge(1.0_rp)
+                a(1, 2) = huge(1.0_rp)
             end select
             a(2, 1) = -a(1, 2)
             context%log_message = ""

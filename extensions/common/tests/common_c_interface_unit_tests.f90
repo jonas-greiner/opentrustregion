@@ -31,7 +31,8 @@ module otr_common_c_interface_unit_tests
     ! create function pointers to ensure that routines comply with interface
     procedure(evaluate_dm_c_type), pointer :: &
         mock_evaluate_dm_cs_ptr => mock_evaluate_dm_cs, &
-        mock_evaluate_dm_os_ptr => mock_evaluate_dm_os
+        mock_evaluate_dm_os_ptr => mock_evaluate_dm_os, &
+        mock_evaluate_dm_no_response_ptr => mock_evaluate_dm_no_response
     procedure(get_response_c_type), pointer :: &
         mock_get_response_cs_ptr => mock_get_response_cs, &
         mock_get_response_os_ptr => mock_get_response_os
@@ -53,7 +54,7 @@ contains
         real(c_rp), intent(in), target :: dm_ao(*)
         real(c_rp), intent(out) :: energy
         real(c_rp), intent(out), optional :: fock(*)
-        type(c_funptr), intent(out), optional :: get_response_c_funptr
+        type(c_funptr), intent(inout), optional :: get_response_c_funptr
         type(c_ptr), intent(in), value :: context_c
         integer(c_ip) :: error
 
@@ -86,7 +87,7 @@ contains
         real(c_rp), intent(in), target :: dm_ao(*)
         real(c_rp), intent(out) :: energy
         real(c_rp), intent(out), optional :: fock(*)
-        type(c_funptr), intent(out), optional :: get_response_c_funptr
+        type(c_funptr), intent(inout), optional :: get_response_c_funptr
         type(c_ptr), intent(in), value :: context_c
         integer(c_ip) :: error
 
@@ -105,6 +106,25 @@ contains
         error = host_context_error(context_c)
 
     end function mock_evaluate_dm_os
+
+    function mock_evaluate_dm_no_response(dm_ao, energy, fock, get_response_c_funptr, &
+                                          context_c) result(error) bind(C)
+        !
+        ! this function is a test function for the density matrix evaluating C function
+        ! which succeeds but leaves a requested response C function as it is, as a host
+        ! that forgets to set it does
+        !
+        real(c_rp), intent(in), target :: dm_ao(*)
+        real(c_rp), intent(out) :: energy
+        real(c_rp), intent(out), optional :: fock(*)
+        type(c_funptr), intent(inout), optional :: get_response_c_funptr
+        type(c_ptr), intent(in), value :: context_c
+        integer(c_ip) :: error
+
+        energy = dm_ao(1)
+        error = 0
+
+    end function mock_evaluate_dm_no_response
 
     function mock_get_response_cs(dm_ao, response, context_c) result(error) bind(C)
         !
@@ -498,8 +518,7 @@ contains
         use c_interface_unit_tests, only: &
             mock_logger, mock_update_orbs, mock_obj_func, mock_stability_precond, &
             mock_stability_project, mock_stability_logger, &
-            mock_stability_get_extra_trial_vectors, mock_approx_hess_x, &
-            mock_stability_conv_check
+            mock_stability_get_extra_trial_vectors, mock_stability_conv_check
         use otr_common, only: orbital_settings_type
         use otr_common_c_interface, only: extension_holder_type, setup_extension_holder
         use otr_common_unit_tests, only: mock_extension_type
@@ -516,15 +535,14 @@ contains
         type(host_context_type), target :: nested_host_context
         type(test_context_type), target :: log_context
         integer(ip) :: error, i_case, i_own
-        character(len=55), parameter :: case_names(10) = &
+        character(len=55), parameter :: case_names(9) = &
             [character(len=55) :: "without nested callback functions or context", &
              "with a nested context", "with a nested preconditioner", &
              "with a nested projection", "with a nested logging function", "with a "// &
-             "nested extra trial vector function", "with a nested approximate "// &
-             "Hessian linear transformation", "with a nested convergence check", &
+             "nested extra trial vector function", "with a nested convergence check", &
              "with uninitialized nested settings", "with uninitialized settings"]
-        logical, parameter :: nested_own(10) = &
-            [.false., (.true., i_own=1, 7), .false., .false.]
+        logical, parameter :: nested_own(9) = &
+            [.false., (.true., i_own=1, 6), .false., .false.]
 
         ! assume tests pass
         test_setup_extension_holder = .true.
@@ -547,7 +565,7 @@ contains
             settings_c%context = c_loc(host_context)
             associate (nested_c => settings_c%stability_settings)
                 select case (i_case)
-                case (2, 9, 10)
+                case (2, 8, 9)
                     nested_c%context = c_loc(nested_host_context)
                 case (3)
                     nested_c%precond = c_funloc(mock_stability_precond)
@@ -559,13 +577,11 @@ contains
                     nested_c%get_extra_trial_vectors = &
                         c_funloc(mock_stability_get_extra_trial_vectors)
                 case (7)
-                    nested_c%approx_hess_x = c_funloc(mock_approx_hess_x)
-                case (8)
                     nested_c%conv_check = c_funloc(mock_stability_conv_check)
                 end select
-                if (i_case == 9) nested_c%initialized = .false.
+                if (i_case == 8) nested_c%initialized = .false.
             end associate
-            if (i_case == 10) settings_c%initialized = .false.
+            if (i_case == 9) settings_c%initialized = .false.
             holder%solver_level%level => extension%solver_level
 
             call setup_extension_holder(holder, settings_c, c_loc(state_c), settings, &
@@ -828,13 +844,12 @@ contains
         use c_interface, only: solver_settings_type_c
         use otr_common, only: precond_callback, precond_pd_callback, project_callback, &
                               get_extra_trial_vectors_callback, conv_check_callback, &
-                              stability_hess_x_callback, approx_hess_x_callback, &
-                              logger_callback
+                              stability_hess_x_callback, logger_callback
         use otr_common_c_interface, only: &
             extension_holder_type, wire_solver_settings_c, precond_c_wrapper, &
             precond_pd_c_wrapper, project_c_wrapper, &
             get_extra_trial_vectors_c_wrapper, conv_check_c_wrapper, &
-            stability_hess_x_c_wrapper, approx_hess_x_c_wrapper, logger_c_wrapper
+            stability_hess_x_c_wrapper, logger_c_wrapper
         use otr_common_unit_tests, only: mock_extension_type
         use test_reference, only: get_reference_solver_values, unset_callbacks, &
                                   same_callbacks, ref_solver_settings, operator(/=)
@@ -890,14 +905,12 @@ contains
                     nested%precond => precond_callback
                     nested%project => project_callback
                     nested%get_extra_trial_vectors => get_extra_trial_vectors_callback
-                    nested%approx_hess_x => approx_hess_x_callback
                     nested%conv_check => conv_check_callback
                     nested%logger => logger_callback
                     nested_c%precond = c_funloc(precond_c_wrapper)
                     nested_c%project = c_funloc(project_c_wrapper)
                     nested_c%get_extra_trial_vectors = &
                         c_funloc(get_extra_trial_vectors_c_wrapper)
-                    nested_c%approx_hess_x = c_funloc(approx_hess_x_c_wrapper)
                     nested_c%conv_check = c_funloc(conv_check_c_wrapper)
                     nested_c%logger = c_funloc(logger_c_wrapper)
                 end associate
@@ -1708,68 +1721,6 @@ contains
 
     end function test_stability_hess_x_c_wrapper
 
-    logical(c_bool) function test_approx_hess_x_c_wrapper() bind(C)
-        !
-        ! this function tests the C wrapper of the approximate Hessian linear
-        ! transformation, which forwards to the host's C function in the bundle of the
-        ! level of a holder at the address it receives as context
-        !
-        use c_interface_unit_tests, only: mock_approx_hess_x
-        use otr_common_c_interface, only: extension_holder_type, approx_hess_x_c_wrapper
-        use otr_common_unit_tests, only: level_names
-        use test_reference, only: host_context, host_context_reached
-
-        type(extension_holder_type), target :: holder
-        real(c_rp) :: x_c(n_param), hess_x_c(n_param)
-        integer(c_ip) :: error_c
-        integer(ip) :: i_level
-
-        ! assume tests pass
-        test_approx_hess_x_c_wrapper = .true.
-
-        ! set up a vector
-        call random_number(x_c)
-
-        ! call the approximate Hessian linear transformation with the addresses of the
-        ! levels of the solver and of the stability check of a holder, whose bundles
-        ! both hold the host's approximate Hessian linear transformation but only the
-        ! bundle of the level called holds the host context, and determine if it
-        ! forwards to the host's approximate Hessian linear transformation with that
-        ! host context and returns its results and error
-        do i_level = 1, 2
-            call arm_holder_level(holder, i_level)
-            holder%solver_level%callbacks%approx_hess_x => mock_approx_hess_x
-            holder%stability_level%callbacks%approx_hess_x => mock_approx_hess_x
-            host_context%mock_error = 3
-            error_c = approx_hess_x_c_wrapper(x_c, hess_x_c, &
-                                              holder_level_context(holder, i_level))
-            if (error_c /= 3) then
-                write(stderr, *) "test_approx_hess_x_c_wrapper failed: Error of "// &
-                    "the host's callback function not passed on for the "// &
-                    trim(level_names(i_level))//"."
-                test_approx_hess_x_c_wrapper = .false.
-            end if
-            if (.not. all(is_close(hess_x_c, 6.0_c_rp * x_c))) then
-                write(stderr, *) "test_approx_hess_x_c_wrapper failed: Result of "// &
-                    "the host's callback function not returned for the "// &
-                    trim(level_names(i_level))//"."
-                test_approx_hess_x_c_wrapper = .false.
-            end if
-            if (.not. host_context_reached("approx_hess_x_c_wrapper")) &
-                test_approx_hess_x_c_wrapper = .false.
-        end do
-
-        ! call the approximate Hessian linear transformation without a holder, which
-        ! has to produce an error
-        error_c = approx_hess_x_c_wrapper(x_c, hess_x_c, c_null_ptr)
-        if (error_c /= 1) then
-            write(stderr, *) "test_approx_hess_x_c_wrapper failed: No error "// &
-                "produced without a holder."
-            test_approx_hess_x_c_wrapper = .false.
-        end if
-
-    end function test_approx_hess_x_c_wrapper
-
     logical(c_bool) function test_logger_c_wrapper() bind(C)
         !
         ! this function tests the C wrapper of the logging function, which forwards to
@@ -1822,7 +1773,8 @@ contains
         !
         use otr_common, only: evaluate_dm_cs_type, get_response_cs_type
         use otr_common_c_interface, only: orbital_c_callbacks_type, &
-                                          evaluate_dm_cs_f_wrapper
+                                          evaluate_dm_cs_f_wrapper, &
+                                          get_response_cs_f_wrapper
         use otr_common_test_reference, only: check_evaluate_dm_cs_funptr, n_ao
         use otr_common_unit_tests, only: mock_requests
         use test_reference, only: arm_host_context_c, host_context_reached, host_context
@@ -1884,6 +1836,21 @@ contains
             test_evaluate_dm_cs_f_wrapper = .false.
         end if
 
+        ! a C function that succeeds without returning the requested response function
+        ! has to have neither a response function returned, also when the pointer was
+        ! associated before the call, nor one kept
+        callbacks%evaluate_dm => mock_evaluate_dm_no_response
+        get_response_cs_funptr => get_response_cs_f_wrapper
+        call evaluate_dm_cs_f_wrapper(dm, energy, &
+                                      get_response_cs_funptr=get_response_cs_funptr, &
+                                      error=error, context=context)
+        if (error /= 0 .or. associated(get_response_cs_funptr) .or. &
+            associated(callbacks%get_response)) then
+            write(stderr, *) "test_evaluate_dm_cs_f_wrapper failed: Response "// &
+                "function returned or kept although the C function returned none."
+            test_evaluate_dm_cs_f_wrapper = .false.
+        end if
+
     end function test_evaluate_dm_cs_f_wrapper
 
     logical(c_bool) function test_evaluate_dm_os_f_wrapper() bind(C)
@@ -1895,7 +1862,8 @@ contains
         !
         use otr_common, only: evaluate_dm_os_type, get_response_os_type
         use otr_common_c_interface, only: orbital_c_callbacks_type, &
-                                          evaluate_dm_os_f_wrapper
+                                          evaluate_dm_os_f_wrapper, &
+                                          get_response_os_f_wrapper
         use otr_common_test_reference, only: check_evaluate_dm_os_funptr, n_ao, &
                                              n_particle
         use otr_common_unit_tests, only: mock_requests
@@ -1955,6 +1923,21 @@ contains
             associated(callbacks%get_response)) then
             write(stderr, *) "test_evaluate_dm_os_f_wrapper failed: Response "// &
                 "function returned or kept after an error."
+            test_evaluate_dm_os_f_wrapper = .false.
+        end if
+
+        ! a C function that succeeds without returning the requested response function
+        ! has to have neither a response function returned, also when the pointer was
+        ! associated before the call, nor one kept
+        callbacks%evaluate_dm => mock_evaluate_dm_no_response
+        get_response_os_funptr => get_response_os_f_wrapper
+        call evaluate_dm_os_f_wrapper(dm, energy, &
+                                      get_response_funptr=get_response_os_funptr, &
+                                      error=error, context=context)
+        if (error /= 0 .or. associated(get_response_os_funptr) .or. &
+            associated(callbacks%get_response)) then
+            write(stderr, *) "test_evaluate_dm_os_f_wrapper failed: Response "// &
+                "function returned or kept although the C function returned none."
             test_evaluate_dm_os_f_wrapper = .false.
         end if
 

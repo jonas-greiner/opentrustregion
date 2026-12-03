@@ -63,7 +63,6 @@ from pyopentrustregion.extensions.common.python_interface import (
 # define all tests in alphabetical order
 fortran_tests = {
     "common_tests": [
-        "approx_hess_x_callback",
         "bfgs_terms",
         "channel_rows",
         "check_evaluate_dm_orbital_basis",
@@ -107,7 +106,6 @@ fortran_tests = {
         "woodbury_x",
     ],
     "common_c_interface_tests": [
-        "approx_hess_x_c_wrapper",
         "assign_solver_state_f_c",
         "assign_stability_state_f_c",
         "bundle_settings_c",

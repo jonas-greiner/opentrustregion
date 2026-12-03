@@ -48,7 +48,6 @@ module otr_common
             get_extra_trial_vectors => null()
         procedure(conv_check_type), pointer, nopass :: conv_check => null()
         procedure(hess_x_type), pointer, nopass :: stability_hess_x => null()
-        procedure(hess_x_type), pointer, nopass :: approx_hess_x => null()
         procedure(logger_type), pointer, nopass :: logger => null()
     end type
 
@@ -152,8 +151,6 @@ module otr_common
         conv_check_callback
     procedure(hess_x_type), pointer :: stability_hess_x_callback_ptr => &
         stability_hess_x_callback
-    procedure(hess_x_type), pointer :: approx_hess_x_callback_ptr => &
-        approx_hess_x_callback
     procedure(logger_type), pointer :: logger_callback_ptr => logger_callback
 
     ! density matrix evaluating functions and the response functions they return, with
@@ -183,7 +180,7 @@ module otr_common
     abstract interface
         subroutine evaluate_dm_cs_type(dm, energy, fock, get_response_funptr, error, &
                                        context)
-            import :: rp, ip
+            import :: rp, ip, get_response_cs_type
 
             real(rp), intent(in), target, contiguous :: dm(:, :)
             real(rp), intent(out) :: energy
@@ -198,7 +195,7 @@ module otr_common
     abstract interface
         subroutine evaluate_dm_os_type(dm, energy, fock, get_response_funptr, error, &
                                        context)
-            import :: rp, ip
+            import :: rp, ip, get_response_os_type
 
             real(rp), intent(in), target :: dm(:, :, :)
             real(rp), intent(out) :: energy
@@ -385,7 +382,6 @@ contains
             host%logger => stability%logger
             host%get_extra_trial_vectors => stability%get_extra_trial_vectors
             host%stability_hess_x => solver_settings%stability_hess_x
-            host%approx_hess_x => stability%approx_hess_x
             host%conv_check => stability%conv_check
         end associate
 
@@ -428,7 +424,6 @@ contains
         wire_nested = associated(nested%context) .or. associated(nested%precond) .or. &
                       associated(nested%project) .or. associated(nested%logger) .or. &
                       associated(nested%get_extra_trial_vectors) .or. &
-                      associated(nested%approx_hess_x) .or. &
                       associated(nested%conv_check) .or. self%provides%precond .or. &
                       self%provides%project .or. self%provides%get_extra_trial_vectors
         if (.not. wire_nested) return
@@ -444,9 +439,6 @@ contains
             if (associated(host%get_extra_trial_vectors) .or. &
                 provides%get_extra_trial_vectors) &
                 nested%get_extra_trial_vectors => get_extra_trial_vectors_callback
-            nested%approx_hess_x => null()
-            if (associated(host%approx_hess_x)) &
-                nested%approx_hess_x => approx_hess_x_callback
             nested%conv_check => null()
             if (associated(host%conv_check)) nested%conv_check => conv_check_callback
             nested%logger => null()
@@ -868,28 +860,6 @@ contains
 
     end subroutine stability_hess_x_callback
 
-    recursive subroutine approx_hess_x_callback(x, hess_x, error, context)
-        !
-        ! this subroutine performs the host's approximate Hessian linear transformation
-        ! saved in the level of an extension object it receives as context, with the
-        ! host context of the level
-        !
-        real(rp), intent(in), target :: x(:)
-        real(rp), intent(out), target :: hess_x(:)
-        integer(ip), intent(out) :: error
-        class(*), intent(in), pointer :: context
-
-        type(extension_level_type), pointer :: level
-
-        level => extension_level(context)
-        if (.not. associated(level)) then
-            error = 1
-            return
-        end if
-        call level%host%approx_hess_x(x, hess_x, error, level%host%context)
-
-    end subroutine approx_hess_x_callback
-
     recursive subroutine logger_callback(message, context)
         !
         ! this subroutine logs a message with the host's logging function saved in the
@@ -913,9 +883,10 @@ contains
         ! an orbital basis with the host context of its settings and tags its error
         ! with the origin of the function, counts an energy that is not a number as
         ! infinite and returns an error of its own with the origin of the object if the
-        ! function returns a Fock matrix that is not finite at a finite energy, while
-        ! an infinite energy, which rejects the point, leaves the Fock matrix
-        ! unchecked, since the caller does not use it then
+        ! function returns no response function although one was requested or a Fock
+        ! matrix that is not finite at a finite energy, while an infinite energy, which
+        ! rejects the point, leaves the Fock matrix unchecked, since the caller does
+        ! not use it then
         !
         use opentrustregion_core, only: verbosity_error
         use, intrinsic :: ieee_arithmetic, only: ieee_is_finite, ieee_is_nan, &
@@ -936,6 +907,20 @@ contains
         call add_error_origin(error, error_evaluate_dm, settings)
         if (error /= 0) return
 
+        ! a function which succeeds without providing a requested response function,
+        ! which the object needs for the Hessian linear transformation, violates the
+        ! interface
+        if (present(get_response_funptr)) then
+            if (.not. associated(get_response_funptr)) then
+                call settings%log("Density matrix evaluating function did not "// &
+                                  "provide a response function.", verbosity_error, &
+                                  .true.)
+                error = 1
+                call add_error_origin(error, error_origin, settings)
+                return
+            end if
+        end if
+
         ! check the result
         if (ieee_is_nan(energy)) energy = ieee_value(energy, ieee_positive_inf)
         if (.not. ieee_is_finite(energy) .or. .not. present(fock)) return
@@ -955,9 +940,9 @@ contains
         ! orbital basis with the host context of its settings and tags its error with
         ! the origin of the function, counts an energy that is not a number as infinite
         ! and returns an error of its own with the origin of the object if the function
-        ! returns a Fock matrix that is not finite at a finite energy, while an
-        ! infinite energy, which rejects the point, leaves the Fock matrix unchecked,
-        ! since the caller does not use it then
+        ! returns no response function although one was requested or a Fock matrix that
+        ! is not finite at a finite energy, while an infinite energy, which rejects the
+        ! point, leaves the Fock matrix unchecked, since the caller does not use it then
         !
         use opentrustregion_core, only: verbosity_error
         use, intrinsic :: ieee_arithmetic, only: ieee_is_finite, ieee_is_nan, &
@@ -977,6 +962,20 @@ contains
         call evaluate_dm(dm, energy, fock, get_response_funptr, error, settings%context)
         call add_error_origin(error, error_evaluate_dm, settings)
         if (error /= 0) return
+
+        ! a function which succeeds without providing a requested response function,
+        ! which the object needs for the Hessian linear transformation, violates the
+        ! interface
+        if (present(get_response_funptr)) then
+            if (.not. associated(get_response_funptr)) then
+                call settings%log("Density matrix evaluating function did not "// &
+                                  "provide a response function.", verbosity_error, &
+                                  .true.)
+                error = 1
+                call add_error_origin(error, error_origin, settings)
+                return
+            end if
+        end if
 
         ! check the result
         if (ieee_is_nan(energy)) energy = ieee_value(energy, ieee_positive_inf)
@@ -1484,7 +1483,8 @@ contains
         ! this subroutine calculates the square root and inverse square root of a
         ! symmetric positive definite matrix from its eigendecomposition, with
         ! LAPACK's divide-and-conquer solver, whose eigenvector computation, unlike
-        ! that of the QR algorithm, is built on threaded level 3 BLAS
+        ! that of the QR algorithm, is built on threaded level 3 BLAS, and returns an
+        ! error for a matrix which is not positive definite
         !
         use opentrustregion_core, only: verbosity_error
 
@@ -1530,6 +1530,14 @@ contains
             write(msg, '(A, I0)') "Eigendecomposition failed: Error in DSYEVD, "// &
                 "info = ", info
             call settings%log(msg, verbosity_error, .true.)
+            error = 1
+            return
+        end if
+
+        ! the square roots exist only for a positive definite matrix
+        if (.not. all(eigvals > 0.0_rp)) then
+            call settings%log("Square root of a matrix which is not positive "// &
+                              "definite requested.", verbosity_error, .true.)
             error = 1
             return
         end if
@@ -1624,6 +1632,7 @@ contains
         integer(ip) :: n, i, power
         real(rp) :: scale, fac, A_norm
         real(rp), allocatable :: An(:, :), tmp(:, :)
+        real(rp), external :: dnrm2
         external :: dgemm
 
         ! initialize error flag
@@ -1636,7 +1645,7 @@ contains
         allocate(An(n, n), tmp(n, n), expA(n, n))
 
         ! compute Frobenius norm of A, which has to be finite
-        A_norm = sqrt(sum(A**2))
+        A_norm = dnrm2(size(A, kind=ip), A, 1_ip)
         if (.not. ieee_is_finite(A_norm)) then
             call settings%log("Matrix exponential of a matrix whose norm is not "// &
                               "finite requested.", verbosity_error, .true.)
@@ -1674,7 +1683,7 @@ contains
             expA = expA + fac * An
 
             ! convergence check for last expansion order
-            A_norm = fac * sqrt(sum(An**2))
+            A_norm = fac * dnrm2(size(An, kind=ip), An, 1_ip)
 
             ! next expansion order
             i = i + 1

@@ -26,8 +26,11 @@ module otr_density_qn
         character(len=kw_len) :: qn_method = "ms_sr1"
     end type
 
+    ! the parent component is given explicitly, since Flang 21 crashes on the default
+    ! structure constructor of a type that adds components to a parent from another
+    ! module
     type(density_qn_settings_type), parameter :: default_density_qn_settings = &
-        density_qn_settings_type()
+        density_qn_settings_type(orbital_settings_type=orbital_settings_type())
 
     ! warning for settings that were not initialized
     character(len=*), parameter :: density_qn_settings_uninitialized_warning_msg = &
@@ -42,7 +45,7 @@ module otr_density_qn
 
     ! define setting options
     character(len=kw_len), parameter :: qn_methods(5) = &
-        [character(len=kw_len) :: "arh", "symm_arh", "ms_psb", "ms_sp", "ms_sr1"]
+        [character(len=kw_len) :: "arh", "sym_arh", "ms_psb", "ms_sp", "ms_sr1"]
 
     ! micro iteration limit of the subsystem solver, which the linear transformations
     ! of the approximate Hessian make cheap compared to the function evaluations
@@ -449,7 +452,7 @@ contains
         ! check for character options
         if (.not. any(settings%qn_method == qn_methods)) then
             call settings%log("QN method option unknown. Possible values are "// &
-                              """arh"" (standard ARH), ""symm_arh"" (symmetrized "// &
+                              """arh"" (standard ARH), ""sym_arh"" (symmetrized "// &
                               "ARH), ""ms_sp"" (subspace-projected multisecant "// &
                               "method), ""ms_psb"" (multisecant PSB), and "// &
                               """ms_sr1"" (multisecant SR1 version).", &
@@ -624,9 +627,10 @@ contains
         n_ao = self%orbitals%n_ao
         n_particle = self%orbitals%n_particle
 
-        ! the point is added to the history unless it is the current point (a zero
-        ! step) or there already, which only depends on the step
-        add_to_history = allocated(self%history) .and. sum(abs(kappa)) > 0.0_rp
+        ! the point is added to the history only once the current point its step
+        ! starts from has been evaluated, unless it is the current point (a zero step)
+        ! or there already, which only depends on the step
+        add_to_history = .not. self%evaluation_stale .and. sum(abs(kappa)) > 0.0_rp
         if (add_to_history) add_to_history = self%find_trial(kappa) == 0
 
         ! get rotated density matrix in the AO and history basis, of which only the
@@ -718,9 +722,7 @@ contains
 
             ! add the current point to the history if it has been evaluated and is not
             ! there yet
-            if (.not. allocated(self%history)) then
-                allocate(self%history(0))
-            else if (.not. (self%evaluation_stale .or. self%current_in_history)) then
+            if (.not. (self%evaluation_stale .or. self%current_in_history)) then
                 call prepend(self%history, self%dm_current, self%v_coulomb, &
                              self%v_exchange, self%v_nonlinear)
                 self%current_in_history = .true.
@@ -1133,7 +1135,8 @@ contains
                 raw = channel_split_columns(v_packed, packed_rows)
                 deallocate(v_packed)
                 call self%store_low_rank_dirs(linear_potential_dirs_block, raw, &
-                                              map_comb, chol_comb, size(map_comb))
+                                              map_comb, chol_comb, &
+                                              size(map_comb, kind=ip))
                 deallocate(raw)
             end if
 
@@ -1400,7 +1403,7 @@ contains
         ! discards the directions rotated into the previous eigenbasis (none for the
         ! diagonal approximation)
         if (self%orbitals%hess_eigen_stale) then
-            if(allocated(self%rotated_expansion_dirs)) &
+            if (allocated(self%rotated_expansion_dirs)) &
                 deallocate(self%rotated_expansion_dirs)
             if (allocated(self%rotated_projection_dirs)) &
                 deallocate(self%rotated_projection_dirs)
@@ -1610,6 +1613,9 @@ contains
             update_orbs=.true., obj_func=.true., hess_x=.true., precond=.true., &
             precond_pd=.true., get_extra_trial_vectors=.true.)
 
+        ! start with an empty history
+        allocate(density_qn%history(0))
+
         ! associate matrices and particle channels
         if (associated(mo%mo_coeff)) density_qn%mo_coeff => mo%mo_coeff
         if (associated(mo%ao_overlap)) density_qn%ao_overlap => mo%ao_overlap
@@ -1648,6 +1654,9 @@ contains
         density_qn%provides = provided_roles_type( &
             update_orbs=.true., obj_func=.true., hess_x=.true., precond=.true., &
             precond_pd=.true., get_extra_trial_vectors=.true.)
+
+        ! start with an empty history
+        allocate(density_qn%history(0))
 
         ! associate matrices
         if (allocated(oao%s_inv_sqrt)) density_qn%s_inv_sqrt => oao%s_inv_sqrt
@@ -1793,8 +1802,9 @@ contains
         real(rp), intent(out), allocatable :: partition(:, :, :)
         integer(ip), intent(out) :: error
 
-        integer(ip) :: n_ao, i
+        integer(ip) :: n_ao, i, j
         character(len=300) :: msg
+        real(rp), external :: dnrm2
         external :: dgemm
 
         ! initialize error flag
@@ -1813,15 +1823,17 @@ contains
             ! an orthonormal MO keeps its full norm in the history basis only if it
             ! lies in it, which every column of the partition has to show to within
             ! the threshold
-            if (.not. all(abs(sum(partition(:, :, i)**2, dim=1) - 1.0_rp) <= &
-                          history_span_thresh)) then
-                write(msg, '(A, I0, A)') "The MOs of particle channel ", i, " do "// &
-                    "not span the same space as those the density QN object was "// &
-                    "constructed with."
-                call self%settings%log(msg, verbosity_error, .true.)
-                error = 1
-                return
-            end if
+            do j = 1, self%n_hist
+                if (.not. abs(dnrm2(self%n_hist, partition(:, j, i), 1_ip)**2 - &
+                              1.0_rp) <= history_span_thresh) then
+                    write(msg, '(A, I0, A)') "The MOs of particle channel ", i, &
+                        " do not span the same space as those the density QN "// &
+                        "object was constructed with."
+                    call self%settings%log(msg, verbosity_error, .true.)
+                    error = 1
+                    return
+                end if
+            end do
         end do
 
     end subroutine ov_partition_density_qn_mo
@@ -2182,7 +2194,7 @@ contains
             case default
                 return
             end select
-        case ("symm_arh", "ms_psb")
+        case ("sym_arh", "ms_psb")
             n_dirs = 2 * (n_linear + n_nonlinear)
             select case (block)
             case (dm_dirs_block)
@@ -2302,7 +2314,7 @@ contains
         ! symmetrized ARH: the density and potential difference histories couple in
         ! both directions, so the coupling matrix is purely off-diagonal; also
         ! introduces an additional factor of 1/2
-        case ("symm_arh")
+        case ("sym_arh")
             n_total = 2 * (n_linear + n_nonlinear)
             if (n_total == 0) return
 
