@@ -6,6 +6,7 @@
 
 module otr_density_qn
 
+    use, intrinsic :: iso_fortran_env, only: int64, file_storage_size
     use opentrustregion_core, only: rp, ip, kw_len, obj_func_type, update_orbs_type, &
                                     hess_x_type, solver_settings_type, &
                                     solver_state_type, add_error_origin
@@ -23,6 +24,7 @@ module otr_density_qn
                            eig_val_noise_factor = 10.0_rp, history_span_thresh = 1e-6_rp
 
     type, extends(orbital_settings_type) :: density_qn_settings_type
+        logical :: history_on_disk = .false.
         character(len=kw_len) :: qn_method = "ms_sr1"
     end type
 
@@ -85,11 +87,31 @@ module otr_density_qn
     ! Hartree-Fock, is marked as vanishing rather than stored, and, for a trial point
     ! the objective function added since the orbitals last moved, the step leading to
     ! it, kept as separate allocatable arrays, so that the history moves its entries
-    ! rather than copying them
+    ! rather than copying them; with the history on disk, the triangles are not held
+    ! but written to the file of the history one after the other in this order from the
+    ! position of the entry
     type :: history_entry_type
         real(rp), allocatable :: dm(:, :), v_coulomb(:, :), v_exchange(:, :), &
                                  v_nonlinear(:, :), step(:)
         logical :: exchange_vanishes = .false., nonlinear_vanishes = .false.
+        integer(int64) :: position = 0
+    end type
+
+    ! file of the history on disk, a scratch file, which the runtime creates in the
+    ! directory TMPDIR names and deletes when it is closed or the process ends, opened
+    ! with the first entry written to it, so that the temporaries of the construction
+    ! of the object holding it never hold an open file, and closed when it is finalized
+    ! with that object, so that a copy of the object would close the file of the
+    ! original; the end is the position after the last entry, and positions in the
+    ! file, which count bytes of the whole history and are no BLAS arguments, are
+    ! 64-bit integers whatever the integer size of the library, since the file outgrows
+    ! 32-bit ones long before any count of elements does
+    type :: history_file_type
+        logical :: opened = .false.
+        integer :: unit = -1
+        integer(int64) :: end = 1
+    contains
+        final :: close_history_file
     end type
 
     ! blocks of the directions of the low-rank part of the approximate Hessian, the
@@ -122,6 +144,7 @@ module otr_density_qn
             expansion_dirs(:, :), projection_dirs(:, :), coupling_matrix(:, :), &
             rotated_expansion_dirs(:, :), rotated_projection_dirs(:, :)
         type(history_entry_type), allocatable :: history(:)
+        type(history_file_type) :: history_file
         real(rp) :: step_norm_ratio = 1.0_rp
         procedure(density_qn_evaluate_dm_cs_type), pointer, nopass :: &
             evaluate_dm_cs => null()
@@ -144,7 +167,9 @@ module otr_density_qn
         procedure :: history_window
         procedure :: find_trial
         procedure :: difference_columns
+        procedure :: read_entry
         procedure :: history_channel_rows
+        procedure :: prepend
         procedure(rotate_trial_density_qn_type), deferred :: rotate_trial
         procedure(history_dm_density_qn_type), deferred :: history_dm
         procedure(to_basis_density_qn_type), deferred :: to_orbital_basis
@@ -674,8 +699,9 @@ contains
         deallocate(v_exchange_ao)
         v_nonlinear_triangle = upper_to_triangle(self%to_history_basis(v_nonlinear_ao))
         deallocate(v_nonlinear_ao)
-        call prepend(self%history, dm_triangle, v_coulomb_triangle, &
-                     v_exchange_triangle, v_nonlinear_triangle, kappa)
+        call self%prepend(dm_triangle, v_coulomb_triangle, v_exchange_triangle, &
+                          v_nonlinear_triangle, error, kappa)
+        if (error /= 0) return
         self%model_stale = .true.
 
     end function obj_func_density_qn
@@ -698,7 +724,8 @@ contains
 
         integer(ip) :: n_ao, n_particle, i_entry, i
         real(rp), allocatable :: fock_ao(:, :, :), v_coulomb_ao(:, :, :), &
-                                 v_exchange_ao(:, :, :), v_nonlinear_ao(:, :, :)
+                                 v_exchange_ao(:, :, :), v_nonlinear_ao(:, :, :), &
+                                 triangle(:, :)
         real(rp), external :: dnrm2
 
         ! initialize error flag
@@ -723,8 +750,9 @@ contains
             ! add the current point to the history if it has been evaluated and is not
             ! there yet
             if (.not. (self%evaluation_stale .or. self%current_in_history)) then
-                call prepend(self%history, self%dm_current, self%v_coulomb, &
-                             self%v_exchange, self%v_nonlinear)
+                call self%prepend(self%dm_current, self%v_coulomb, self%v_exchange, &
+                                  self%v_nonlinear, error)
+                if (error /= 0) return
                 self%current_in_history = .true.
             end if
 
@@ -782,20 +810,20 @@ contains
             deallocate(fock_ao)
 
             ! Coulomb, exact-exchange and non-linear potentials in the history basis,
-            ! which the history entry of a trial point already holds, unless it marks
-            ! them as vanishing
+            ! which the history entry of a trial point already holds, each read into a
+            ! triangle of its own before it replaces that of the current point
             if (i_entry /= 0) then
-                self%v_coulomb = self%history(i_entry)%v_coulomb
-                if (self%history(i_entry)%exchange_vanishes) then
-                    self%v_exchange = 0.0_rp
-                else
-                    self%v_exchange = self%history(i_entry)%v_exchange
-                end if
-                if (self%history(i_entry)%nonlinear_vanishes) then
-                    self%v_nonlinear = 0.0_rp
-                else
-                    self%v_nonlinear = self%history(i_entry)%v_nonlinear
-                end if
+                allocate(triangle, mold=self%dm_current)
+                call self%read_entry(i_entry, v_coulomb=triangle, error=error)
+                if (error /= 0) return
+                self%v_coulomb = triangle
+                call self%read_entry(i_entry, v_exchange=triangle, error=error)
+                if (error /= 0) return
+                self%v_exchange = triangle
+                call self%read_entry(i_entry, v_nonlinear=triangle, error=error)
+                if (error /= 0) return
+                self%v_nonlinear = triangle
+                deallocate(triangle)
             else
                 self%v_coulomb = upper_to_triangle(self%to_history_basis(v_coulomb_ao))
                 self%v_exchange = &
@@ -859,7 +887,8 @@ contains
         ! build uses, while the columns of every potential below are formed, used and
         ! freed in turn
         n_list = size(self%history, kind=ip)
-        call self%difference_columns(dm=dm_cols)
+        call self%difference_columns(dm=dm_cols, error=error)
+        if (error /= 0) return
 
         ! factorize the density-matrix-difference history for the linear part which
         ! resolves linear dependencies in the history; the coupling formulas below
@@ -902,7 +931,8 @@ contains
             ! non-linear part: kept on its own system so that it contracts against its
             ! own inverse and the exact linear secant relationship is not averaged with
             ! the approximate one; its directions come behind the linear ones
-            call self%difference_columns(v_nonlinear=v_cols)
+            call self%difference_columns(v_nonlinear=v_cols, error=error)
+            if (error /= 0) return
             call get_ms_a_inv(dm_cols, v_cols, map_nonlinear, chol_nonlinear, &
                               self%a_inv_comb, self%settings, error)
             call add_error_origin(error, self%error_origin, self%settings)
@@ -920,7 +950,8 @@ contains
             if (no_exchange) then
                 a_exchange = 0.0_rp
             else
-                call self%difference_columns(v_exchange=v_cols)
+                call self%difference_columns(v_exchange=v_cols, error=error)
+                if (error /= 0) return
                 call build_a_part(dm_cols, v_cols, a_exchange)
                 call self%pack_differences(v_cols, partition, v_packed)
                 deallocate(v_cols)
@@ -931,7 +962,8 @@ contains
 
             ! A = S^T Y of the Coulomb potential, the last use of the density matrix
             ! difference columns, and its directions, the first linear ones
-            call self%difference_columns(v_coulomb=v_cols)
+            call self%difference_columns(v_coulomb=v_cols, error=error)
+            if (error /= 0) return
             call build_a_part(dm_cols, v_cols, a_coulomb)
             deallocate(dm_cols)
             call self%pack_differences(v_cols, partition, v_packed)
@@ -953,7 +985,8 @@ contains
             ! construct A = S^T Y for the non-linear system from the differences of the
             ! non-linear potential, congruence-transformed into its own orthonormalized
             ! S-basis
-            call self%difference_columns(v_nonlinear=v_cols)
+            call self%difference_columns(v_nonlinear=v_cols, error=error)
+            if (error /= 0) return
             if (self%settings%qn_method == "ms_sp" .or. &
                 self%settings%qn_method == "ms_psb") self%a_sym_nonlinear = &
                 build_a_transformed(dm_cols, v_cols, map_nonlinear, chol_nonlinear)
@@ -974,7 +1007,8 @@ contains
             ! construct A = S^T Y for the linear system from the linear potential, the
             ! difference of the Coulomb and the exact-exchange potential, which the ARH
             ! family takes, and store its directions likewise
-            call self%difference_columns(v_linear=v_cols)
+            call self%difference_columns(v_linear=v_cols, error=error)
+            if (error /= 0) return
             if (self%settings%qn_method == "ms_sp" .or. &
                 self%settings%qn_method == "ms_psb") &
                 self%a_sym = build_a_transformed(dm_cols, v_cols, map, chol)
@@ -1052,7 +1086,8 @@ contains
         ! build uses, while the columns of every potential below are formed, used and
         ! freed in turn, and copy the rows of the individual spin channels, which are
         ! factorized per channel
-        call self%difference_columns(dm=dm_cols)
+        call self%difference_columns(dm=dm_cols, error=error)
+        if (error /= 0) return
         dm_cols1 = dm_cols(history_rows(1, 1):history_rows(2, 1), :)
         dm_cols2 = dm_cols(history_rows(1, 2):history_rows(2, 2), :)
 
@@ -1108,7 +1143,8 @@ contains
             ! own inverse and the exact linear secant relationship is not averaged with
             ! the approximate one, spin-combined; its potential differences need no
             ! channel-splitting, and their directions come behind the linear ones
-            call self%difference_columns(v_nonlinear=v_cols)
+            call self%difference_columns(v_nonlinear=v_cols, error=error)
+            if (error /= 0) return
             call get_ms_a_inv(dm_cols, v_cols, map_nl, chol_nl, self%a_inv_comb, &
                               self%settings, error)
             call add_error_origin(error, self%error_origin, self%settings)
@@ -1127,7 +1163,8 @@ contains
                 allocate(a_exchange(2 * n_list, 2 * n_list))
                 a_exchange = 0.0_rp
             else
-                call self%difference_columns(v_exchange=v_cols)
+                call self%difference_columns(v_exchange=v_cols, error=error)
+                if (error /= 0) return
                 a_exchange = &
                     channel_products(dm_cols, v_cols, history_rows, .true., .false.)
                 call self%pack_differences(v_cols, partition, v_packed)
@@ -1146,7 +1183,8 @@ contains
             ! and the beta density differences in both channels, side by side, as the
             ! first linear directions; the history basis is shared by both channels, so
             ! that a potential can be moved between them
-            call self%difference_columns(v_coulomb=v_cols)
+            call self%difference_columns(v_coulomb=v_cols, error=error)
+            if (error /= 0) return
             a_coulomb = channel_products(dm_cols, v_cols, history_rows, .true., .true.)
             deallocate(dm_cols)
             allocate(raw(self%orbitals%n_param, 2 * n_list))
@@ -1192,7 +1230,8 @@ contains
             ! construct A = S^T Y of the non-linear system from the differences of the
             ! non-linear potential, congruence-transformed into its own combined
             ! orthonormalized S-basis
-            call self%difference_columns(v_nonlinear=v_cols)
+            call self%difference_columns(v_nonlinear=v_cols, error=error)
+            if (error /= 0) return
             if (self%settings%qn_method == "ms_sp" .or. &
                 self%settings%qn_method == "ms_psb") &
                 self%a_sym_nonlinear = build_a_block_nonlinear_os( &
@@ -1221,7 +1260,8 @@ contains
             ! moved between them; unless subspace-projected multisecant, which does not
             ! use them, their packed columns are stored channel-combined as the linear
             ! potential difference directions, rebased into the S-basis of their system
-            call self%difference_columns(v_coulomb=v_cols)
+            call self%difference_columns(v_coulomb=v_cols, error=error)
+            if (error /= 0) return
             if (self%settings%qn_method == "ms_sp" .or. &
                 self%settings%qn_method == "ms_psb") a_opposite_spin = &
                 channel_products(dm_cols, v_cols, history_rows, .false., .true.)
@@ -1237,7 +1277,8 @@ contains
             else
                 deallocate(v_cols)
             end if
-            call self%difference_columns(v_linear=v_cols)
+            call self%difference_columns(v_linear=v_cols, error=error)
+            if (error /= 0) return
             if (self%settings%qn_method == "ms_sp" .or. &
                 self%settings%qn_method == "ms_psb") a_same_spin = &
                 channel_products(dm_cols, v_cols, history_rows, .true., .false.)
@@ -3035,22 +3076,27 @@ contains
     end function find_trial
 
     subroutine difference_columns(self, dm, v_coulomb, v_exchange, v_nonlinear, &
-                                  v_linear)
+                                  v_linear, error)
         !
         ! this subroutine returns the history columns of the requested quantities, the
         ! triangles of the differences of the history entries from the current point,
         ! the newest first, of the density matrix, the Coulomb, exact-exchange and
         ! non-linear potentials and the linear potential, the Coulomb minus the
-        ! exact-exchange potential; every difference is written into its column
-        ! directly
+        ! exact-exchange potential; every entry is read into its column directly, from
+        ! which the current point is then subtracted
         !
         class(density_qn_type), intent(in) :: self
         real(rp), intent(out), allocatable, target, optional :: &
             dm(:, :), v_coulomb(:, :), v_exchange(:, :), v_nonlinear(:, :), &
             v_linear(:, :)
+        integer(ip), intent(out) :: error
 
         integer(ip) :: n_tri, n_particle, n_rows, n_list, i
         real(rp), pointer, contiguous :: col(:, :)
+        real(rp), allocatable :: exchange(:, :)
+
+        ! initialize error flag
+        error = 0
 
         ! size of the triangle of a matrix in the history basis, number of particle
         ! channels, and number of rows and columns
@@ -3059,55 +3105,125 @@ contains
         n_rows = n_tri * n_particle
         n_list = size(self%history, kind=ip)
 
-        ! allocate the requested columns
+        ! allocate the requested columns, and for the linear potential the triangles of
+        ! the exact-exchange potential of an entry
         if (present(dm)) allocate(dm(n_rows, n_list))
         if (present(v_coulomb)) allocate(v_coulomb(n_rows, n_list))
         if (present(v_exchange)) allocate(v_exchange(n_rows, n_list))
         if (present(v_nonlinear)) allocate(v_nonlinear(n_rows, n_list))
-        if (present(v_linear)) allocate(v_linear(n_rows, n_list))
+        if (present(v_linear)) &
+            allocate(v_linear(n_rows, n_list), exchange(n_tri, n_particle))
 
         ! write every difference into its column through a view of the column as the
-        ! triangles of every particle channel, a potential an entry marks as vanishing
-        ! counting as zero
+        ! triangles of every particle channel
         do i = 1, n_list
-            associate (point => self%history(i))
-                if (present(dm)) then
-                    col(1:n_tri, 1:n_particle) => dm(:, i)
-                    col = point%dm - self%dm_current
-                end if
-                if (present(v_coulomb)) then
-                    col(1:n_tri, 1:n_particle) => v_coulomb(:, i)
-                    col = point%v_coulomb - self%v_coulomb
-                end if
-                if (present(v_exchange)) then
-                    col(1:n_tri, 1:n_particle) => v_exchange(:, i)
-                    if (point%exchange_vanishes) then
-                        col = -self%v_exchange
-                    else
-                        col = point%v_exchange - self%v_exchange
-                    end if
-                end if
-                if (present(v_nonlinear)) then
-                    col(1:n_tri, 1:n_particle) => v_nonlinear(:, i)
-                    if (point%nonlinear_vanishes) then
-                        col = -self%v_nonlinear
-                    else
-                        col = point%v_nonlinear - self%v_nonlinear
-                    end if
-                end if
-                if (present(v_linear)) then
-                    col(1:n_tri, 1:n_particle) => v_linear(:, i)
-                    if (point%exchange_vanishes) then
-                        col = point%v_coulomb - (self%v_coulomb - self%v_exchange)
-                    else
-                        col = (point%v_coulomb - point%v_exchange) - &
-                              (self%v_coulomb - self%v_exchange)
-                    end if
-                end if
-            end associate
+            if (present(dm)) then
+                col(1:n_tri, 1:n_particle) => dm(:, i)
+                call self%read_entry(i, dm=col, error=error)
+                if (error /= 0) return
+                col = col - self%dm_current
+            end if
+            if (present(v_coulomb)) then
+                col(1:n_tri, 1:n_particle) => v_coulomb(:, i)
+                call self%read_entry(i, v_coulomb=col, error=error)
+                if (error /= 0) return
+                col = col - self%v_coulomb
+            end if
+            if (present(v_exchange)) then
+                col(1:n_tri, 1:n_particle) => v_exchange(:, i)
+                call self%read_entry(i, v_exchange=col, error=error)
+                if (error /= 0) return
+                col = col - self%v_exchange
+            end if
+            if (present(v_nonlinear)) then
+                col(1:n_tri, 1:n_particle) => v_nonlinear(:, i)
+                call self%read_entry(i, v_nonlinear=col, error=error)
+                if (error /= 0) return
+                col = col - self%v_nonlinear
+            end if
+            if (present(v_linear)) then
+                col(1:n_tri, 1:n_particle) => v_linear(:, i)
+                call self%read_entry(i, v_coulomb=col, v_exchange=exchange, error=error)
+                if (error /= 0) return
+                col = (col - exchange) - (self%v_coulomb - self%v_exchange)
+            end if
         end do
 
     end subroutine difference_columns
+
+    subroutine read_entry(self, i_entry, dm, v_coulomb, v_exchange, v_nonlinear, error)
+        !
+        ! this subroutine returns the triangles of the requested quantities of a
+        ! history entry, its density matrix and its Coulomb, exact-exchange and
+        ! non-linear potentials, zero for a potential the entry marks as vanishing,
+        ! from memory or, with the history on disk, from the file of the history, in
+        ! which the triangles of the entry follow one another in this order from its
+        ! position, those of vanishing potentials left out
+        !
+        use opentrustregion_core, only: verbosity_error
+
+        class(density_qn_type), intent(in) :: self
+        integer(ip), intent(in) :: i_entry
+        real(rp), intent(out), optional :: dm(:, :), v_coulomb(:, :), &
+                                           v_exchange(:, :), v_nonlinear(:, :)
+        integer(ip), intent(out) :: error
+
+        ! initialize error flag
+        error = 0
+
+        associate (point => self%history(i_entry))
+            ! a potential the entry marks as vanishing is zero
+            if (present(v_exchange) .and. point%exchange_vanishes) v_exchange = 0.0_rp
+            if (present(v_nonlinear) .and. point%nonlinear_vanishes) &
+                v_nonlinear = 0.0_rp
+
+            ! triangles held in memory
+            if (.not. self%settings%history_on_disk) then
+                if (present(dm)) dm = point%dm
+                if (present(v_coulomb)) v_coulomb = point%v_coulomb
+                if (present(v_exchange) .and. .not. point%exchange_vanishes) &
+                    v_exchange = point%v_exchange
+                if (present(v_nonlinear) .and. .not. point%nonlinear_vanishes) &
+                    v_nonlinear = point%v_nonlinear
+                return
+            end if
+
+            ! triangles in the file, behind those of the quantities written before
+            if (present(dm)) call read_triangle(dm, 0_int64)
+            if (error == 0 .and. present(v_coulomb)) &
+                call read_triangle(v_coulomb, 1_int64)
+            if (error == 0 .and. present(v_exchange) .and. &
+                .not. point%exchange_vanishes) call read_triangle(v_exchange, 2_int64)
+            if (error == 0 .and. present(v_nonlinear) .and. &
+                .not. point%nonlinear_vanishes) call read_triangle( &
+                    v_nonlinear, merge(2_int64, 3_int64, point%exchange_vanishes))
+        end associate
+
+    contains
+
+        subroutine read_triangle(triangle, n_before)
+            !
+            ! this subroutine reads the triangles of a quantity of the entry from the
+            ! file, behind those of the given number of quantities written before
+            !
+            real(rp), intent(out) :: triangle(:, :)
+            integer(int64), intent(in) :: n_before
+
+            integer :: io_status
+
+            read(self%history_file%unit, pos=self%history(i_entry)%position + &
+                 n_before * size(triangle, kind=int64) * storage_size(triangle) / &
+                 file_storage_size, iostat=io_status) triangle
+            if (io_status /= 0) then
+                call self%settings%log("Density QN history could not be read from "// &
+                                       "its file.", verbosity_error, .true.)
+                error = 1
+                call add_error_origin(error, self%error_origin, self%settings)
+            end if
+
+        end subroutine read_triangle
+
+    end subroutine read_entry
 
     function history_channel_rows(self) result(rows)
         !
@@ -3123,43 +3239,108 @@ contains
 
     end function history_channel_rows
 
-    subroutine prepend(history, dm, v_coulomb, v_exchange, v_nonlinear, step)
+    subroutine prepend(self, dm, v_coulomb, v_exchange, v_nonlinear, error, step)
         !
         ! this subroutine prepends an entry of the triangles of a density matrix and
         ! its potentials, of which an exact-exchange or non-linear potential that
         ! vanishes is marked as vanishing rather than stored, and, for a trial point,
-        ! the step leading to it to a history, whose existing entries are moved rather
-        ! than copied, so that adding an entry only copies the new triangles
+        ! the step leading to it to the history, which holds the triangles of the entry
+        ! or, with the history on disk, writes them to the end of its file, opened with
+        ! the first entry, and holds only their position; the existing entries are
+        ! moved rather than copied, so that adding an entry only copies the new
+        ! triangles, and a failed write leaves the history unchanged
         !
-        type(history_entry_type), intent(inout), allocatable :: history(:)
+        use opentrustregion_core, only: verbosity_error
+
+        class(density_qn_type), intent(inout) :: self
         real(rp), intent(in) :: dm(:, :), v_coulomb(:, :), v_exchange(:, :), &
                                 v_nonlinear(:, :)
+        integer(ip), intent(out) :: error
         real(rp), intent(in), optional :: step(:)
 
         integer(ip) :: i
+        integer :: io_status
+        integer(int64) :: n_written
         type(history_entry_type), allocatable :: extended(:)
 
-        ! new entry first, followed by the existing entries in their order
-        allocate(extended(size(history) + 1))
-        extended(1)%dm = dm
-        extended(1)%v_coulomb = v_coulomb
+        ! initialize error flag
+        error = 0
+
+        ! new entry first, with the marks of its vanishing potentials and its step
+        allocate(extended(size(self%history) + 1))
         extended(1)%exchange_vanishes = all(v_exchange == 0.0_rp)
-        if (.not. extended(1)%exchange_vanishes) extended(1)%v_exchange = v_exchange
         extended(1)%nonlinear_vanishes = all(v_nonlinear == 0.0_rp)
-        if (.not. extended(1)%nonlinear_vanishes) extended(1)%v_nonlinear = v_nonlinear
         if (present(step)) extended(1)%step = step
-        do i = 1, size(history, kind=ip)
-            call move_alloc(history(i)%dm, extended(i + 1)%dm)
-            call move_alloc(history(i)%v_coulomb, extended(i + 1)%v_coulomb)
-            call move_alloc(history(i)%v_exchange, extended(i + 1)%v_exchange)
-            call move_alloc(history(i)%v_nonlinear, extended(i + 1)%v_nonlinear)
-            call move_alloc(history(i)%step, extended(i + 1)%step)
-            extended(i + 1)%exchange_vanishes = history(i)%exchange_vanishes
-            extended(i + 1)%nonlinear_vanishes = history(i)%nonlinear_vanishes
+
+        ! triangles of the entry held in memory or written to the end of the file of
+        ! the history
+        if (self%settings%history_on_disk) then
+            if (.not. self%history_file%opened) then
+                open(newunit=self%history_file%unit, status="scratch", &
+                     access="stream", form="unformatted", action="readwrite", &
+                     iostat=io_status)
+                if (io_status /= 0) then
+                    call self%settings%log("File of the density QN history could "// &
+                                           "not be opened.", verbosity_error, .true.)
+                    error = 1
+                    call add_error_origin(error, self%error_origin, self%settings)
+                    return
+                end if
+                self%history_file%opened = .true.
+            end if
+            extended(1)%position = self%history_file%end
+            write(self%history_file%unit, pos=extended(1)%position, &
+                  iostat=io_status) dm, v_coulomb
+            if (io_status == 0 .and. .not. extended(1)%exchange_vanishes) &
+                write(self%history_file%unit, iostat=io_status) v_exchange
+            if (io_status == 0 .and. .not. extended(1)%nonlinear_vanishes) &
+                write(self%history_file%unit, iostat=io_status) v_nonlinear
+            if (io_status /= 0) then
+                call self%settings%log("Density QN history could not be written to "// &
+                                       "its file.", verbosity_error, .true.)
+                error = 1
+                call add_error_origin(error, self%error_origin, self%settings)
+                return
+            end if
+            n_written = 2
+            if (.not. extended(1)%exchange_vanishes) n_written = n_written + 1
+            if (.not. extended(1)%nonlinear_vanishes) n_written = n_written + 1
+            self%history_file%end = self%history_file%end + n_written * size( &
+                dm, kind=int64) * storage_size(dm) / file_storage_size
+        else
+            extended(1)%dm = dm
+            extended(1)%v_coulomb = v_coulomb
+            if (.not. extended(1)%exchange_vanishes) extended(1)%v_exchange = v_exchange
+            if (.not. extended(1)%nonlinear_vanishes) &
+                extended(1)%v_nonlinear = v_nonlinear
+        end if
+
+        ! existing entries in their order behind the new one
+        do i = 1, size(self%history, kind=ip)
+            call move_alloc(self%history(i)%dm, extended(i + 1)%dm)
+            call move_alloc(self%history(i)%v_coulomb, extended(i + 1)%v_coulomb)
+            call move_alloc(self%history(i)%v_exchange, extended(i + 1)%v_exchange)
+            call move_alloc(self%history(i)%v_nonlinear, extended(i + 1)%v_nonlinear)
+            call move_alloc(self%history(i)%step, extended(i + 1)%step)
+            extended(i + 1)%exchange_vanishes = self%history(i)%exchange_vanishes
+            extended(i + 1)%nonlinear_vanishes = self%history(i)%nonlinear_vanishes
+            extended(i + 1)%position = self%history(i)%position
         end do
-        call move_alloc(extended, history)
+        call move_alloc(extended, self%history)
 
     end subroutine prepend
+
+    subroutine close_history_file(file)
+        !
+        ! this subroutine closes the file of a history on disk when the file is
+        ! finalized, which deletes the scratch file and frees its space
+        !
+        type(history_file_type), intent(inout) :: file
+
+        if (file%opened) close(file%unit)
+        file%opened = .false.
+
+    end subroutine close_history_file
 
     function upper_to_triangle(matrix) result(triangle)
         !

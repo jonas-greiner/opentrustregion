@@ -11,7 +11,7 @@ module otr_density_qn_c_interface_unit_tests
     use otr_density_qn_c_interface, only: density_qn_evaluate_dm_c_type
     use, intrinsic :: iso_c_binding, only: c_associated, c_bool, c_ptr, c_funptr, &
                                            c_funloc, c_loc, c_f_pointer, c_null_ptr, &
-                                           c_null_funptr
+                                           c_null_funptr, c_null_char
 
     implicit none
 
@@ -110,8 +110,7 @@ contains
     logical(c_bool) function test_density_qn_factory_c_wrapper() bind(C)
         !
         ! this function tests the C wrapper for the density QN factory on a
-        ! closed-shell MO object and an open-shell OAO object, held by holders whose
-        ! level of the solver is the context of the C solver settings
+        ! closed-shell MO object and an open-shell OAO object
         !
         use opentrustregion_core, only: verbosity_error
         use c_interface, only: solver_settings_type_c, solver_state_type_c
@@ -162,7 +161,8 @@ contains
         settings_c%logger = c_funloc(mock_logger)
 
         ! the factory builds on a closed-shell MO object and on an open-shell OAO
-        ! object
+        ! object, held by holders whose level of the solver is the context of the C
+        ! solver settings
         do n_particle = 1, 2
             if (allocated(orbitals)) deallocate(orbitals)
             if (n_particle == 1) then
@@ -556,9 +556,13 @@ contains
         use c_interface_unit_tests, only: mock_logger
         use test_reference, only: arm_host_context_c, host_context, host_context_reached
 
+        character(len=15), parameter :: logical_names(2) = &
+            [character(len=15) :: "initialized", "history_on_disk"]
+
         type(density_qn_settings_type_c) :: settings_c
-        type(density_qn_settings_type) :: settings
+        type(density_qn_settings_type) :: settings, expected_settings
         type(c_callbacks_type), target :: callbacks
+        integer(ip) :: i
 
         ! assume test passes
         test_assign_density_qn_f_c = .true.
@@ -597,6 +601,26 @@ contains
             test_assign_density_qn_f_c = .false.
         end if
 
+        ! convert again with only one of the logicals set at a time and the settings
+        ! marked as initialized, since the logicals cannot all differ from each other
+        ! and from their default values, so that a logical that is swapped with another
+        ! or not converted is detected; unlike in the core, initialized alone is one of
+        ! the cases, since with a single other logical only this case leaves that one
+        ! false, which a swap with initialized would turn true
+        do i = 1, size(logical_names)
+            call get_reference_density_qn_values(settings_c, &
+                                                 trim(logical_names(i))//c_null_char)
+            settings_c%initialized = .true.
+            expected_settings = ref_density_qn_settings
+            expected_settings%history_on_disk = logical_names(i) == "history_on_disk"
+            settings = settings_c
+            if (settings /= expected_settings) then
+                write(stderr, *) "test_assign_density_qn_f_c failed: Settings with "// &
+                    "only "//trim(logical_names(i))//" set not converted correctly."
+                test_assign_density_qn_f_c = .false.
+            end if
+        end do
+
         ! convert C settings with a logging function that were not initialized, the
         ! custom values and logging function they still carry have to be replaced by the
         ! default settings
@@ -621,8 +645,12 @@ contains
         use otr_density_qn_test_reference, only: &
             operator(/=), ref_density_qn_settings, get_reference_density_qn_values
 
+        character(len=15), parameter :: logical_names(2) = &
+            [character(len=15) :: "initialized", "history_on_disk"]
+
         type(density_qn_settings_type) :: settings
         type(density_qn_settings_type_c) :: settings_c
+        integer(ip) :: i
 
         ! assume test passes
         test_assign_density_qn_c_f = .true.
@@ -672,6 +700,23 @@ contains
                 "not converted correctly."
             test_assign_density_qn_c_f = .false.
         end if
+
+        ! convert again with only one of the logicals set at a time, initialized by the
+        ! conversion itself, since the logicals cannot all differ from each other and
+        ! from their default values, so that a logical that is swapped with another or
+        ! not converted is detected; unlike in the core, initialized alone is one of
+        ! the cases, since with a single other logical only this case leaves that one
+        ! false, which a swap with initialized would turn true
+        do i = 1, size(logical_names)
+            settings = ref_density_qn_settings
+            settings%history_on_disk = logical_names(i) == "history_on_disk"
+            settings_c = settings
+            if (settings_c /= settings) then
+                write(stderr, *) "test_assign_density_qn_c_f failed: Settings with "// &
+                    "only "//trim(logical_names(i))//" set not converted correctly."
+                test_assign_density_qn_c_f = .false.
+            end if
+        end do
 
     end function test_assign_density_qn_c_f
 

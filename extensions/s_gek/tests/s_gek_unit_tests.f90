@@ -868,13 +868,7 @@ contains
 
     logical(c_bool) function test_s_gek_solver() bind(C)
         !
-        ! this function tests the S-GEK solver on the quartic problem in a flat chart:
-        ! its convergence with the default and with OpenMolcas's options, with a static
-        ! prior and with a rejected trial point, the first step, the contexts its
-        ! callback functions receive, the order of its history, the state, the
-        ! convergence check, the escape step of the stability check, the gradient
-        ! noise, maximum precision, the maximum number of iterations, its sanity checks
-        ! and the origins of the errors of every callback call
+        ! this function tests the S-GEK solver
         !
         use otr_s_gek, only: s_gek_solver, s_gek_settings_type, error_s_gek, &
                              error_change_reference, max_history_points
@@ -1708,8 +1702,7 @@ contains
     logical(c_bool) function test_variance_threshold_of() bind(C)
         !
         ! this function tests the function which returns the variance threshold of an
-        ! energy change: its magnitude between the floor and the cap, the floor below
-        ! it and the cap, scaled by the bound factor, above it
+        ! energy change
         !
         use otr_s_gek, only: variance_threshold_of, variance_threshold_floor, &
                              variance_threshold_cap
@@ -1749,9 +1742,7 @@ contains
     logical(c_bool) function test_updated_threshold_factor() bind(C)
         !
         ! this function tests the function which returns the factor of the variance
-        ! threshold after a step: one once the step is taken, whether the trial point
-        ! was kept or not, half the factor after a rejected trial point that leaves the
-        ! history unchanged and the factor unchanged after one that is kept
+        ! threshold after a step
         !
         use otr_s_gek, only: updated_threshold_factor
         use opentrustregion_core, only: trust_radius_shrink_factor
@@ -1860,12 +1851,7 @@ contains
     logical(c_bool) function test_s_gek_step() bind(C)
         !
         ! this function tests the subroutine which computes the S-GEK step of a window
-        ! of points: the step is the minimum of the GEK of the data projected onto the
-        ! subspace of the differences, the current gradient, the proposal and the
-        ! perturbation with the projected prior, the floored diagonal or the host's
-        ! static Hessian, updated by SR1 or BFGS if asked for and stretched along the
-        ! proposal by the stretch factor, within the given variance threshold, found by
-        ! the chosen inner solver
+        ! of points
         !
         use otr_s_gek, only: s_gek_settings_type, s_gek_step, gek_type, error_s_gek
         use otr_common, only: error_init_hess

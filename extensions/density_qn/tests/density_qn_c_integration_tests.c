@@ -40,7 +40,8 @@
  * ------------------------------------------------------------------ */
 
 void reference_density_qn_field(const char *name, c_real *value, char *keyword);
-void get_reference_density_qn_values(density_qn_settings_type *settings);
+void get_reference_density_qn_values(density_qn_settings_type *settings,
+                                     const char *true_logical);
 size_t density_qn_settings_size(void);
 bool is_default_density_qn_settings(const density_qn_settings_type *settings);
 extern const char test_density_qn_settings_uninitialized_warning[];
@@ -62,18 +63,37 @@ bool test_density_qn_settings_layout(void) {
     return false;
   }
 
-  /* check that every field is read back under its own name, from settings filled
-   * with zero and then with one bytes before, so that no reference value can match
-   * bytes the library did not write */
+  /* check that every logical is read back under its own name, only one is set at a
+   * time so that swapped logicals can be told apart */
   bool ok = true;
+  static const char *logicals[] = {"initialized", "history_on_disk"};
+  const int n_logicals = sizeof logicals / sizeof *logicals;
+  for (int i = 0; i < n_logicals; i++) {
+    density_qn_settings_type s = {0};
+    get_reference_density_qn_values(&s, logicals[i]);
+    const c_bool *read[] = {&s.initialized, &s.history_on_disk};
+    _Static_assert(sizeof read / sizeof *read == sizeof logicals / sizeof *logicals,
+                   "test_density_qn_settings_layout: every logical needs a name and a "
+                   "field");
+    for (int j = 0; j < n_logicals; j++) {
+      if (*read[j] != (i == j)) {
+        fprintf(stderr, "test_density_qn_settings_layout failed: Field %s misplaced.\n",
+                logicals[j]);
+        ok = false;
+      }
+    }
+  }
+
+  /* check that every other field is read back under its own name, from settings
+   * filled with zero and then with one bytes before, so that no reference value can
+   * match bytes the library did not write */
   for (int fill = 0; fill < 2; fill++) {
     density_qn_settings_type s;
     memset(&s, fill, sizeof(s));
-    get_reference_density_qn_values(&s);
+    get_reference_density_qn_values(&s, NULL);
     reference_field_fn *lookup = reference_density_qn_field;
     const char *test_name = "test_density_qn_settings_layout";
     ok &= check_settings_field(lookup, (uintptr_t)s.logger, "logger", test_name);
-    ok &= check_settings_field(lookup, s.initialized, "initialized", test_name);
     ok &= check_settings_field(lookup, s.verbose, "verbose", test_name);
     ok &= check_settings_keyword(lookup, s.qn_method, "qn_method", test_name);
     ok &= check_settings_field(lookup, (uintptr_t)s.context, "context", test_name);

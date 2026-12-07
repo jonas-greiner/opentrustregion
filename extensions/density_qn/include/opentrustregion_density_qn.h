@@ -33,6 +33,7 @@ typedef density_qn_evaluate_dm_fn *density_qn_evaluate_dm_fp;
 typedef struct {
   logger_fp logger;
   c_bool initialized;
+  c_bool history_on_disk;
   c_int verbose;
   char qn_method[OTR_KW_LEN + 1];
   void *context;

@@ -67,6 +67,7 @@ fortran_tests = {
         "channel_combined_columns",
         "channel_products",
         "channel_split_columns",
+        "close_history_file",
         "combine_channels",
         "congruence_transform",
         "construct_density_qn_mo",
@@ -107,6 +108,7 @@ fortran_tests = {
         "precond_density_qn",
         "precond_pd_density_qn",
         "prepend",
+        "read_entry",
         "rebase_dirs",
         "rebuild_stale_hess_model",
         "response_gram",
@@ -525,11 +527,12 @@ class DensityQNPyIntegrationTests(unittest.TestCase):
         """
         this function solves the toy model with density QN, built through the density
         QN factory on the objects of both orbital bases in the closed and the open
-        shell, compares with the minimum the exact Hessian of the orbital basis reaches,
-        checks that a failure of the response function of the orbital basis, which the
-        exact Hessian of the stability check reaches through the orbital basis object,
-        is in the causes of the error of a solve and that the density QN and the orbital
-        basis object are released once nothing keeps them alive
+        shell, with the history in memory and on disk, compares with the minimum the
+        exact Hessian of the orbital basis reaches, checks that a failure of the
+        response function of the orbital basis, which the exact Hessian of the
+        stability check reaches through the orbital basis object, is in the causes of
+        the error of a solve and that the density QN and the orbital basis object are
+        released once nothing keeps them alive
         """
         test_passed = True
 
@@ -558,62 +561,74 @@ class DensityQNPyIntegrationTests(unittest.TestCase):
                     continue
                 exact_energy = run.state.func
 
-                # wire the settings with a new orbital basis object and set the exact
-                # Hessian linear transformation its orbital update returns at the
-                # starting orbitals for the stability check, before the density QN
-                # factory wires them with density QN
-                run, update_orbs_basis, _ = setup_basis_run(n_particle)
-                releases = [run.settings._extension_owner.release]
-                _, hess_x = update_orbs_basis(
-                    np.zeros(run.n_param), np.empty(run.n_param), np.empty(run.n_param)
-                )
-                run.settings.stability_hess_x = hess_x
-                update_orbs, obj_func = density_qn_factory(
-                    run.density_qn_evaluate_dm, run.settings, run.state
-                )
-                releases.append(run.settings._extension_owner.release)
-
-                # solve with density QN, which reaches the same minimum
-                test_passed &= run.solve(
-                    update_orbs,
-                    obj_func,
-                    "test_density_qn_factory_py",
-                    case_name,
-                    density_qn=True,
-                )
-                if not np.isclose(run.state.func, exact_energy, rtol=0.0, atol=1e-8):
-                    print(
-                        " test_density_qn_factory_py failed: Minimum differs from the "
-                        f"one of the exact Hessian for the {case_name} case."
+                # solve with density QN with the history in memory and on disk
+                for history_on_disk in (False, True):
+                    storage_case_name = (
+                        f"{case_name} {'on disk' if history_on_disk else 'in memory'}"
                     )
-                    test_passed = False
 
-                # a failure of the response function of the orbital basis, which the
-                # exact Hessian of the stability check calls through a call of its own
-                # into the orbital basis object, is in the causes of the error the
-                # solver raises
-                failure = ValueError("response failure")
-                run.response_failure = failure
-                failure_reported = False
-                try:
-                    solver(update_orbs, obj_func, run.n_param, run.settings)
-                except RuntimeError as e:
-                    failure_reported = in_causes(failure, e)
-                if not failure_reported:
-                    print(
-                        " test_density_qn_factory_py failed: Failure of the response "
-                        "function of the orbital basis not in the causes of the error "
-                        f"of the solver for the {case_name} case."
+                    # wire the settings with a new orbital basis object and set the
+                    # exact Hessian linear transformation its orbital update returns at
+                    # the starting orbitals for the stability check, before the density
+                    # QN factory wires them with density QN
+                    run, update_orbs_basis, _ = setup_basis_run(n_particle)
+                    releases = [run.settings._extension_owner.release]
+                    _, hess_x = update_orbs_basis(
+                        np.zeros(run.n_param),
+                        np.empty(run.n_param),
+                        np.empty(run.n_param),
                     )
-                    test_passed = False
+                    run.settings.stability_hess_x = hess_x
+                    settings = DensityQNSettings()
+                    settings.history_on_disk = history_on_disk
+                    update_orbs, obj_func = density_qn_factory(
+                        run.density_qn_evaluate_dm, run.settings, run.state, settings
+                    )
+                    releases.append(run.settings._extension_owner.release)
 
-                # the failure refers to the run through its traceback, so it is dropped
-                # before checking that the objects are released
-                run.response_failure = None
-                del run, update_orbs, obj_func, update_orbs_basis, hess_x, failure
-                test_passed &= check_released(
-                    releases, "test_density_qn_factory_py", case_name
-                )
+                    # solve with density QN, which reaches the same minimum
+                    test_passed &= run.solve(
+                        update_orbs,
+                        obj_func,
+                        "test_density_qn_factory_py",
+                        storage_case_name,
+                        density_qn=True,
+                    )
+                    if not np.isclose(
+                        run.state.func, exact_energy, rtol=0.0, atol=1e-8
+                    ):
+                        print(
+                            " test_density_qn_factory_py failed: Minimum differs from the "
+                            f"one of the exact Hessian for the {storage_case_name} case."
+                        )
+                        test_passed = False
+
+                    # a failure of the response function of the orbital basis, which
+                    # the exact Hessian of the stability check calls through a call of
+                    # its own into the orbital basis object, is in the causes of the
+                    # error the solver raises
+                    failure = ValueError("response failure")
+                    run.response_failure = failure
+                    failure_reported = False
+                    try:
+                        solver(update_orbs, obj_func, run.n_param, run.settings)
+                    except RuntimeError as e:
+                        failure_reported = in_causes(failure, e)
+                    if not failure_reported:
+                        print(
+                            " test_density_qn_factory_py failed: Failure of the response "
+                            "function of the orbital basis not in the causes of the error "
+                            f"of the solver for the {storage_case_name} case."
+                        )
+                        test_passed = False
+
+                    # the failure refers to the run through its traceback, so it is
+                    # dropped before checking that the objects are released
+                    run.response_failure = None
+                    del run, update_orbs, obj_func, update_orbs_basis, hess_x, failure
+                    test_passed &= check_released(
+                        releases, "test_density_qn_factory_py", storage_case_name
+                    )
 
         self.assertTrue(test_passed, "test_density_qn_factory_py failed")
         print(" test_density_qn_factory_py PASSED")
@@ -628,8 +643,11 @@ class DensityQNPyIntegrationTests(unittest.TestCase):
             check_settings_layout(
                 "test_density_qn_settings_layout",
                 DensityQNSettings,
-                lib.get_reference_density_qn_values,
+                lambda settings_c: lib.get_reference_density_qn_values(
+                    settings_c, None
+                ),
                 lib.reference_density_qn_field,
+                lib.get_reference_density_qn_values,
             ),
             "test_density_qn_settings_layout failed",
         )

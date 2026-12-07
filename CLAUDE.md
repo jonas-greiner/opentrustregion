@@ -491,7 +491,9 @@ the origin parameters).
   and is transformed once on entry. What it holds is recorded explicitly: the `step` of a
   trial point (`find_trial`), `current_in_history`, and exact-exchange or non-linear
   potentials that vanish, which an entry marks (`exchange_vanishes`,
-  `nonlinear_vanishes`) rather than stores.
+  `nonlinear_vanishes`) rather than stores. Entries are written only by `prepend` and
+  their triangles read only through `read_entry`, so that `history_on_disk` works
+  everywhere.
 - The history columns are the full difference matrices, never their occupied-virtual
   blocks; only the packed columns are ov blocks.
 - The MO basis exploits the small number of occupied orbitals; the OAO basis is meant for

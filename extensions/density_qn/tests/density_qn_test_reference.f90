@@ -18,11 +18,11 @@ module otr_density_qn_test_reference
 
     implicit none
 
-    ! reference density QN settings, those shared by the orbital bases and a QN method
-    ! other than the default
+    ! reference density QN settings, those shared by the orbital bases and values other
+    ! than the defaults in the fields of density QN
     type(density_qn_settings_type), parameter :: ref_density_qn_settings = &
         density_qn_settings_type(orbital_settings_type=ref_orbital_settings, &
-                                 qn_method="sym_arh")
+                                 history_on_disk=.true., qn_method="sym_arh")
 
     ! warning the C factory prints for density QN settings that were not initialized,
     ! as a null-terminated string for the C integration tests
@@ -338,23 +338,39 @@ contains
 
     end function check_density_qn_evaluate_dm_c_funptr
 
-    subroutine get_reference_density_qn_values(values_out) bind(C)
+    subroutine get_reference_density_qn_values(values_out, true_logical) bind(C)
         !
         ! this subroutine exports the reference density QN settings as C settings whose
         ! fields are set one by one without the conversion routines under test, the
-        ! logging function and the host context are set to distinct addresses
+        ! logging function and the host context are set to distinct addresses, and if
+        ! the name of a logical is given, only this logical is set so that the layout
+        ! and conversion tests can tell swapped logicals apart, otherwise the logicals
+        ! take their reference values
         !
         use otr_density_qn_c_interface, only: density_qn_settings_type_c
-        use test_reference, only: ref_character_to_c
+        use test_reference, only: ref_character_to_c, ref_character_from_c
 
         type(density_qn_settings_type_c), intent(inout) :: values_out
+        character(kind=c_char), intent(in), optional :: true_logical(*)
+
+        character(len=:), allocatable :: name
 
         ! set logging function and host context to distinct addresses
         values_out%logger = transfer(1_c_intptr_t, c_null_funptr)
         values_out%context = transfer(2_c_intptr_t, c_null_ptr)
 
-        ! set logical, integer and keyword
-        values_out%initialized = .true.
+        ! set logicals
+        name = ""
+        if (present(true_logical)) name = ref_character_from_c(true_logical)
+        if (len(name) == 0) then
+            values_out%initialized = .true.
+            values_out%history_on_disk = ref_density_qn_settings%history_on_disk
+        else
+            values_out%initialized = name == "initialized"
+            values_out%history_on_disk = name == "history_on_disk"
+        end if
+
+        ! set integer and keyword
         values_out%verbose = int(ref_density_qn_settings%verbose, kind=c_ip)
         values_out%qn_method = ref_character_to_c(ref_density_qn_settings%qn_method)
 
@@ -391,6 +407,8 @@ contains
             field_value = real(transfer(values%context, 0_c_intptr_t), kind=c_rp)
         case ("initialized")
             field_value = merge(1.0_c_rp, 0.0_c_rp, values%initialized)
+        case ("history_on_disk")
+            field_value = merge(1.0_c_rp, 0.0_c_rp, values%history_on_disk)
         case ("verbose")
             field_value = values%verbose
         case ("qn_method")
@@ -428,6 +446,7 @@ contains
 
         equal_density_qn = &
             lhs%orbital_settings_type == rhs%orbital_settings_type .and. &
+            (lhs%history_on_disk .eqv. rhs%history_on_disk) .and. &
             lhs%qn_method == rhs%qn_method
 
     end function equal_density_qn
@@ -456,7 +475,9 @@ contains
         type(density_qn_settings_type), intent(in) :: rhs
 
         equal_density_qn_c = &
-            lhs_c%initialized .and. lhs_c%verbose == rhs%verbose .and. &
+            lhs_c%initialized .and. &
+            (logical(lhs_c%history_on_disk) .eqv. rhs%history_on_disk) .and. &
+            lhs_c%verbose == rhs%verbose .and. &
             ref_character_from_c(lhs_c%qn_method) == trim(rhs%qn_method)
 
     end function equal_density_qn_c

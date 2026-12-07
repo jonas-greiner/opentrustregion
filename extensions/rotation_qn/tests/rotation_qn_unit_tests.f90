@@ -1715,12 +1715,7 @@ contains
     logical(c_bool) function test_build_model_rotation_qn() bind(C)
         !
         ! this function tests the subroutine which builds the model of the updating
-        ! scheme from the history, for the SR1 and the BFGS scheme: the model is the
-        ! recursive update of a dense matrix by the scheme, the initial Hessian is
-        ! applied with the host context to the step of every pair, the pairs the scheme
-        ! skips are dropped from the history, whose other pairs keep their order, and a
-        ! failing initial Hessian leaves the history whole
-
+        ! scheme from the history
         !
         use otr_common, only: error_init_hess
         use otr_common_mock, only: init_hess_diag

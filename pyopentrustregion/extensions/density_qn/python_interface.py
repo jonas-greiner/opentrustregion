@@ -73,6 +73,7 @@ class DensityQNSettingsC(Structure):
     _fields_ = [
         ("logger", c_void_p),
         ("initialized", c_bool),
+        ("history_on_disk", c_bool),
         ("verbose", c_int),
         ("qn_method", c_char * (kw_len + 1)),
         ("context", c_void_p),

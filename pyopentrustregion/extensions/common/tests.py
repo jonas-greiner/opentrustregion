@@ -410,21 +410,40 @@ def settings_hold_reference(test_name, settings, lookup):
     return test_passed
 
 
-def check_settings_layout(test_name, settings, export, lookup):
+def check_settings_layout(test_name, settings, export, lookup, export_logical=None):
     """
     this function checks that every field of the ctypes structure of the settings of
     an extension is read back under its own name from C settings whose fields Fortran
     sets one by one to the reference values, compared against the value the lookup
     function returns for the field's name, so that a stray field is caught as well as
     a misplaced one, with the settings filled with zero and then with one bytes
-    before, so that no reference value can match bytes Fortran did not write
+    before, so that no reference value can match bytes Fortran did not write; with a
+    function exporting the reference values with only the named logical set, the
+    logicals are instead checked one at a time, so that swapped logicals can be told
+    apart
     """
     test_passed = True
+    logicals = []
+    if export_logical is not None:
+        logicals = [
+            name
+            for name, field_type in settings.c_struct._fields_
+            if field_type == c_bool
+        ]
+    for true_logical in logicals:
+        settings_c = settings.c_struct()
+        export_logical(byref(settings_c), true_logical.encode())
+        for name in logicals:
+            if getattr(settings_c, name) != (name == true_logical):
+                print(f" {test_name} failed: Field {name} misplaced.")
+                test_passed = False
     for fill in (0, 1):
         settings_c = settings.c_struct()
         memset(addressof(settings_c), fill, sizeof(settings_c))
         export(byref(settings_c))
         for name, field_type in settings.c_struct._fields_:
+            if name in logicals:
+                continue
             value = getattr(settings_c, name)
             if field_type == c_void_p:
                 value = value or 0

@@ -11,6 +11,7 @@ module otr_density_qn_unit_tests
     use otr_common_unit_tests, only: mock_orbital_basis_type
     use otr_density_qn, only: density_qn_mo_type
     use, intrinsic :: iso_c_binding, only: c_bool, c_loc, c_associated, c_ptr
+    use, intrinsic :: iso_fortran_env, only: int64
 
     implicit none
 
@@ -4796,12 +4797,7 @@ contains
     logical(c_bool) function test_store_low_rank_dirs() bind(C)
         !
         ! this function tests the subroutine which stores a block of the directions of
-        ! the low-rank part of the approximate Hessian: for every QN method, it has to
-        ! store nothing for an empty block, allocate the expansion directions, and for
-        ! standard ARH alone the projection directions, for the numbers of linear and
-        ! non-linear directions of the object, store every block the method uses
-        ! rebased into the columns the method gives it, also from an offset within the
-        ! block, and leave the directions unchanged for a block the method does not use
+        ! the low-rank part of the approximate Hessian
         !
         use otr_density_qn, only: density_qn_type, density_qn_oao_type, qn_methods, &
                                   dm_dirs_block, linear_potential_dirs_block, &
@@ -4855,6 +4851,7 @@ contains
         density_qn%n_linear_dirs = n_linear
         density_qn%n_nonlinear_dirs = n_nonlinear
 
+        ! loop over every QN method
         do i_method = 1, size(qn_methods)
             case_qn_method = trim(qn_methods(i_method))
             density_qn%settings%qn_method = case_qn_method
@@ -5273,9 +5270,7 @@ contains
         !
         ! this function tests the function which builds the A = S^T Y matrix of a
         ! single part of the response and congruence-transforms it into the
-        ! orthonormalized basis of that part: undoing the transform by left- and
-        ! right-multiplying by chol again must reproduce the gathered, reordered raw
-        ! symmetrized matrix exactly
+        ! orthonormalized basis of that part
         !
         use otr_density_qn, only: build_a_transformed
 
@@ -5299,6 +5294,9 @@ contains
         map = [2, 3, 1]
         chol = generate_random_cholesky_factor(n_diff)
 
+        ! generate A matrix and determine if undoing the transform by left- and
+        ! right-multiplying by the Cholesky factor again reproduces the gathered,
+        ! reordered raw symmetrized matrix
         a_t = build_a_transformed(dm_cols, v_cols, map, chol)
         if (size(a_t, 1) /= n_diff .or. size(a_t, 2) /= n_diff) then
             write(stderr, *) "test_build_a_transformed failed: Incorrect dimensions."
@@ -5319,11 +5317,7 @@ contains
         !
         ! this function tests the function which builds the cross-channel-symmetrized
         ! open-shell A = S^T Y matrix of the linear response from the same-spin and
-        ! opposite-spin products and congruence-transforms it: undoing that transform
-        ! must reproduce the gathered, reordered raw block matrix, whose diagonal
-        ! blocks hold the symmetrized same-spin products and whose off-diagonal blocks
-        ! hold the cross-symmetrized opposite-spin ones, while the other blocks of the
-        ! products are ignored
+        ! opposite-spin products and congruence-transforms it
         !
         use otr_density_qn, only: build_a_block_linear_os
         use otr_common_test_reference, only: n_particle
@@ -5343,7 +5337,8 @@ contains
         call random_number(same_products)
         call random_number(opposite_products)
 
-        ! each diagonal block holds the symmetrized same-spin products of one channel
+        ! each diagonal block holds the symmetrized same-spin products of one channel,
+        ! the other blocks of the same-spin products are ignored
         do j = 1, 2
             lo = (j - 1) * n_diff + 1
             hi = j * n_diff
@@ -5363,7 +5358,8 @@ contains
         map = [4, 1, 6, 2, 5, 3]
         chol = generate_random_cholesky_factor(n_col)
 
-        ! generate A matrix and verify
+        ! generate A matrix and determine if undoing the transform reproduces the
+        ! gathered, reordered raw block matrix
         a_block = build_a_block_linear_os(same_products, opposite_products, map, chol)
         if (size(a_block, 1) /= n_col .or. size(a_block, 2) /= n_col) then
             write(stderr, *) "test_build_a_block_linear_os failed: Incorrect "// &
@@ -5391,9 +5387,7 @@ contains
     logical(c_bool) function test_build_a_block_nonlinear_os() bind(C)
         !
         ! this function tests the function which builds the open-shell A = S^T Y matrix
-        ! of the non-linear response and congruence-transforms it: the non-linear
-        ! response has no opposite-spin counterpart, so the off-diagonal blocks must
-        ! vanish and only the symmetrized per-channel diagonal blocks survive
+        ! of the non-linear response and congruence-transforms it
         !
         use otr_density_qn, only: build_a_block_nonlinear_os
         use otr_common_test_reference, only: n_particle
@@ -5417,8 +5411,9 @@ contains
         rows = reshape([1_ip, n_rows(1), &
                         n_rows(1) + 1_ip, sum(n_rows)], [2, 2])
 
-        ! only the diagonal blocks are populated, each holding the symmetrized
-        ! non-linear contribution of one channel
+        ! the non-linear response has no opposite-spin counterpart, so only the
+        ! diagonal blocks are populated, each holding the symmetrized non-linear
+        ! contribution of one channel
         expected_a_block = 0.0_rp
         do j = 1, 2
             lo = (j - 1) * n_diff + 1
@@ -5432,7 +5427,8 @@ contains
         map = [4, 1, 6, 2, 5, 3]
         chol = generate_random_cholesky_factor(n_col)
 
-        ! generate A matrix and verify
+        ! generate A matrix and determine if undoing the transform reproduces the
+        ! gathered, reordered raw block matrix
         a_block = build_a_block_nonlinear_os(dm_cols, v_nonlinear_cols, rows, map, chol)
         if (size(a_block, 1) /= n_col .or. size(a_block, 2) /= n_col) then
             write(stderr, *) "test_build_a_block_nonlinear_os failed: Incorrect "// &
@@ -5802,9 +5798,7 @@ contains
         !
         ! this function tests the subroutine which re-expresses a set of packed
         ! history-direction columns in the orthonormalized basis defined by a Cholesky
-        ! factor into the given columns: selecting, reordering and right-dividing by
-        ! the factor should be exactly undone by right-multiplying by the factor again,
-        ! and the columns around the given ones have to stay unchanged
+        ! factor into the given columns
         !
         use otr_density_qn, only: rebase_dirs
 
@@ -5834,6 +5828,8 @@ contains
                 "invert back to the gathered, reordered original columns."
             test_rebase_dirs = .false.
         end if
+
+        ! determine if the columns around the given ones are unchanged
         if (.not. all(is_close(rebased(:, 1), saved(:, 1), 0.0_rp)) .or. .not. all( &
             is_close(rebased(:, n_accepted + 2:), saved(:, n_accepted + 2:), 0.0_rp))) &
             then
@@ -5847,8 +5843,7 @@ contains
     logical(c_bool) function test_congruence_transform() bind(C)
         !
         ! this function tests the function which applies the congruence transformation
-        ! A -> R^-T (P A P^T) R^-1: undoing it by left- and right-multiplying by the
-        ! same factor must reproduce the gathered, reordered original matrix exactly
+        ! A -> R^-T (P A P^T) R^-1
         !
         use otr_density_qn, only: congruence_transform
         use opentrustregion_unit_tests, only: generate_random_symm_matrix
@@ -5868,6 +5863,9 @@ contains
         map = [3, 1]
         a_gathered = a(map, map)
 
+        ! call routine and determine if the result is symmetric and if undoing the
+        ! transformation by left- and right-multiplying by the same factor reproduces
+        ! the gathered, reordered original matrix
         a_tilde = congruence_transform(a, map, chol)
         if (size(a_tilde, 1) /= n_accepted .or. size(a_tilde, 2) /= n_accepted) then
             write(stderr, *) "test_congruence_transform failed: Incorrect dimensions."
@@ -6024,10 +6022,7 @@ contains
         !
         ! this function tests the subroutine which assembles the coupling of the
         ! multisecant SR1 term of the linear potential from a Coulomb and an
-        ! exact-exchange A: both pseudoinverses with a joint noise floor, the
-        ! exact-exchange term left out without exact exchange, an exact-exchange A of
-        ! noise against the Coulomb A and negative eigenvalues not inverted, and an
-        ! empty history
+        ! exact-exchange A
         !
         use otr_density_qn, only: get_ms_jk_inv, density_qn_settings_type
         use opentrustregion_unit_tests, only: test_context_type, setup_settings
@@ -6381,7 +6376,7 @@ contains
         real(rp), allocatable :: dm_cols(:, :), v_coulomb_cols(:, :), &
                                  v_exchange_cols(:, :), v_nonlinear_cols(:, :), &
                                  v_linear_cols(:, :)
-        integer(ip) :: k
+        integer(ip) :: k, error
 
         ! assume tests pass
         test_difference_columns = .true.
@@ -6414,7 +6409,12 @@ contains
         ! flattened differences
         call density_qn%difference_columns( &
             dm=dm_cols, v_coulomb=v_coulomb_cols, v_exchange=v_exchange_cols, &
-            v_nonlinear=v_nonlinear_cols, v_linear=v_linear_cols)
+            v_nonlinear=v_nonlinear_cols, v_linear=v_linear_cols, error=error)
+        if (error /= 0) then
+            write(stderr, *) "test_difference_columns failed: Produced error."
+            test_difference_columns = .false.
+            return
+        end if
         call check_columns(dm_cols, 1_ip, "density matrix")
         call check_columns(v_coulomb_cols, 2_ip, "Coulomb potential")
         call check_columns(v_exchange_cols, 3_ip, "exact-exchange potential")
@@ -6424,27 +6424,8 @@ contains
         ! call routine for the linear potential alone, as the ARH family does, and
         ! determine if its columns are returned without the other quantities
         deallocate(v_linear_cols)
-        call density_qn%difference_columns(v_linear=v_linear_cols)
+        call density_qn%difference_columns(v_linear=v_linear_cols, error=error)
         call check_columns(v_linear_cols, 5_ip, "linear potential alone")
-
-        ! mark the exact-exchange and non-linear potentials of the last entry as
-        ! vanishing rather than stored, call routine for the potentials and determine
-        ! if the marked potentials count as zero
-        deallocate(density_qn%history(n_list)%v_exchange, &
-                   density_qn%history(n_list)%v_nonlinear, v_exchange_cols, &
-                   v_nonlinear_cols, v_linear_cols)
-        density_qn%history(n_list)%exchange_vanishes = .true.
-        density_qn%history(n_list)%nonlinear_vanishes = .true.
-        expected(:, :, n_list, 3:4) = -current(:, :, 3:4)
-        expected(:, :, n_list, 5) = expected(:, :, n_list, 2) - &
-                                    expected(:, :, n_list, 3)
-        call density_qn%difference_columns(v_exchange=v_exchange_cols, &
-                                           v_nonlinear=v_nonlinear_cols, &
-                                           v_linear=v_linear_cols)
-        call check_columns(v_exchange_cols, 3_ip, "vanishing exact-exchange potential")
-        call check_columns(v_nonlinear_cols, 4_ip, "vanishing non-linear potential")
-        call check_columns(v_linear_cols, 5_ip, &
-                           "linear potential with a vanishing exact exchange")
 
     contains
 
@@ -6476,6 +6457,139 @@ contains
         end subroutine check_columns
 
     end function test_difference_columns
+
+    logical(c_bool) function test_read_entry() bind(C)
+        !
+        ! this function tests the subroutine which returns the triangles of the
+        ! requested quantities of a history entry
+        !
+        use otr_common_test_reference, only: n_particle
+
+        integer(ip), parameter :: n_hist = 2, n_tri = n_hist * (n_hist + 1) / 2, &
+                                  n_list = 2
+
+        real(rp) :: values(n_tri, n_particle, 4, n_list)
+
+        ! assume tests pass
+        test_read_entry = .true.
+
+        ! generate the random triangles of every quantity of every entry, of which the
+        ! second marks its exact-exchange potential as vanishing
+        call random_number(values)
+        values(:, :, 3, 2) = 0.0_rp
+
+        ! read every quantity of both entries with the history in memory and on disk
+        call check_storage(.false.)
+        call check_storage(.true.)
+
+    contains
+
+        subroutine check_storage(on_disk)
+            !
+            ! this subroutine sets up the entries with the history in memory or on disk
+            ! and checks the triangles read for every quantity of them
+            !
+            use opentrustregion_unit_tests, only: test_context_type, setup_error_logging
+
+            logical, intent(in) :: on_disk
+
+            type(test_context_type), target :: context
+            type(recording_density_qn_type) :: density_qn
+            real(rp) :: triangles(n_tri, n_particle, 4)
+            integer :: units
+            integer(ip) :: k, i_variant, error, errors(4)
+            character(len=:), allocatable :: place, variant
+
+            ! set up the density QN object with the history in memory or on disk, the
+            ! second entry with its exact-exchange potential marked as vanishing and,
+            ! on disk, written before the first, without its exact-exchange potential
+            place = "in memory"
+            if (on_disk) place = "on disk"
+            call setup_error_logging(density_qn%settings, context)
+            density_qn%settings%history_on_disk = on_disk
+            allocate(density_qn%history(n_list))
+            density_qn%history(2)%exchange_vanishes = .true.
+            if (on_disk) then
+                open(newunit=density_qn%history_file%unit, status="scratch", &
+                     access="stream", form="unformatted")
+                density_qn%history_file%opened = .true.
+                inquire(iolength=units) triangles(:, :, 1)
+                density_qn%history(2)%position = 1
+                write(density_qn%history_file%unit, pos=1) values(:, :, 1, 2), &
+                    values(:, :, 2, 2), values(:, :, 4, 2)
+                density_qn%history(1)%position = 1 + 3 * units
+                write(density_qn%history_file%unit, &
+                      pos=density_qn%history(1)%position) values(:, :, :, 1)
+                density_qn%history_file%end = 1 + 7 * units
+            else
+                do k = 1, n_list
+                    density_qn%history(k)%dm = values(:, :, 1, k)
+                    density_qn%history(k)%v_coulomb = values(:, :, 2, k)
+                    density_qn%history(k)%v_nonlinear = values(:, :, 4, k)
+                end do
+                density_qn%history(1)%v_exchange = values(:, :, 3, 1)
+            end if
+
+            ! call routine for both entries with all quantities requested together and
+            ! with every quantity requested alone, into triangles filled with values no
+            ! quantity holds, and determine if the triangles are those of the
+            ! quantities, zero for the vanishing one
+            do k = 1, n_list
+                do i_variant = 1, 2
+                    triangles = -1.0_rp
+                    if (i_variant == 1) then
+                        variant = "together"
+                        call density_qn%read_entry( &
+                            k, dm=triangles(:, :, 1), v_coulomb=triangles(:, :, 2), &
+                            v_exchange=triangles(:, :, 3), &
+                            v_nonlinear=triangles(:, :, 4), error=error)
+                    else
+                        variant = "alone"
+                        call density_qn%read_entry(k, dm=triangles(:, :, 1), &
+                                                   error=errors(1))
+                        call density_qn%read_entry(k, v_coulomb=triangles(:, :, 2), &
+                                                   error=errors(2))
+                        call density_qn%read_entry(k, v_exchange=triangles(:, :, 3), &
+                                                   error=errors(3))
+                        call density_qn%read_entry(k, v_nonlinear=triangles(:, :, 4), &
+                                                   error=errors(4))
+                        error = maxval(abs(errors))
+                    end if
+                    if (error /= 0) then
+                        write(stderr, *) "test_read_entry failed: Produced error "// &
+                            "for quantities requested "//variant// &
+                            " with the history "//place//"."
+                        test_read_entry = .false.
+                    else if (.not. all(is_close(triangles, values(:, :, :, k), &
+                                                0.0_rp))) then
+                        write(stderr, *) "test_read_entry failed: Incorrect "// &
+                            "triangles for quantities requested "//variant// &
+                            " with the history "//place//"."
+                        test_read_entry = .false.
+                    end if
+                end do
+            end do
+
+            ! call routine for an entry whose position lies behind the end of the file
+            ! and determine if an error is returned with an error message
+            if (on_disk) then
+                density_qn%history(1)%position = density_qn%history_file%end
+                call density_qn%read_entry(1, dm=triangles(:, :, 1), error=error)
+                if (error == 0) then
+                    write(stderr, *) "test_read_entry failed: No error produced "// &
+                        "for a position behind the end of the file."
+                    test_read_entry = .false.
+                end if
+                if (context%log_message == "") then
+                    write(stderr, *) "test_read_entry failed: No error message "// &
+                        "printed for a position behind the end of the file."
+                    test_read_entry = .false.
+                end if
+            end if
+
+        end subroutine check_storage
+
+    end function test_read_entry
 
     logical(c_bool) function test_history_channel_rows() bind(C)
         !
@@ -6517,108 +6631,225 @@ contains
     logical(c_bool) function test_prepend() bind(C)
         !
         ! this function tests the subroutine which prepends an entry of the triangles
-        ! of a density matrix and its potentials and, for a trial point, its step to a
-        ! history, which has to mark vanishing exact-exchange and non-linear potentials
-        ! rather than store them and move the existing entries rather than copy them
+        ! of a density matrix and its potentials and, for a trial point, its step to
+        ! the history
         !
-        use otr_density_qn, only: prepend, history_entry_type
-
         integer(ip), parameter :: n_entries = 3, n_param_entry = 2
 
-        type(history_entry_type), allocatable, target :: history(:)
         real(rp) :: matrices(3, 1, 4, n_entries), steps(n_param_entry, n_entries)
-        type(c_ptr) :: storage(5)
-        integer(ip) :: k
 
         ! assume tests pass
         test_prepend = .true.
 
-        ! prepend random entries to an empty history, the latest first, all but the
-        ! last with a step, as for trial points, the first with vanishing
-        ! exact-exchange and non-linear potentials, and keep the storage of the first
-        ! entry before the last call
-        allocate(history(0))
+        ! generate random entries, the first with vanishing exact-exchange and
+        ! non-linear potentials, and random steps
         call random_number(matrices)
         matrices(:, :, 3:4, 1) = 0.0_rp
         call random_number(steps)
-        do k = 1, n_entries
-            if (k < n_entries) then
-                call prepend(history, matrices(:, :, 1, k), matrices(:, :, 2, k), &
-                             matrices(:, :, 3, k), matrices(:, :, 4, k), steps(:, k))
-            else
-                storage = [c_loc(history(1)%dm), c_loc(history(1)%v_coulomb), &
-                           c_loc(history(1)%v_exchange), &
-                           c_loc(history(1)%v_nonlinear), c_loc(history(1)%step)]
-                call prepend(history, matrices(:, :, 1, k), matrices(:, :, 2, k), &
-                             matrices(:, :, 3, k), matrices(:, :, 4, k))
+
+        ! prepend the entries with the history in memory and on disk
+        call check_storage(.false.)
+        call check_storage(.true.)
+
+    contains
+
+        subroutine check_storage(on_disk)
+            !
+            ! this subroutine prepends the entries to an empty history in memory or on
+            ! disk and checks the history
+            !
+            logical, intent(in) :: on_disk
+
+            type(recording_density_qn_type), target :: density_qn
+            real(rp) :: stored(3, 1, 4)
+            type(c_ptr) :: storage(5)
+            integer :: units
+            integer(int64) :: position
+            integer(ip) :: k, error
+            character(len=:), allocatable :: place
+
+            ! prepend the entries to an empty history, the latest first, all but the
+            ! last with a step, as for trial points, and keep the storage of the first
+            ! entry before the last call, which holds its triangles only in memory
+            place = "in memory"
+            if (on_disk) place = "on disk"
+            density_qn%settings%history_on_disk = on_disk
+            allocate(density_qn%history(0))
+            do k = 1, n_entries
+                if (k < n_entries) then
+                    call density_qn%prepend( &
+                        matrices(:, :, 1, k), matrices(:, :, 2, k), &
+                        matrices(:, :, 3, k), matrices(:, :, 4, k), error, steps(:, k))
+                else
+                    if (.not. on_disk) &
+                        storage = [c_loc(density_qn%history(1)%dm), &
+                                   c_loc(density_qn%history(1)%v_coulomb), &
+                                   c_loc(density_qn%history(1)%v_exchange), &
+                                   c_loc(density_qn%history(1)%v_nonlinear), &
+                                   c_loc(density_qn%history(1)%step)]
+                    call density_qn%prepend( &
+                        matrices(:, :, 1, k), matrices(:, :, 2, k), &
+                        matrices(:, :, 3, k), matrices(:, :, 4, k), error)
+                end if
+                if (error /= 0) then
+                    write(stderr, *) "test_prepend failed: Produced error for the "// &
+                        "history "//place//"."
+                    test_prepend = .false.
+                    return
+                end if
+            end do
+
+            ! determine if the history holds the entries in this order, with the steps
+            ! of the entries given one and the vanishing potentials of the first marked
+            ! rather than stored
+            if (size(density_qn%history) /= n_entries) then
+                write(stderr, *) "test_prepend failed: Incorrect number of entries "// &
+                    "for the history "//place//"."
+                test_prepend = .false.
+                return
             end if
-        end do
+            inquire(iolength=units) stored(:, :, 1)
+            position = 1
+            do k = 1, n_entries
+                associate (point => density_qn%history(n_entries + 1 - k))
+                    if ((point%exchange_vanishes .neqv. k == 1) .or. &
+                        (point%nonlinear_vanishes .neqv. k == 1)) then
+                        write(stderr, *) "test_prepend failed: Potentials marked "// &
+                            "wrongly as vanishing for the history "//place//"."
+                        test_prepend = .false.
+                    end if
+                    if (k == n_entries) then
+                        if (allocated(point%step)) then
+                            write(stderr, *) "test_prepend failed: Step held by an "// &
+                                "entry given none."
+                            test_prepend = .false.
+                        end if
+                    else if (.not. allocated(point%step)) then
+                        write(stderr, *) "test_prepend failed: Step not held."
+                        test_prepend = .false.
+                    else if (.not. all(is_close(point%step, steps(:, k), 0.0_rp))) then
+                        write(stderr, *) "test_prepend failed: Incorrect step."
+                        test_prepend = .false.
+                    end if
 
-        ! determine if the history holds the entries in this order, with the steps of
-        ! the entries given one and the vanishing potentials of the first marked rather
-        ! than stored
-        if (size(history) /= n_entries) then
-            write(stderr, *) "test_prepend failed: Incorrect number of entries."
-            test_prepend = .false.
-            return
-        end if
-        do k = 1, n_entries
-            associate (point => history(n_entries + 1 - k))
-                if (.not. ( &
-                    all(is_close(point%dm, matrices(:, :, 1, k), 0.0_rp)) .and. &
-                    all(is_close(point%v_coulomb, matrices(:, :, 2, k), 0.0_rp)))) then
-                    write(stderr, *) "test_prepend failed: Incorrect entries or order."
-                    test_prepend = .false.
-                end if
-                if (k == 1) then
-                    if (.not. (point%exchange_vanishes .and. &
-                               point%nonlinear_vanishes) .or. &
-                        allocated(point%v_exchange) .or. allocated(point%v_nonlinear)) &
+                    ! on disk, the entry holds no triangles but the position of those
+                    ! it stores, which follow the previous entry in the file
+                    if (on_disk) then
+                        if (allocated(point%dm) .or. allocated(point%v_coulomb) .or. &
+                            allocated(point%v_exchange) .or. &
+                            allocated(point%v_nonlinear)) then
+                            write(stderr, *) "test_prepend failed: Triangles held "// &
+                                "with the history on disk."
+                            test_prepend = .false.
+                        else if (point%position /= position) then
+                            write(stderr, *) "test_prepend failed: Incorrect "// &
+                                "position with the history on disk."
+                            test_prepend = .false.
+                        else
+                            stored = 0.0_rp
+                            if (k == 1) then
+                                read(density_qn%history_file%unit, pos=position) &
+                                    stored(:, :, 1:2)
+                            else
+                                read(density_qn%history_file%unit, pos=position) stored
+                            end if
+                            if (.not. all(is_close(stored, matrices(:, :, :, k), &
+                                                   0.0_rp))) then
+                                write(stderr, *) "test_prepend failed: Incorrect "// &
+                                    "triangles in the file of the history."
+                                test_prepend = .false.
+                            end if
+                        end if
+                        position = position + merge(2, 4, k == 1) * units
+                    else if (.not. ( &
+                        all(is_close(point%dm, matrices(:, :, 1, k), 0.0_rp)) .and. &
+                        all(is_close(point%v_coulomb, matrices(:, :, 2, k), 0.0_rp)))) &
                         then
-                        write(stderr, *) "test_prepend failed: Vanishing "// &
-                            "potentials not marked rather than stored."
+                        write(stderr, *) "test_prepend failed: Incorrect entries "// &
+                            "or order."
+                        test_prepend = .false.
+                    else if (k == 1) then
+                        if (allocated(point%v_exchange) .or. &
+                            allocated(point%v_nonlinear)) then
+                            write(stderr, *) "test_prepend failed: Vanishing "// &
+                                "potentials stored."
+                            test_prepend = .false.
+                        end if
+                    else if (.not. (all(is_close(point%v_exchange, &
+                                                 matrices(:, :, 3, k), 0.0_rp)) .and. &
+                                    all(is_close(point%v_nonlinear, &
+                                                 matrices(:, :, 4, k), 0.0_rp)))) then
+                        write(stderr, *) "test_prepend failed: Incorrect potentials."
                         test_prepend = .false.
                     end if
-                else if (point%exchange_vanishes .or. point%nonlinear_vanishes) then
-                    write(stderr, *) "test_prepend failed: Potentials marked as "// &
-                        "vanishing."
-                    test_prepend = .false.
-                else if (.not. (all(is_close(point%v_exchange, matrices(:, :, 3, k), &
-                                             0.0_rp)) .and. &
-                                all(is_close(point%v_nonlinear, matrices(:, :, 4, k), &
-                                             0.0_rp)))) then
-                    write(stderr, *) "test_prepend failed: Incorrect potentials."
-                    test_prepend = .false.
-                end if
-                if (k == n_entries) then
-                    if (allocated(point%step)) then
-                        write(stderr, *) "test_prepend failed: Step held by an "// &
-                            "entry given none."
-                        test_prepend = .false.
-                    end if
-                else if (.not. allocated(point%step)) then
-                    write(stderr, *) "test_prepend failed: Step not held."
-                    test_prepend = .false.
-                else if (.not. all(is_close(point%step, steps(:, k), 0.0_rp))) then
-                    write(stderr, *) "test_prepend failed: Incorrect step."
-                    test_prepend = .false.
-                end if
-            end associate
-        end do
+                end associate
+            end do
 
-        ! determine if the entry which was the first before the last call kept its
-        ! storage, so that it was moved rather than copied
-        if (.not. (c_associated(storage(1), c_loc(history(2)%dm)) .and. &
-                   c_associated(storage(2), c_loc(history(2)%v_coulomb)) .and. &
-                   c_associated(storage(3), c_loc(history(2)%v_exchange)) .and. &
-                   c_associated(storage(4), c_loc(history(2)%v_nonlinear)) .and. &
-                   c_associated(storage(5), c_loc(history(2)%step)))) then
-            write(stderr, *) "test_prepend failed: Existing entry copied rather "// &
-                "than moved."
-            test_prepend = .false.
-        end if
+            ! on disk, determine if the end of the file follows the last entry, and in
+            ! memory, if the entry which was the first before the last call kept its
+            ! storage, so that it was moved rather than copied
+            if (on_disk) then
+                if (density_qn%history_file%end /= position) then
+                    write(stderr, *) "test_prepend failed: Incorrect end of the "// &
+                        "file of the history."
+                    test_prepend = .false.
+                end if
+            else if (.not. ( &
+                c_associated(storage(1), c_loc(density_qn%history(2)%dm)) .and. &
+                c_associated(storage(2), c_loc(density_qn%history(2)%v_coulomb)) .and. &
+                c_associated(storage(3), &
+                             c_loc(density_qn%history(2)%v_exchange)) .and. &
+                c_associated(storage(4), &
+                             c_loc(density_qn%history(2)%v_nonlinear)) .and. &
+                c_associated(storage(5), c_loc(density_qn%history(2)%step)))) then
+                write(stderr, *) "test_prepend failed: Existing entry copied "// &
+                    "rather than moved."
+                test_prepend = .false.
+            end if
+
+        end subroutine check_storage
 
     end function test_prepend
+
+    logical(c_bool) function test_close_history_file() bind(C)
+        !
+        ! this function tests the subroutine which closes the file of a history on disk
+        ! when it is finalized
+        !
+        use otr_density_qn, only: history_file_type, close_history_file
+
+        type(history_file_type) :: file, unopened
+        integer :: unit
+        logical :: unit_open
+
+        ! assume tests pass
+        test_close_history_file = .true.
+
+        ! call routine for an opened scratch file and determine if it is closed
+        open(newunit=file%unit, status="scratch", access="stream", form="unformatted")
+        file%opened = .true.
+        unit = file%unit
+        call close_history_file(file)
+        inquire(unit=unit, opened=unit_open)
+        if (unit_open .or. file%opened) then
+            write(stderr, *) "test_close_history_file failed: Opened file not closed."
+            test_close_history_file = .false.
+        end if
+
+        ! call routine for a file that was never opened whose unit refers to an open
+        ! file and determine if that file stays open
+        open(newunit=unit, status="scratch", access="stream", form="unformatted")
+        unopened%unit = unit
+        call close_history_file(unopened)
+        inquire(unit=unit, opened=unit_open)
+        if (.not. unit_open) then
+            write(stderr, *) "test_close_history_file failed: Unit of a file that "// &
+                "was never opened closed."
+            test_close_history_file = .false.
+        end if
+        close(unit)
+
+    end function test_close_history_file
 
     logical(c_bool) function test_upper_to_triangle() bind(C)
         !
