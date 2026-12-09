@@ -147,34 +147,33 @@ contains
 
     end function ref_project_symm
 
-    function ref_hess_x_static_oao(x_full, fock_oo, fock_vv) result(hess_x_full)
+    function ref_hess_x_static_oao(x_full, fock_static) result(hess_x_full)
         !
         ! this function independently reproduces the static part of the Hessian in the
         ! OAO basis, (F_vv - F_oo) X - h.c. for the unpacked trial vector X of every
         ! particle channel, before its projection, scaling and packing
         !
-        real(rp), intent(in) :: x_full(:, :, :), fock_oo(:, :, :), fock_vv(:, :, :)
+        real(rp), intent(in) :: x_full(:, :, :), fock_static(:, :, :)
         real(rp) :: hess_x_full(size(x_full, 1), size(x_full, 2), size(x_full, 3))
 
         integer(ip) :: i
 
         do i = 1, size(x_full, 3, kind=ip)
-            hess_x_full(:, :, i) = matmul(fock_vv(:, :, i) - fock_oo(:, :, i), &
-                                          x_full(:, :, i))
+            hess_x_full(:, :, i) = matmul(fock_static(:, :, i), x_full(:, :, i))
             hess_x_full(:, :, i) = hess_x_full(:, :, i) - &
                                    transpose(hess_x_full(:, :, i))
         end do
 
     end function ref_hess_x_static_oao
 
-    function ref_hess_x_oao(x_full, response, dm_oao, fock_oo, fock_vv, n_param) &
+    function ref_hess_x_oao(x_full, response, dm_oao, fock_static, n_param) &
         result(hess_x)
         !
         ! this function assembles a Hessian linear transformation in the OAO basis from
         ! a given response contribution
         !
         real(rp), intent(in) :: x_full(:, :, :), response(:, :, :), dm_oao(:, :, :), &
-                                fock_oo(:, :, :), fock_vv(:, :, :)
+                                fock_static(:, :, :)
         integer(ip), intent(in) :: n_param
         real(rp) :: hess_x(n_param)
 
@@ -185,28 +184,28 @@ contains
         ! and pack and scale the Hessian linear transformation
         scale = merge(4.0_rp, 2.0_rp, size(x_full, 3) == 1)
         hess_x = ref_pack_add_transpose(ref_project_ov(ref_hess_x_static_oao( &
-            x_full, fock_oo, fock_vv) + response, dm_oao), scale, -scale, n_param)
+            x_full, fock_static) + response, dm_oao), scale, -scale, n_param)
 
     end function ref_hess_x_oao
 
-    subroutine ref_diagonalize_static_part(fock_oo, fock_vv, eigvecs, eigvals)
+    subroutine ref_diagonalize_static_part(fock_static, eigvecs, eigvals)
         !
         ! this subroutine independently diagonalizes the static part of the Hessian for
         ! each particle channel
         !
-        real(rp), intent(in) :: fock_oo(:, :, :), fock_vv(:, :, :)
+        real(rp), intent(in) :: fock_static(:, :, :)
         real(rp), intent(out) :: eigvecs(:, :, :), eigvals(:, :)
 
         integer(ip) :: n_ao, n_particle, i, lwork, info
         real(rp), allocatable :: a(:, :), work(:)
         external :: dsyev
 
-        n_ao = size(fock_oo, 1)
-        n_particle = size(fock_oo, 3)
+        n_ao = size(fock_static, 1)
+        n_particle = size(fock_static, 3)
 
         allocate(a(n_ao, n_ao))
         do i = 1, n_particle
-            a = fock_vv(:, :, i) - fock_oo(:, :, i)
+            a = fock_static(:, :, i)
             allocate(work(1))
             call dsyev("V", "U", n_ao, a, n_ao, eigvals(:, i), work, -1_ip, info)
             lwork = int(work(1))
@@ -773,12 +772,11 @@ contains
                             test_oao_factory_common = .false.
                         end if
                     end do
-                    if (any( &
-                        [size(oao%fock_oo, 3), size(oao%fock_vv, 3)] /= n_particle)) &
-                        then
-                        write(stderr, *) "test_oao_factory_common failed: Fock "// &
-                            "matrix blocks not allocated for every particle "// &
-                            "channel "//trim(case_names(i_case))//"."
+                    if (size(oao%fock_static, 3) /= n_particle) then
+                        write(stderr, *) "test_oao_factory_common failed: "// &
+                            "Virtual-virtual minus occupied-occupied part of the "// &
+                            "Fock matrix not allocated for every particle channel "// &
+                            trim(case_names(i_case))//"."
                         test_oao_factory_common = .false.
                     end if
                     if (.not. all([oao%provides%update_orbs, oao%provides%obj_func, &
@@ -1279,7 +1277,7 @@ contains
         real(rp), allocatable, target :: dm_ao(:, :, :)
         real(rp), allocatable :: dm_oao(:, :, :), kappa(:), grad(:), h_diag(:)
         real(rp) :: s_inv_sqrt(n_ao, n_ao), fock_oao(n_ao, n_ao), &
-                    rotation(n_ao, n_ao), angle, func
+                    complement(n_ao, n_ao), rotation(n_ao, n_ao), angle, func
         integer(ip) :: n_particle, n_param, i, error
         logical :: response_set
         character(len=:), allocatable :: case_name
@@ -1314,8 +1312,7 @@ contains
             oao%dm_ao => dm_ao
             oao%dm_oao = dm_oao
             oao%s_inv_sqrt = s_inv_sqrt
-            allocate(oao%fock_oo(n_ao, n_ao, n_particle), &
-                     oao%fock_vv(n_ao, n_ao, n_particle), oao%grad(n_param), &
+            allocate(oao%fock_static(n_ao, n_ao, n_particle), oao%grad(n_param), &
                      oao%h_diag(n_param))
             if (n_particle == 1) then
                 oao%evaluate_dm_cs => mock_evaluate_dm_cs
@@ -1343,8 +1340,10 @@ contains
             do i = 1, n_particle
                 fock_oao = matmul(s_inv_sqrt, matmul(mock_fock_factor(1) * &
                                                      dm_ao(:, :, i), s_inv_sqrt))
-                if (.not. is_at_most(norm2(oao%fock_oo(:, :, i) - matmul( &
-                    dm_oao(:, :, i), matmul(fock_oao, dm_oao(:, :, i)))), tol)) then
+                complement = identity_matrix(n_ao) - dm_oao(:, :, i)
+                if (.not. is_at_most(norm2(oao%fock_static(:, :, i) - matmul( &
+                    complement, matmul(fock_oao, complement)) + matmul( &
+                        dm_oao(:, :, i), matmul(fock_oao, dm_oao(:, :, i)))), tol)) then
                     write(stderr, *) "test_update_orbs_oao failed: Static Hessian "// &
                         "part not built from the Fock matrix in the OAO basis for "// &
                         "the "//case_name//" case."
@@ -1604,8 +1603,7 @@ contains
 
         integer(ip) :: n_particle, n_param
         real(rp), target :: dm_oao(n_ao, n_ao, n_particle_ref)
-        real(rp) :: fock_oo(n_ao, n_ao, n_particle_ref), &
-                    fock_vv(n_ao, n_ao, n_particle_ref), s_inv_sqrt(n_ao, n_ao), &
+        real(rp) :: fock_static(n_ao, n_ao, n_particle_ref), s_inv_sqrt(n_ao, n_ao), &
                     model_h(n_ao, n_ao), fock(n_ao, n_ao), complement(n_ao, n_ao), &
                     model_scale, second_diff
         real(rp), allocatable :: x(:), hess_x(:), expected_hess_x(:)
@@ -1622,8 +1620,7 @@ contains
         dm_oao(:, :, 1) = generate_random_density_matrix(n_ao, n_occ(1))
         dm_oao(:, :, 2) = generate_random_density_matrix(n_ao, n_occ(2))
         do i = 1, 2
-            fock_oo(:, :, i) = generate_random_symm_matrix(n_ao)
-            fock_vv(:, :, i) = generate_random_symm_matrix(n_ao)
+            fock_static(:, :, i) = generate_random_symm_matrix(n_ao)
         end do
         s_inv_sqrt = identity_matrix(n_ao) + 0.1_rp * generate_random_symm_matrix(n_ao)
 
@@ -1645,8 +1642,7 @@ contains
             oao%n_particle = n_particle
             oao%n_param = n_param
             oao%dm_oao = dm_oao(:, :, :n_particle)
-            oao%fock_oo = fock_oo(:, :, :n_particle)
-            oao%fock_vv = fock_vv(:, :, :n_particle)
+            oao%fock_static = fock_static(:, :, :n_particle)
             if (n_particle == 1) then
                 oao%evaluate_dm_cs => mock_evaluate_dm_cs
                 oao%get_response_cs => mock_get_response_cs
@@ -1769,15 +1765,14 @@ contains
                 fock = matmul(s_inv_sqrt, matmul(model_h + model_scale * matmul( &
                     s_inv_sqrt, matmul(dm_oao(:, :, i), s_inv_sqrt)), s_inv_sqrt))
                 complement = identity_matrix(n_ao) - dm_oao(:, :, i)
-                fock_oo(:, :, i) = matmul(dm_oao(:, :, i), &
-                                          matmul(fock, dm_oao(:, :, i)))
-                fock_vv(:, :, i) = matmul(complement, matmul(fock, complement))
+                fock_static(:, :, i) = &
+                    matmul(complement, matmul(fock, complement)) - &
+                    matmul(dm_oao(:, :, i), matmul(fock, dm_oao(:, :, i)))
             end do
             oao%n_particle = n_particle
             oao%n_param = n_param
             oao%dm_oao = dm_oao(:, :, :n_particle)
-            oao%fock_oo = fock_oo(:, :, :n_particle)
-            oao%fock_vv = fock_vv(:, :, :n_particle)
+            oao%fock_static = fock_static(:, :, :n_particle)
             oao%evaluate_dm_cs => null()
             oao%get_response_cs => null()
             oao%evaluate_dm_os => null()
@@ -1842,8 +1837,7 @@ contains
                     (sum(delta_dm_ao, dim=3) - delta_dm_ao(:, :, k)), s_inv_sqrt))
             end do
             expected = ref_hess_x_oao(x_full, response, dm_oao(:, :, :n_particle), &
-                                      fock_oo(:, :, :n_particle), &
-                                      fock_vv(:, :, :n_particle), n_param)
+                                      fock_static(:, :, :n_particle), n_param)
 
         end function ref_coupled_hess_x_oao
 
@@ -2063,7 +2057,7 @@ contains
     logical(c_bool) function test_calculate_grad_h_diag_oao() bind(C)
         !
         ! this function tests the subroutine which calculates the gradient, Hessian
-        ! diagonal and the occupied-occupied and virtual-virtual parts of the Fock
+        ! diagonal and the virtual-virtual minus the occupied-occupied part of the Fock
         ! matrix in the OAO basis
         !
         use opentrustregion_unit_tests, only: identity_matrix, &
@@ -2077,8 +2071,7 @@ contains
         integer(ip) :: n_particle, n_param
         real(rp) :: dm_oao(n_ao, n_ao, n_particle_ref), &
                     fock_oao(n_ao, n_ao, n_particle_ref), proj_v(n_ao, n_ao), &
-                    expected_fock_oo(n_ao, n_ao, n_particle_ref), &
-                    expected_fock_vv(n_ao, n_ao, n_particle_ref), &
+                    expected_fock_static(n_ao, n_ao, n_particle_ref), &
                     fock_ov(n_ao, n_ao, n_particle_ref), &
                     grad_full(n_ao, n_ao, n_particle_ref), &
                     static_diag(n_ao, n_particle_ref), shell_scale
@@ -2096,18 +2089,17 @@ contains
             fock_oao(:, :, i) = generate_random_symm_matrix(n_ao)
         end do
 
-        ! initialize expected occupancy-resolved parts of the Fock matrix and the
-        ! diagonal of the static Hessian part
+        ! initialize the expected virtual-virtual minus occupied-occupied part of the
+        ! Fock matrix, the occupied-virtual part and the diagonal of the static Hessian
+        ! part
         do i = 1, size(dm_oao, 3)
             proj_v = identity_matrix(n_ao) - dm_oao(:, :, i)
-            expected_fock_oo(:, :, i) = &
+            expected_fock_static(:, :, i) = &
+                matmul(proj_v, matmul(fock_oao(:, :, i), proj_v)) - &
                 matmul(dm_oao(:, :, i), matmul(fock_oao(:, :, i), dm_oao(:, :, i)))
-            expected_fock_vv(:, :, i) = matmul(proj_v, &
-                                               matmul(fock_oao(:, :, i), proj_v))
             fock_ov(:, :, i) = matmul(dm_oao(:, :, i), &
                                       matmul(fock_oao(:, :, i), proj_v))
-            static_diag(:, i) = &
-                [(expected_fock_vv(j, j, i) - expected_fock_oo(j, j, i), j=1, n_ao)]
+            static_diag(:, i) = [(expected_fock_static(j, j, i), j=1, n_ao)]
         end do
 
         ! loop over the closed-shell and the open-shell case
@@ -2132,25 +2124,18 @@ contains
             oao%n_param = n_param
             oao%dm_oao = dm_oao(:, :, :n_particle)
             allocate(oao%grad(n_param), oao%h_diag(n_param), &
-                     oao%fock_oo(n_ao, n_ao, n_particle), &
-                     oao%fock_vv(n_ao, n_ao, n_particle))
+                     oao%fock_static(n_ao, n_ao, n_particle))
             oao%hess_eigen_stale = .false.
 
             ! call routine and determine if values of resulting quantities match and
             ! the eigendecomposition of the static Hessian part is marked stale
             call oao%calculate_grad_h_diag(fock_oao(:, :, :n_particle))
             if (.not. is_at_most( &
-                norm2(oao%fock_oo - expected_fock_oo(:, :, :n_particle)), tol)) then
+                norm2(oao%fock_static - expected_fock_static(:, :, :n_particle)), &
+                tol)) then
                 write(stderr, *) "test_calculate_grad_h_diag_oao failed: Incorrect "// &
-                    "occupied-occupied part of the Fock matrix for the "//case_name// &
-                    " case."
-                test_calculate_grad_h_diag_oao = .false.
-            end if
-            if (.not. is_at_most( &
-                norm2(oao%fock_vv - expected_fock_vv(:, :, :n_particle)), tol)) then
-                write(stderr, *) "test_calculate_grad_h_diag_oao failed: Incorrect "// &
-                    "virtual-virtual part of the Fock matrix for the "//case_name// &
-                    " case."
+                    "virtual-virtual minus occupied-occupied part of the Fock "// &
+                    "matrix for the "//case_name//" case."
                 test_calculate_grad_h_diag_oao = .false.
             end if
             if (.not. is_at_most(norm2(oao%grad - expected_grad), tol)) then
@@ -2168,7 +2153,7 @@ contains
                     "Eigendecomposition not marked stale for the "//case_name//" case."
                 test_calculate_grad_h_diag_oao = .false.
             end if
-            deallocate(oao%grad, oao%h_diag, oao%fock_oo, oao%fock_vv)
+            deallocate(oao%grad, oao%h_diag, oao%fock_static)
         end do
 
     end function test_calculate_grad_h_diag_oao
@@ -2186,7 +2171,7 @@ contains
 
         type(test_context_type), target :: context
         type(oao_type) :: oao
-        real(rp) :: fock_oo(n_ao, n_ao, n_particle), fock_vv(n_ao, n_ao, n_particle), &
+        real(rp) :: fock_static(n_ao, n_ao, n_particle), &
                     expected_eigvecs(n_ao, n_ao, n_particle), &
                     expected_eigvals(n_ao, n_particle)
         integer(ip) :: j, error
@@ -2197,21 +2182,20 @@ contains
         ! setup settings object
         call setup_settings(oao%settings, context)
 
-        ! generate random Fock matrix contributions
+        ! generate a random virtual-virtual minus occupied-occupied part of the Fock
+        ! matrix
         do j = 1, n_particle
-            fock_oo(:, :, j) = generate_random_symm_matrix(n_ao)
-            fock_vv(:, :, j) = generate_random_symm_matrix(n_ao)
+            fock_static(:, :, j) = generate_random_symm_matrix(n_ao)
         end do
 
         ! set up the OAO object with a stale eigendecomposition
         oao%n_ao = n_ao
         oao%n_particle = n_particle
-        oao%fock_oo = fock_oo
-        oao%fock_vv = fock_vv
+        oao%fock_static = fock_static
         oao%hess_eigen_stale = .true.
 
         ! independently diagonalize the static part
-        call ref_diagonalize_static_part(fock_oo, fock_vv, expected_eigvecs, &
+        call ref_diagonalize_static_part(fock_static, expected_eigvecs, &
                                          expected_eigvals)
 
         ! call routine and determine if the cached eigendecomposition matches
@@ -2238,7 +2222,7 @@ contains
 
         ! change the static part without marking the eigendecomposition stale and
         ! determine if the cached eigendecomposition is kept
-        oao%fock_vv = 2.0_rp * fock_vv
+        oao%fock_static = 2.0_rp * fock_static
         call oao%refresh_hess_eigen(error)
         if (error /= 0) then
             write(stderr, *) "test_refresh_hess_eigen_oao failed: Produced error "// &
@@ -2253,7 +2237,7 @@ contains
 
         ! mark the eigendecomposition stale and determine if the one computed before is
         ! replaced by that of the changed static part
-        call ref_diagonalize_static_part(fock_oo, 2.0_rp * fock_vv, expected_eigvecs, &
+        call ref_diagonalize_static_part(2.0_rp * fock_static, expected_eigvecs, &
                                          expected_eigvals)
         oao%hess_eigen_stale = .true.
         call oao%refresh_hess_eigen(error)
@@ -2276,7 +2260,7 @@ contains
         ! mark the eigendecomposition stale for the diagonal approximation of the
         ! static part and determine if it is left as it is
         oao%settings%static_hess_eigen = "diagonal"
-        oao%fock_vv = fock_vv
+        oao%fock_static = fock_static
         oao%hess_eigen_stale = .true.
         call oao%refresh_hess_eigen(error)
         if (error /= 0) then
@@ -2473,13 +2457,11 @@ contains
                 test_get_extra_trial_vectors_oao = .false.
             end if
 
-            ! mark the eigendecomposition stale for random Fock matrix blocks and
-            ! determine if it is refreshed
-            oao%fock_oo = dm_oao
-            oao%fock_vv = dm_oao
+            ! mark the eigendecomposition stale for a random virtual-virtual minus
+            ! occupied-occupied part of the Fock matrix and determine if it is refreshed
+            oao%fock_static = dm_oao
             do k = 1, n_particle
-                oao%fock_oo(:, :, k) = generate_random_symm_matrix(n_ao)
-                oao%fock_vv(:, :, k) = generate_random_symm_matrix(n_ao)
+                oao%fock_static(:, :, k) = generate_random_symm_matrix(n_ao)
             end do
             oao%hess_eigen_stale = .true.
             call oao%get_extra_trial_vectors(trial_vectors, error, &
@@ -2508,8 +2490,7 @@ contains
         oao%settings%static_hess_eigen = "diagonal"
         oao%n_particle = 1
         oao%n_param = n_ao * (n_ao - 1) / 2
-        deallocate(oao%hess_eigvecs, oao%hess_eigvals, oao%fock_oo, oao%fock_vv, &
-                   oao%dm_oao)
+        deallocate(oao%hess_eigvecs, oao%hess_eigvals, oao%fock_static, oao%dm_oao)
         oao%hess_eigen_stale = .true.
         allocate(oao%dm_oao(n_ao, n_ao, 1))
         call random_number(oao%dm_oao)
@@ -2645,19 +2626,17 @@ contains
         use otr_common_test_reference, only: n_ao, n_particle_ref => n_particle, &
                                              shell_names
 
-        real(rp) :: fock_oo(n_ao, n_ao, n_particle_ref), &
-                    fock_vv(n_ao, n_ao, n_particle_ref)
+        real(rp) :: fock_static(n_ao, n_ao, n_particle_ref)
         real(rp), allocatable :: x(:), x_full(:, :, :)
         integer(ip) :: n_particle, i
 
         ! assume tests pass
         test_hess_x_static_oao = .true.
 
-        ! generate random Fock matrix contributions, which differ between the particle
-        ! channels
+        ! generate a random virtual-virtual minus occupied-occupied part of the Fock
+        ! matrix, which differs between the particle channels
         do i = 1, n_particle_ref
-            fock_oo(:, :, i) = generate_random_symm_matrix(n_ao)
-            fock_vv(:, :, i) = generate_random_symm_matrix(n_ao)
+            fock_static(:, :, i) = generate_random_symm_matrix(n_ao)
         end do
 
         ! loop over the closed-shell and the open-shell case and determine if the
@@ -2667,9 +2646,8 @@ contains
             call random_number(x)
             x_full = ref_unpack_asymm(x, n_particle, n_ao)
             if (.not. is_at_most(norm2(hess_x_static_oao( &
-                x_full, fock_oo(:, :, :n_particle), fock_vv(:, :, :n_particle)) - &
-                ref_hess_x_static_oao(x_full, fock_oo(:, :, :n_particle), &
-                                      fock_vv(:, :, :n_particle))), tol)) then
+                x_full, fock_static(:, :, :n_particle)) - ref_hess_x_static_oao( &
+                    x_full, fock_static(:, :, :n_particle))), tol)) then
                 write(stderr, *) "test_hess_x_static_oao failed: Incorrect static "// &
                     "part for the "//trim(shell_names(n_particle))//" case."
                 test_hess_x_static_oao = .false.
@@ -2866,14 +2844,14 @@ contains
 
     logical(c_bool) function test_symmetric_transformation() bind(C)
         !
-        ! this function tests the function which performs a symmetric transformation
+        ! this function tests the subroutine which performs a symmetric transformation
+        ! in place
         !
         use otr_oao, only: symmetric_transformation
 
         integer(ip), parameter :: n_ao = 2, n_particle = 2
         real(rp) :: trans_matrix(n_ao, n_ao), matrix(n_ao, n_ao, n_particle), &
                     expected(n_ao, n_ao, n_particle)
-        real(rp), allocatable :: matrix_transformed(:, :, :)
 
         ! assume tests pass
         test_symmetric_transformation = .true.
@@ -2893,21 +2871,13 @@ contains
         expected(:, :, 2) = reshape([2.0_rp, 1.0_rp, &
                                      11.0_rp, 5.0_rp], [n_ao, n_ao])
 
-        ! call routine and determine if dimensions and values of resulting matrix match
-        matrix_transformed = symmetric_transformation(trans_matrix, matrix)
-        if (size(matrix_transformed, 1) /= n_ao .or. &
-            size(matrix_transformed, 3) /= n_particle) then
-            write(stderr, *) "test_symmetric_transformation failed: Incorrect "// &
-                "matrix dimensions."
-            test_symmetric_transformation = .false.
-            return
-        end if
-        if (.not. is_at_most(norm2(matrix_transformed - expected), tol)) then
+        ! call routine and determine if the matrix is replaced by the transformed one
+        call symmetric_transformation(trans_matrix, matrix)
+        if (.not. is_at_most(norm2(matrix - expected), tol)) then
             write(stderr, *) "test_symmetric_transformation failed: Incorrect "// &
                 "matrix values."
             test_symmetric_transformation = .false.
         end if
-        deallocate(matrix_transformed)
 
     end function test_symmetric_transformation
 

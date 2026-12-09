@@ -198,13 +198,12 @@ module otr_density_qn
             real(rp), allocatable :: dm(:, :, :)
         end function history_dm_density_qn_type
 
-        function to_basis_density_qn_type(self, matrix_ao) result(matrix)
+        subroutine to_basis_density_qn_type(self, matrix)
             import :: density_qn_type, rp
 
             class(density_qn_type), intent(in) :: self
-            real(rp), intent(in) :: matrix_ao(:, :, :)
-            real(rp), allocatable :: matrix(:, :, :)
-        end function to_basis_density_qn_type
+            real(rp), allocatable, intent(inout) :: matrix(:, :, :)
+        end subroutine to_basis_density_qn_type
 
         subroutine ov_partition_density_qn_type(self, partition, error)
             import :: density_qn_type, rp, ip
@@ -260,12 +259,13 @@ module otr_density_qn
         procedure :: hess_x_static => hess_x_static_density_qn_mo
     end type
 
-    ! density QN object for the OAO basis, whose quantities the OAO object holds; the
-    ! OAO basis, in which the OAO object represents the density matrix, is also its
-    ! history basis
+    ! density QN object for the OAO basis, whose quantities the OAO object holds, among
+    ! them the virtual-virtual minus the occupied-occupied part of the Fock matrix,
+    ! (I-D)F(I-D) - DFD, as fock_static; the OAO basis, in which the OAO object
+    ! represents the density matrix, is also its history basis
     type, extends(density_qn_type) :: density_qn_oao_type
         real(rp), pointer :: s_inv_sqrt(:, :) => null(), dm_oao(:, :, :) => null(), &
-                             fock_oo(:, :, :) => null(), fock_vv(:, :, :) => null()
+                             fock_static(:, :, :) => null()
     contains
         procedure :: rotate_trial => rotate_trial_density_qn_oao
         procedure :: history_dm => history_dm_density_qn_oao
@@ -691,13 +691,16 @@ contains
         ! nor there yet
         if (.not. (ieee_is_finite(energy) .and. add_to_history)) return
 
-        ! add the point to the history, its potentials taken to the triangles of the
-        ! history basis one at a time, each freed once it is taken
-        v_coulomb_triangle = upper_to_triangle(self%to_history_basis(v_coulomb_ao))
+        ! add the point to the history, its potentials taken to the history basis in
+        ! place and to its triangles one at a time, each freed once it is taken
+        call self%to_history_basis(v_coulomb_ao)
+        v_coulomb_triangle = upper_to_triangle(v_coulomb_ao)
         deallocate(v_coulomb_ao)
-        v_exchange_triangle = upper_to_triangle(self%to_history_basis(v_exchange_ao))
+        call self%to_history_basis(v_exchange_ao)
+        v_exchange_triangle = upper_to_triangle(v_exchange_ao)
         deallocate(v_exchange_ao)
-        v_nonlinear_triangle = upper_to_triangle(self%to_history_basis(v_nonlinear_ao))
+        call self%to_history_basis(v_nonlinear_ao)
+        v_nonlinear_triangle = upper_to_triangle(v_nonlinear_ao)
         deallocate(v_nonlinear_ao)
         call self%prepend(dm_triangle, v_coulomb_triangle, v_exchange_triangle, &
                           v_nonlinear_triangle, error, kappa)
@@ -804,9 +807,10 @@ contains
             end if
 
             ! calculate gradient, Hessian diagonal and static part of the Hessian from
-            ! the Fock matrix in the basis the orbital object represents the density
-            ! matrix in
-            call self%orbitals%calculate_grad_h_diag(self%to_orbital_basis(fock_ao))
+            ! the Fock matrix, transformed in place to the basis the orbital object
+            ! represents the density matrix in
+            call self%to_orbital_basis(fock_ao)
+            call self%orbitals%calculate_grad_h_diag(fock_ao)
             deallocate(fock_ao)
 
             ! Coulomb, exact-exchange and non-linear potentials in the history basis,
@@ -825,11 +829,12 @@ contains
                 self%v_nonlinear = triangle
                 deallocate(triangle)
             else
-                self%v_coulomb = upper_to_triangle(self%to_history_basis(v_coulomb_ao))
-                self%v_exchange = &
-                    upper_to_triangle(self%to_history_basis(v_exchange_ao))
-                self%v_nonlinear = &
-                    upper_to_triangle(self%to_history_basis(v_nonlinear_ao))
+                call self%to_history_basis(v_coulomb_ao)
+                self%v_coulomb = upper_to_triangle(v_coulomb_ao)
+                call self%to_history_basis(v_exchange_ao)
+                self%v_exchange = upper_to_triangle(v_exchange_ao)
+                call self%to_history_basis(v_nonlinear_ao)
+                self%v_nonlinear = upper_to_triangle(v_nonlinear_ao)
             end if
             deallocate(v_coulomb_ao, v_exchange_ao, v_nonlinear_ao)
 
@@ -1702,8 +1707,7 @@ contains
         ! associate matrices
         if (allocated(oao%s_inv_sqrt)) density_qn%s_inv_sqrt => oao%s_inv_sqrt
         if (allocated(oao%dm_oao)) density_qn%dm_oao => oao%dm_oao
-        if (allocated(oao%fock_oo)) density_qn%fock_oo => oao%fock_oo
-        if (allocated(oao%fock_vv)) density_qn%fock_vv => oao%fock_vv
+        if (allocated(oao%fock_static)) density_qn%fock_static => oao%fock_static
 
     end function construct_density_qn_oao
 
@@ -1779,55 +1783,53 @@ contains
 
     end function history_dm_density_qn_oao
 
-    function to_orbital_basis_density_qn_mo(self, matrix_ao) result(matrix)
+    subroutine to_orbital_basis_density_qn_mo(self, matrix)
         !
-        ! this function transforms a matrix given in the AO basis to the basis the
-        ! orbital object represents its density matrix in, which for the MO basis is
-        ! the AO basis itself
+        ! this subroutine transforms a matrix given in the AO basis in place to the
+        ! basis the orbital object represents its density matrix in, which for the MO
+        ! basis is the AO basis itself, so that the matrix is kept
         !
         class(density_qn_mo_type), intent(in) :: self
-        real(rp), intent(in) :: matrix_ao(:, :, :)
-        real(rp), allocatable :: matrix(:, :, :)
+        real(rp), allocatable, intent(inout) :: matrix(:, :, :)
 
-        matrix = matrix_ao
+    end subroutine to_orbital_basis_density_qn_mo
 
-    end function to_orbital_basis_density_qn_mo
-
-    function to_orbital_basis_density_qn_oao(self, matrix_ao) result(matrix)
+    subroutine to_orbital_basis_density_qn_oao(self, matrix)
         !
-        ! this function transforms a matrix given in the AO basis to the basis the
-        ! orbital object represents its density matrix in, the OAO basis, which is also
-        ! the history basis
+        ! this subroutine transforms a matrix given in the AO basis in place to the
+        ! basis the orbital object represents its density matrix in, the OAO basis,
+        ! which is also the history basis
         !
         use otr_oao, only: symmetric_transformation
 
         class(density_qn_oao_type), intent(in) :: self
-        real(rp), intent(in) :: matrix_ao(:, :, :)
-        real(rp), allocatable :: matrix(:, :, :)
+        real(rp), allocatable, intent(inout) :: matrix(:, :, :)
 
-        matrix = symmetric_transformation(self%s_inv_sqrt, matrix_ao)
+        call symmetric_transformation(self%s_inv_sqrt, matrix)
 
-    end function to_orbital_basis_density_qn_oao
+    end subroutine to_orbital_basis_density_qn_oao
 
-    function to_history_basis_density_qn_mo(self, matrix_ao) result(matrix)
+    subroutine to_history_basis_density_qn_mo(self, matrix)
         !
-        ! this function transforms a potential given in the AO basis to the history
-        ! basis, C_h^T V C_h with C_h the coefficients of the history basis
+        ! this subroutine transforms a potential given in the AO basis to the history
+        ! basis, C_h^T V C_h with C_h the coefficients of the history basis, replacing
+        ! the potential, whose dimension changes
         !
         use otr_mo, only: mo_transform
 
         class(density_qn_mo_type), intent(in) :: self
-        real(rp), intent(in) :: matrix_ao(:, :, :)
-        real(rp), allocatable :: matrix(:, :, :)
+        real(rp), allocatable, intent(inout) :: matrix(:, :, :)
 
+        real(rp), allocatable :: matrix_hist(:, :, :)
         integer(ip) :: i
 
-        allocate(matrix(self%n_hist, self%n_hist, size(matrix_ao, 3)))
-        do i = 1, size(matrix_ao, 3, kind=ip)
-            matrix(:, :, i) = mo_transform(self%history_coeff, matrix_ao(:, :, i))
+        allocate(matrix_hist(self%n_hist, self%n_hist, size(matrix, 3)))
+        do i = 1, size(matrix, 3, kind=ip)
+            matrix_hist(:, :, i) = mo_transform(self%history_coeff, matrix(:, :, i))
         end do
+        call move_alloc(matrix_hist, matrix)
 
-    end function to_history_basis_density_qn_mo
+    end subroutine to_history_basis_density_qn_mo
 
     subroutine ov_partition_density_qn_mo(self, partition, error)
         !
@@ -2044,8 +2046,8 @@ contains
     function hess_x_static_density_qn_oao(self, x) result(hess_x)
         !
         ! this function applies the static part of the Hessian in the OAO basis (which
-        ! is built from the occupied-occupied and virtual-virtual blocks of the Fock
-        ! matrix) to a trial vector
+        ! is built from the virtual-virtual minus the occupied-occupied part of the
+        ! Fock matrix) to a trial vector
         !
         use otr_oao, only: unpack_asymm, hess_x_static_oao, project_ov, &
                            pack_add_transpose
@@ -2066,7 +2068,7 @@ contains
         x_full = unpack_asymm(x, n_particle, n_ao)
 
         ! get static part
-        hess_x_full = hess_x_static_oao(x_full, self%fock_oo, self%fock_vv)
+        hess_x_full = hess_x_static_oao(x_full, self%fock_static)
 
         ! project, scale and pack the static part; the static part is already confined
         ! to the occupied-virtual and virtual-occupied subspace in exact arithmetic,

@@ -36,10 +36,12 @@ module otr_oao
     integer(ip), parameter :: transpose_tile = 64
 
     ! orbitals parameterized in the OAO basis, which points to the density matrix of
-    ! the caller, which it updates in place
+    ! the caller, which it updates in place, and holds the virtual-virtual minus the
+    ! occupied-occupied part of the Fock matrix, (I-D)F(I-D) - DFD, as fock_static,
+    ! from which the static part of the Hessian is built
     type, extends(orbital_basis_type) :: oao_type
-        real(rp), allocatable :: s_inv_sqrt(:, :), dm_oao(:, :, :), fock_oo(:, :, :), &
-                                 fock_vv(:, :, :), hess_eigvecs(:, :, :), &
+        real(rp), allocatable :: s_inv_sqrt(:, :), dm_oao(:, :, :), &
+                                 fock_static(:, :, :), hess_eigvecs(:, :, :), &
                                  hess_eigvals(:, :)
     contains
         procedure :: update_orbs => update_orbs_oao
@@ -218,13 +220,14 @@ contains
 
             ! starting density matrix, also in the orthogonalized AO basis
             object%dm_ao => dm_ao
-            object%dm_oao = symmetric_transformation(s_sqrt, dm_ao)
+            object%dm_oao = dm_ao
+            call symmetric_transformation(s_sqrt, object%dm_oao)
             deallocate(s_sqrt)
 
-            ! allocate the occupied-occupied and virtual-virtual blocks of the Fock
-            ! matrix, the gradient and the Hessian diagonal
-            allocate(object%fock_oo(n_ao, n_ao, n_particle), &
-                     object%fock_vv(n_ao, n_ao, n_particle), &
+            ! allocate the virtual-virtual minus the occupied-occupied part of the Fock
+            ! matrix, from which the static part of the Hessian is built, the gradient
+            ! and the Hessian diagonal
+            allocate(object%fock_static(n_ao, n_ao, n_particle), &
                      object%grad(object%n_param), object%h_diag(object%n_param))
         end select
 
@@ -409,9 +412,9 @@ contains
             end if
 
             ! calculate gradient, Hessian diagonal and static part of the Hessian from
-            ! the Fock matrix in the OAO basis
-            call self%calculate_grad_h_diag( &
-                symmetric_transformation(self%s_inv_sqrt, fock_ao))
+            ! the Fock matrix, transformed to the OAO basis in place
+            call symmetric_transformation(self%s_inv_sqrt, fock_ao)
+            call self%calculate_grad_h_diag(fock_ao)
             deallocate(fock_ao)
 
             ! the rotated density matrix and its response have been evaluated
@@ -430,9 +433,9 @@ contains
     subroutine hess_x_oao(self, x, hess_x, error, context)
         !
         ! this function defines the Hessian linear transformation in the OAO basis, the
-        ! static part from the occupied-occupied and virtual-virtual parts of the Fock
-        ! matrix together with the response of the Fock matrix to the density matrix
-        ! response to the trial vector, projected onto the occupied-virtual and
+        ! static part from the virtual-virtual minus the occupied-occupied part of the
+        ! Fock matrix together with the response of the Fock matrix to the density
+        ! matrix response to the trial vector, projected onto the occupied-virtual and
         ! virtual-occupied subspace
         !
         class(oao_type), intent(inout) :: self
@@ -473,14 +476,14 @@ contains
         x_full = unpack_asymm(x, n_particle, n_ao)
 
         ! get static part
-        hess_x_full = hess_x_static_oao(x_full, self%fock_oo, self%fock_vv)
+        hess_x_full = hess_x_static_oao(x_full, self%fock_static)
 
         ! get density matrix response to trial vector
         dm_response = project_symm(x_full, self%dm_oao)
         deallocate(x_full)
 
         ! transform density matrix from OAO basis to AO basis
-        dm_response = symmetric_transformation(self%s_inv_sqrt, dm_response)
+        call symmetric_transformation(self%s_inv_sqrt, dm_response)
 
         ! get response of Fock matrix to density matrix response
         allocate(fock_response(n_ao, n_ao, n_particle))
@@ -496,7 +499,7 @@ contains
         if (error /= 0) return
 
         ! transform Fock response to OAO basis
-        fock_response = symmetric_transformation(self%s_inv_sqrt, fock_response)
+        call symmetric_transformation(self%s_inv_sqrt, fock_response)
 
         ! project the combined static and response contributions onto the
         ! occupied-virtual and virtual-occupied subspace; the static part is already
@@ -581,14 +584,14 @@ contains
         !
         ! this subroutine calculates the gradient, Hessian diagonal and static part of
         ! the Hessian at the current density from its Fock matrix in the OAO basis,
-        ! storing the static part as the occupied-occupied and virtual-virtual parts of
-        ! the Fock matrix
+        ! storing the static part as the virtual-virtual minus the occupied-occupied
+        ! part of the Fock matrix
         !
         class(oao_type), intent(inout) :: self
         real(rp), intent(in) :: fock(:, :, :)
 
         integer(ip) :: n_ao, n_particle, i, j, k, idx
-        real(rp), allocatable :: dm_fock_oao(:, :), fock_dm_oao(:, :), &
+        real(rp), allocatable :: dm_fock_oao(:, :), fock_dm_oao(:, :), fock_oo(:, :), &
                                  fock_ov(:, :, :), fock_vo(:, :, :), grad_full(:, :, :)
         external :: dgemm
 
@@ -598,21 +601,23 @@ contains
 
         ! get contributions to Fock matrix based on occupancies
         allocate(dm_fock_oao(n_ao, n_ao), fock_dm_oao(n_ao, n_ao), &
-                 fock_ov(n_ao, n_ao, n_particle), fock_vo(n_ao, n_ao, n_particle))
+                 fock_oo(n_ao, n_ao), fock_ov(n_ao, n_ao, n_particle), &
+                 fock_vo(n_ao, n_ao, n_particle))
         do i = 1, n_particle
             call dgemm("N", "N", n_ao, n_ao, n_ao, 1.0_rp, self%dm_oao(:, :, i), n_ao, &
                        fock(:, :, i), n_ao, 0.0_rp, dm_fock_oao, n_ao)
             call dgemm("N", "N", n_ao, n_ao, n_ao, 1.0_rp, dm_fock_oao, n_ao, &
-                       self%dm_oao(:, :, i), n_ao, 0.0_rp, self%fock_oo(:, :, i), &
-                       n_ao)  ! DFD
-            fock_ov(:, :, i) = dm_fock_oao - self%fock_oo(:, :, i)  ! DF(I-D)
+                       self%dm_oao(:, :, i), n_ao, 0.0_rp, fock_oo, n_ao)  ! DFD
+            fock_ov(:, :, i) = dm_fock_oao - fock_oo  ! DF(I-D)
             fock_vo(:, :, i) = transpose(fock_ov(:, :, i))  ! (I_D)FD
             call dgemm("N", "N", n_ao, n_ao, n_ao, 1.0_rp, fock(:, :, i), n_ao, &
                        self%dm_oao(:, :, i), n_ao, 0.0_rp, fock_dm_oao, n_ao)
-            self%fock_vv(:, :, i) = fock(:, :, i) - dm_fock_oao - fock_dm_oao + &
-                                    self%fock_oo(:, :, i)  ! (I_D)F(I_D)
+
+            ! the virtual-virtual minus the occupied-occupied part (I-D)F(I-D) - DFD,
+            ! in which DFD cancels
+            self%fock_static(:, :, i) = fock(:, :, i) - dm_fock_oao - fock_dm_oao
         end do
-        deallocate(dm_fock_oao, fock_dm_oao)
+        deallocate(dm_fock_oao, fock_dm_oao, fock_oo)
 
         ! construct gradient
         if (n_particle == 1) then
@@ -630,8 +635,8 @@ contains
         do k = 1, n_particle
             do j = 1, n_ao
                 do i = 1, j - 1
-                    self%h_diag(idx) = self%fock_vv(i, i, k) + self%fock_vv(j, j, k) - &
-                                       self%fock_oo(i, i, k) - self%fock_oo(j, j, k)
+                    self%h_diag(idx) = self%fock_static(i, i, k) + &
+                                       self%fock_static(j, j, k)
                     idx = idx + 1
                 end do
             end do
@@ -691,7 +696,7 @@ contains
         allocate(a(n_ao, n_ao))
         do i = 1, n_particle
             ! form the static part for this particle channel, dsyevd overwrites it
-            a = self%fock_vv(:, :, i) - self%fock_oo(:, :, i)
+            a = self%fock_static(:, :, i)
 
             ! query optimal workspace sizes of LAPACK's divide-and-conquer solver,
             ! whose eigenvector computation, unlike that of the QR algorithm, is built
@@ -739,7 +744,7 @@ contains
         real(rp), allocatable :: rotated(:)
 
         integer(ip) :: n_ao, n_particle, i
-        real(rp), allocatable :: full(:, :, :), rotated_full(:, :, :), temp(:, :)
+        real(rp), allocatable :: full(:, :, :), temp(:, :)
         external :: dgemm
 
         ! the diagonal approximation is diagonal in the OAO basis
@@ -755,20 +760,20 @@ contains
         ! unpack vector
         full = unpack_asymm(vector, n_particle, n_ao)
 
-        ! rotate each particle channel by the cached eigenvectors
-        allocate(rotated_full(n_ao, n_ao, n_particle), temp(n_ao, n_ao))
+        ! rotate each particle channel by the cached eigenvectors, back into the
+        ! unpacked vector
+        allocate(temp(n_ao, n_ao))
         do i = 1, n_particle
             call dgemm("T", "N", n_ao, n_ao, n_ao, 1.0_rp, self%hess_eigvecs(:, :, i), &
                        n_ao, full(:, :, i), n_ao, 0.0_rp, temp, n_ao)
             call dgemm("N", "N", n_ao, n_ao, n_ao, 1.0_rp, temp, n_ao, &
-                       self%hess_eigvecs(:, :, i), n_ao, 0.0_rp, &
-                       rotated_full(:, :, i), n_ao)
+                       self%hess_eigvecs(:, :, i), n_ao, 0.0_rp, full(:, :, i), n_ao)
         end do
-        deallocate(full, temp)
+        deallocate(temp)
 
         ! pack vector
-        rotated = pack_asymm(rotated_full, self%n_param)
-        deallocate(rotated_full)
+        rotated = pack_asymm(full, self%n_param)
+        deallocate(full)
 
     end function rotate_to_hess_eigenbasis_oao
 
@@ -784,7 +789,7 @@ contains
         real(rp), allocatable :: rotated(:)
 
         integer(ip) :: n_ao, n_particle, i
-        real(rp), allocatable :: full(:, :, :), rotated_full(:, :, :), temp(:, :)
+        real(rp), allocatable :: full(:, :, :), temp(:, :)
         external :: dgemm
 
         ! the diagonal approximation is diagonal in the OAO basis
@@ -800,20 +805,20 @@ contains
         ! unpack vector
         full = unpack_asymm(vector, n_particle, n_ao)
 
-        ! rotate each particle channel by the cached eigenvectors
-        allocate(rotated_full(n_ao, n_ao, n_particle), temp(n_ao, n_ao))
+        ! rotate each particle channel by the cached eigenvectors, back into the
+        ! unpacked vector
+        allocate(temp(n_ao, n_ao))
         do i = 1, n_particle
             call dgemm("N", "N", n_ao, n_ao, n_ao, 1.0_rp, self%hess_eigvecs(:, :, i), &
                        n_ao, full(:, :, i), n_ao, 0.0_rp, temp, n_ao)
             call dgemm("N", "T", n_ao, n_ao, n_ao, 1.0_rp, temp, n_ao, &
-                       self%hess_eigvecs(:, :, i), n_ao, 0.0_rp, &
-                       rotated_full(:, :, i), n_ao)
+                       self%hess_eigvecs(:, :, i), n_ao, 0.0_rp, full(:, :, i), n_ao)
         end do
-        deallocate(full, temp)
+        deallocate(temp)
 
         ! pack vector
-        rotated = pack_asymm(rotated_full, self%n_param)
-        deallocate(rotated_full)
+        rotated = pack_asymm(full, self%n_param)
+        deallocate(full)
 
     end function rotate_from_hess_eigenbasis_oao
 
@@ -946,12 +951,11 @@ contains
         real(rp), intent(in) :: kappa(:), dm_oao(:, :, :), s_inv_sqrt(:, :)
         class(settings_type), intent(in) :: settings
         integer(ip), intent(out) :: error
-        real(rp), intent(out) :: rot_dm_ao(:, :, :)
+        real(rp), intent(out), target :: rot_dm_ao(:, :, :)
         real(rp), intent(out), target, optional :: rot_dm_oao(:, :, :)
 
         real(rp), allocatable :: kappa_full(:, :, :), u(:, :), temp(:, :)
         real(rp), pointer :: rot_dm_oao_ptr(:, :, :)
-        real(rp), allocatable, target :: rot_dm_oao_local(:, :, :)
         integer(ip) :: n_ao, n_particle, i
         external :: dgemm
 
@@ -962,12 +966,12 @@ contains
         n_ao = size(dm_oao, 1, kind=ip)
         n_particle = size(dm_oao, 3, kind=ip)
 
-        ! prepare rotated density matrix array
+        ! the rotated density matrix in the OAO basis is formed in the requested array
+        ! or, without one, in that of the AO basis, in which it is transformed in place
         if (present(rot_dm_oao)) then
             rot_dm_oao_ptr => rot_dm_oao
         else
-            allocate(rot_dm_oao_local(n_ao, n_ao, n_particle))
-            rot_dm_oao_ptr => rot_dm_oao_local
+            rot_dm_oao_ptr => rot_dm_ao
         end if
 
         ! rotate the density matrix of every particle channel by the exponential of its
@@ -991,24 +995,22 @@ contains
         ! purify density matrix
         call purify(rot_dm_oao_ptr)
 
-        ! transform density matrix from OAO basis to AO basis
-        rot_dm_ao = symmetric_transformation(s_inv_sqrt, rot_dm_oao_ptr)
-
-        ! deallocate local memory if needed
-        if (.not. present(rot_dm_oao)) deallocate(rot_dm_oao_local)
+        ! transform density matrix from OAO basis to AO basis in place
+        if (present(rot_dm_oao)) rot_dm_ao = rot_dm_oao
+        call symmetric_transformation(s_inv_sqrt, rot_dm_ao)
 
     end subroutine rotate_dm_ao
 
-    function hess_x_static_oao(x_full, fock_oo, fock_vv) result(hess_x_full)
+    function hess_x_static_oao(x_full, fock_static) result(hess_x_full)
         !
         ! this function applies the static part of the Hessian in the OAO basis (which
-        ! is built from the occupied-occupied and virtual-virtual parts of the Fock
-        ! matrix) to the unpacked trial vector of every particle channel, leaving the
-        ! projection onto the occupied-virtual and virtual-occupied subspace, the
+        ! is built from the virtual-virtual minus the occupied-occupied part of the
+        ! Fock matrix) to the unpacked trial vector of every particle channel, leaving
+        ! the projection onto the occupied-virtual and virtual-occupied subspace, the
         ! scaling and the packing to the caller, so that the exact Hessian linear
         ! transformation can project the static and response parts together
         !
-        real(rp), intent(in) :: x_full(:, :, :), fock_oo(:, :, :), fock_vv(:, :, :)
+        real(rp), intent(in) :: x_full(:, :, :), fock_static(:, :, :)
         real(rp), allocatable :: hess_x_full(:, :, :)
 
         integer(ip) :: n_ao, i
@@ -1020,9 +1022,8 @@ contains
         ! apply the static part (F_vv - F_oo) X - h.c. to every particle channel
         allocate(hess_x_full, mold=x_full)
         do i = 1, size(x_full, 3, kind=ip)
-            call dgemm("N", "N", n_ao, n_ao, n_ao, 1.0_rp, &
-                       fock_vv(:, :, i) - fock_oo(:, :, i), n_ao, x_full(:, :, i), &
-                       n_ao, 0.0_rp, hess_x_full(:, :, i), n_ao)
+            call dgemm("N", "N", n_ao, n_ao, n_ao, 1.0_rp, fock_static(:, :, i), n_ao, &
+                       x_full(:, :, i), n_ao, 0.0_rp, hess_x_full(:, :, i), n_ao)
             call add_transpose(hess_x_full(:, :, i), 1.0_rp, -1.0_rp)
         end do
 
@@ -1135,12 +1136,13 @@ contains
 
     end subroutine purify
 
-    function symmetric_transformation(trans_matrix, matrix) result(matrix_transformed)
+    subroutine symmetric_transformation(trans_matrix, matrix)
         !
-        ! this function performs a symmetric transformation (X' = U * X * U)
+        ! this subroutine performs a symmetric transformation (X' = U * X * U) of the
+        ! matrix of every particle channel in place
         !
-        real(rp), intent(in) :: trans_matrix(:, :), matrix(:, :, :)
-        real(rp), allocatable :: matrix_transformed(:, :, :)
+        real(rp), intent(in) :: trans_matrix(:, :)
+        real(rp), intent(inout) :: matrix(:, :, :)
 
         real(rp), allocatable :: temp(:, :)
         integer(ip) :: n, i
@@ -1148,16 +1150,16 @@ contains
 
         n = size(matrix, 1)
 
-        allocate(temp(n, n), matrix_transformed(n, n, size(matrix, 3)))
+        allocate(temp(n, n))
         do i = 1, size(matrix, 3)
             call dgemm("N", "N", n, n, n, 1.0_rp, trans_matrix, n, matrix(:, :, i), n, &
                        0.0_rp, temp, n)
             call dgemm("N", "N", n, n, n, 1.0_rp, temp, n, trans_matrix, n, 0.0_rp, &
-                       matrix_transformed(:, :, i), n)
+                       matrix(:, :, i), n)
         end do
         deallocate(temp)
 
-    end function symmetric_transformation
+    end subroutine symmetric_transformation
 
     function unpack_asymm(matrix_nonred, n_particle, n_ao) result(matrix)
         !

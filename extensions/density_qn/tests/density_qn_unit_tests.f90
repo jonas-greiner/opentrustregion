@@ -299,18 +299,18 @@ contains
 
     end subroutine recording_build_hess_model_os
 
-    subroutine generate_random_fock_partition(n_ao, n_occ, dm_oao, fock_oo, fock_vv)
+    subroutine generate_random_fock_partition(n_ao, n_occ, dm_oao, fock_static)
         !
         ! this subroutine generates a random density matrix with the given number of
         ! occupied orbitals per particle/spin channel and the corresponding
-        ! occupied-occupied and virtual-virtual Fock matrix blocks
+        ! virtual-virtual minus occupied-occupied part of a random Fock matrix
         !
         use opentrustregion_unit_tests, only: identity_matrix, &
                                               generate_random_symm_matrix
         use otr_common_unit_tests, only: generate_random_density_matrix
 
         integer(ip), intent(in) :: n_ao, n_occ(:)
-        real(rp), intent(out) :: dm_oao(:, :, :), fock_oo(:, :, :), fock_vv(:, :, :)
+        real(rp), intent(out) :: dm_oao(:, :, :), fock_static(:, :, :)
 
         real(rp) :: full_fock(n_ao, n_ao), complement(n_ao, n_ao)
         integer(ip) :: j
@@ -319,9 +319,9 @@ contains
             dm_oao(:, :, j) = generate_random_density_matrix(n_ao, n_occ(j))
             full_fock = generate_random_symm_matrix(n_ao)
             complement = identity_matrix(n_ao) - dm_oao(:, :, j)
-            fock_oo(:, :, j) = matmul(dm_oao(:, :, j), &
-                                      matmul(full_fock, dm_oao(:, :, j)))
-            fock_vv(:, :, j) = matmul(complement, matmul(full_fock, complement))
+            fock_static(:, :, j) = &
+                matmul(complement, matmul(full_fock, complement)) - &
+                matmul(dm_oao(:, :, j), matmul(full_fock, dm_oao(:, :, j)))
         end do
 
     end subroutine generate_random_fock_partition
@@ -453,8 +453,7 @@ contains
         dm_ao = basis_scale**2 * dm_oao
         oao%dm_ao => dm_ao
         oao%dm_oao = dm_oao
-        allocate(oao%fock_oo(n_ao, n_ao, n_particle), &
-                 oao%fock_vv(n_ao, n_ao, n_particle), oao%grad(n_param), &
+        allocate(oao%fock_static(n_ao, n_ao, n_particle), oao%grad(n_param), &
                  oao%h_diag(n_param))
 
         ! set up the density QN object
@@ -2436,11 +2435,10 @@ contains
                 fock = basis_scale**2 * mock_potential(mock_fock_factor(1), dm_ao)
                 do k = 1, n_particle
                     complement = identity_matrix(n_ao) - oao%dm_oao(:, :, k)
-                    if (.not. is_at_most(norm2(oao%fock_oo(:, :, k) - matmul( &
-                        oao%dm_oao(:, :, k), &
-                        matmul(fock(:, :, k), oao%dm_oao(:, :, k)))) + norm2( &
-                            oao%fock_vv(:, :, k) - matmul(complement, matmul( &
-                                fock(:, :, k), complement))), tol)) then
+                    if (.not. is_at_most(norm2(oao%fock_static(:, :, k) - matmul( &
+                        complement, matmul(fock(:, :, k), complement)) + matmul( &
+                            oao%dm_oao(:, :, k), &
+                            matmul(fock(:, :, k), oao%dm_oao(:, :, k)))), tol)) then
                         write(stderr, *) test_name//" failed: Fock matrix in the "// &
                             "history basis not passed on to the orbital basis."
                         passed = .false.
@@ -3045,8 +3043,7 @@ contains
 
             real(rp), target :: mo_coeff(n_ao, n_mo, n_particle), ao_overlap(n_ao, n_ao)
             real(rp) :: dm_oao(n_ao, n_ao, n_particle), &
-                        fock_oo(n_ao, n_ao, n_particle), &
-                        fock_vv(n_ao, n_ao, n_particle), &
+                        fock_static(n_ao, n_ao, n_particle), &
                         zero_response(n_ao, n_ao, n_particle), coupling(n_dirs, n_dirs)
             real(rp), allocatable :: static_hess(:, :), hess(:, :), e_i(:), &
                                      dirs(:, :), projection(:, :)
@@ -3078,11 +3075,10 @@ contains
                 end do
             else
                 call generate_random_fock_partition(n_ao, n_occ(:n_particle), dm_oao, &
-                                                    fock_oo, fock_vv)
+                                                    fock_static)
                 do k = 1, n_particle
-                    fock_oo(:, :, k) = fock_oo(:, :, k) - oao_shift * dm_oao(:, :, k)
-                    fock_vv(:, :, k) = fock_vv(:, :, k) + oao_shift * &
-                                       (identity_matrix(n_ao) - dm_oao(:, :, k))
+                    fock_static(:, :, k) = fock_static(:, :, k) + &
+                                           oao_shift * identity_matrix(n_ao)
                 end do
 
                 ! set up the OAO object, whose eigendecomposition of the static part
@@ -3093,8 +3089,7 @@ contains
                 oao%n_particle = n_particle
                 oao%n_param = n_particle * n_ao * (n_ao - 1) / 2
                 oao%dm_oao = dm_oao
-                oao%fock_oo = fock_oo
-                oao%fock_vv = fock_vv
+                oao%fock_static = fock_static
                 oao%hess_eigen_stale = .true.
                 allocate(density_qn, source=density_qn_oao_type(oao))
                 call setup_settings(density_qn%settings, context)
@@ -3124,7 +3119,7 @@ contains
                 else
                     static_hess(:, i) = ref_hess_x_oao( &
                         ref_unpack_asymm(e_i, n_particle, n_ao), zero_response, &
-                        dm_oao, fock_oo, fock_vv, n_param)
+                        dm_oao, fock_static, n_param)
                 end if
             end do
 
@@ -3570,9 +3565,10 @@ contains
                 "in the OAO basis not associated."
             test_construct_density_qn_oao = .false.
         end if
-        if (associated(density_qn%fock_oo) .or. associated(density_qn%fock_vv)) then
+        if (associated(density_qn%fock_static)) then
             write(stderr, *) "test_construct_density_qn_oao failed: Unallocated "// &
-                "Fock matrix blocks associated."
+                "virtual-virtual minus occupied-occupied part of the Fock matrix "// &
+                "associated."
             test_construct_density_qn_oao = .false.
         end if
 
@@ -3914,9 +3910,9 @@ contains
 
     logical(c_bool) function test_to_orbital_basis_density_qn_mo() bind(C)
         !
-        ! this function tests the function which transforms a matrix from the AO basis
-        ! to the basis the orbital object represents its density matrix in for the MO
-        ! basis
+        ! this function tests the subroutine which transforms a matrix in place from
+        ! the AO basis to the basis the orbital object represents its density matrix in
+        ! for the MO basis
         !
         use otr_density_qn, only: density_qn_mo_type
         use otr_mo, only: mo_type
@@ -3930,6 +3926,7 @@ contains
         type(density_qn_mo_type) :: density_qn
         real(rp), target :: mo_coeff(n_ao, n_mo, n_particle), ao_overlap(n_ao, n_ao)
         real(rp) :: matrix(n_ao, n_ao, n_particle)
+        real(rp), allocatable :: transformed(:, :, :)
         integer(ip) :: k
 
         ! assume tests pass
@@ -3946,8 +3943,9 @@ contains
         end do
 
         ! call routine and determine if the matrices are kept in the AO basis
-        if (.not. is_at_most(norm2(density_qn%to_orbital_basis(matrix) - matrix), &
-                             tol)) then
+        transformed = matrix
+        call density_qn%to_orbital_basis(transformed)
+        if (.not. is_at_most(norm2(transformed - matrix), tol)) then
             write(stderr, *) "test_to_orbital_basis_density_qn_mo failed: "// &
                 "Incorrect matrix."
             test_to_orbital_basis_density_qn_mo = .false.
@@ -3960,9 +3958,9 @@ contains
 
     logical(c_bool) function test_to_orbital_basis_density_qn_oao() bind(C)
         !
-        ! this function tests the function which transforms a matrix from the AO basis
-        ! to the basis the orbital object represents its density matrix in, which is
-        ! also the history basis, for the OAO basis
+        ! this function tests the subroutine which transforms a matrix in place from
+        ! the AO basis to the basis the orbital object represents its density matrix
+        ! in, which is also the history basis, for the OAO basis
         !
         use otr_density_qn, only: density_qn_oao_type
         use otr_oao, only: oao_type
@@ -3973,6 +3971,7 @@ contains
         type(density_qn_oao_type) :: density_qn
         real(rp) :: s_inv_sqrt(n_ao, n_ao), matrix(n_ao, n_ao, n_particle), &
                     expected(n_ao, n_ao, n_particle)
+        real(rp), allocatable :: transformed(:, :, :)
         integer(ip) :: k
 
         ! assume tests pass
@@ -3991,14 +3990,16 @@ contains
 
         ! call routine and determine if the matrices are transformed with the inverse
         ! square root of the overlap matrix, both to the orbital and the history basis
-        if (.not. is_at_most(norm2(density_qn%to_orbital_basis(matrix) - expected), &
-                             tol)) then
+        transformed = matrix
+        call density_qn%to_orbital_basis(transformed)
+        if (.not. is_at_most(norm2(transformed - expected), tol)) then
             write(stderr, *) "test_to_orbital_basis_density_qn_oao failed: "// &
                 "Incorrect matrix."
             test_to_orbital_basis_density_qn_oao = .false.
         end if
-        if (.not. is_at_most(norm2(density_qn%to_history_basis(matrix) - expected), &
-                             tol)) then
+        transformed = matrix
+        call density_qn%to_history_basis(transformed)
+        if (.not. is_at_most(norm2(transformed - expected), tol)) then
             write(stderr, *) "test_to_orbital_basis_density_qn_oao failed: "// &
                 "Incorrect matrix in the history basis."
             test_to_orbital_basis_density_qn_oao = .false.
@@ -4011,8 +4012,8 @@ contains
 
     logical(c_bool) function test_to_history_basis_density_qn_mo() bind(C)
         !
-        ! this function tests the function which transforms a potential from the AO
-        ! basis to the history basis for the MO basis
+        ! this function tests the subroutine which transforms a potential in place from
+        ! the AO basis to the history basis for the MO basis
         !
         use otr_density_qn, only: density_qn_mo_type
         use otr_mo, only: mo_type
@@ -4048,7 +4049,8 @@ contains
 
         ! call routine and determine if the potentials are transformed to the basis of
         ! the MOs the object was constructed with
-        transformed = density_qn%to_history_basis(matrix)
+        transformed = matrix
+        call density_qn%to_history_basis(transformed)
         if (any(shape(transformed) /= [n_mo, n_mo, n_particle])) then
             write(stderr, *) "test_to_history_basis_density_qn_mo failed: "// &
                 "Incorrect dimensions of the potential."
@@ -4533,8 +4535,8 @@ contains
 
         type(oao_type), allocatable, target :: oao
         type(density_qn_oao_type) :: density_qn
-        real(rp), allocatable :: dm_oao(:, :, :), fock_oo(:, :, :), fock_vv(:, :, :), &
-                                 x(:), response(:, :, :)
+        real(rp), allocatable :: dm_oao(:, :, :), fock_static(:, :, :), x(:), &
+                                 response(:, :, :)
         integer(ip) :: n_particle, n_param
 
         ! assume tests pass
@@ -4545,17 +4547,18 @@ contains
         do n_particle = 1, n_particle_ref
             n_param = n_particle * n_ao * (n_ao - 1) / 2
 
-            ! set up the OAO object with a random partition of the Fock matrix
-            allocate(dm_oao(n_ao, n_ao, n_particle), fock_oo(n_ao, n_ao, n_particle), &
-                     fock_vv(n_ao, n_ao, n_particle), response(n_ao, n_ao, n_particle))
+            ! set up the OAO object with a random density matrix and the
+            ! virtual-virtual minus the occupied-occupied part of a random Fock matrix
+            allocate(dm_oao(n_ao, n_ao, n_particle), &
+                     fock_static(n_ao, n_ao, n_particle), &
+                     response(n_ao, n_ao, n_particle))
             call generate_random_fock_partition(n_ao, n_occ(:n_particle), dm_oao, &
-                                                fock_oo, fock_vv)
+                                                fock_static)
             allocate(oao)
             oao%n_ao = n_ao
             oao%n_particle = n_particle
             oao%dm_oao = dm_oao
-            oao%fock_oo = fock_oo
-            oao%fock_vv = fock_vv
+            oao%fock_static = fock_static
             density_qn = density_qn_oao_type(oao)
 
             ! call routine and determine if the static part matches the independently
@@ -4563,8 +4566,8 @@ contains
             x = generate_random_nonredundant_vector(n_param, n_particle, n_ao, dm_oao)
             response = 0.0_rp
             if (.not. is_at_most(norm2(density_qn%hess_x_static(x) - ref_hess_x_oao( &
-                ref_unpack_asymm(x, n_particle, n_ao), response, dm_oao, fock_oo, &
-                fock_vv, n_param)), tol)) then
+                ref_unpack_asymm(x, n_particle, n_ao), response, dm_oao, fock_static, &
+                n_param)), tol)) then
                 write(stderr, *) "test_hess_x_static_density_qn_oao failed: "// &
                     "Incorrect static part for the "//trim(shell_names(n_particle))// &
                     " case."
@@ -4572,7 +4575,7 @@ contains
             end if
 
             ! deallocate OAO object and arrays of the shell
-            deallocate(oao, dm_oao, fock_oo, fock_vv, response)
+            deallocate(oao, dm_oao, fock_static, response)
         end do
 
     end function test_hess_x_static_density_qn_oao
@@ -6664,7 +6667,7 @@ contains
             real(rp) :: stored(3, 1, 4)
             type(c_ptr) :: storage(5)
             integer :: units
-            integer(int64) :: position
+            integer(int64) :: position, file_size
             integer(ip) :: k, error
             character(len=:), allocatable :: place
 
@@ -6696,6 +6699,17 @@ contains
                         "history "//place//"."
                     test_prepend = .false.
                     return
+                end if
+
+                ! on disk, determine if the file holds nothing beyond its end, which a
+                ! later entry would overwrite
+                if (on_disk) then
+                    inquire(unit=density_qn%history_file%unit, size=file_size)
+                    if (file_size /= density_qn%history_file%end - 1) then
+                        write(stderr, *) "test_prepend failed: File of the history "// &
+                            "holds more than its entries."
+                        test_prepend = .false.
+                    end if
                 end if
             end do
 
