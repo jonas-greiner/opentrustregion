@@ -131,7 +131,8 @@ module otr_density_qn
     ! current point, like the history entries, as the triangles of its matrices; the
     ! low-rank part of the model holds the numbers of directions of its linear and
     ! non-linear system, the potential difference directions of multisecant SR1
-    ! counting those of the Coulomb and the exact-exchange term
+    ! counting those of the Coulomb and the exact-exchange term, and its directions in
+    ! the eigenbasis of the static part of the orbital basis
     type, abstract, extends(extension_type) :: density_qn_type
         type(density_qn_settings_type) :: settings
         logical :: evaluation_stale = .true., model_stale = .false., &
@@ -141,8 +142,7 @@ module otr_density_qn
         real(rp), allocatable :: &
             dm_current(:, :), v_coulomb(:, :), v_exchange(:, :), v_nonlinear(:, :), &
             a_sym(:, :), a_sym_nonlinear(:, :), a_inv(:, :), a_inv_comb(:, :), &
-            expansion_dirs(:, :), projection_dirs(:, :), coupling_matrix(:, :), &
-            rotated_expansion_dirs(:, :), rotated_projection_dirs(:, :)
+            expansion_dirs(:, :), projection_dirs(:, :), coupling_matrix(:, :)
         type(history_entry_type), allocatable :: history(:)
         type(history_file_type) :: history_file
         real(rp) :: step_norm_ratio = 1.0_rp
@@ -261,11 +261,13 @@ module otr_density_qn
 
     ! density QN object for the OAO basis, whose quantities the OAO object holds, among
     ! them the virtual-virtual minus the occupied-occupied part of the Fock matrix,
-    ! (I-D)F(I-D) - DFD, as fock_static; the OAO basis, in which the OAO object
-    ! represents the density matrix, is also its history basis
+    ! (I-D)F(I-D) - DFD, as fock_static and, for the exact eigendecomposition of the
+    ! static part, its eigenvectors; the OAO basis, in which the OAO object represents
+    ! the density matrix, is also its history basis
     type, extends(density_qn_type) :: density_qn_oao_type
         real(rp), pointer :: s_inv_sqrt(:, :) => null(), dm_oao(:, :, :) => null(), &
-                             fock_static(:, :, :) => null()
+                             fock_static(:, :, :) => null(), &
+                             hess_eigvecs(:, :, :) => null()
     contains
         procedure :: rotate_trial => rotate_trial_density_qn_oao
         procedure :: history_dm => history_dm_density_qn_oao
@@ -1366,10 +1368,7 @@ contains
         integer(ip), intent(out) :: error
         class(*), intent(in), pointer :: context
 
-        integer(ip) :: n_dirs
-        real(rp), allocatable :: projected_x(:), coupled_x(:)
-
-        external :: dgemv
+        real(rp), allocatable :: eig_x(:), eig_hess_x(:)
 
         ! initialize error flag
         error = 0
@@ -1378,32 +1377,64 @@ contains
         call self%rebuild_stale_hess_model(error)
         if (error /= 0) return
 
-        ! get static part
-        hess_x = self%hess_x_static(x)
+        ! the diagonal approximation only enters the preconditioner, so that the static
+        ! part itself is applied in the parameter basis, the eigenbasis of the
+        ! approximation, together with the response part
+        if (self%orbitals%settings%static_hess_eigen == "diagonal") then
+            hess_x = self%hess_x_static(x)
+            call add_response(x, hess_x)
+        else
+            ! the static part is diagonal in its exact eigenbasis, so that the vector
+            ! is rotated into it, scaled by the eigenvalue pairs, given the response
+            ! part and rotated back
+            eig_x = self%orbitals%rotate_to_hess_eigenbasis(x)
+            eig_hess_x = self%orbitals%get_hess_eigval_pairs() * eig_x
+            call add_response(eig_x, eig_hess_x)
+            hess_x = self%orbitals%rotate_from_hess_eigenbasis(eig_hess_x)
+        end if
 
-        ! add the response part, which the shared low-rank factors express directly in
-        ! the packed parameter space as expansion * coupling * projection^T, already
-        ! carrying both the projection onto the non-redundant subspace (trivial in the
-        ! MO basis) and the scaling applied to the static part, the projection
-        ! directions being the expansion directions where they are not held apart
-        if (allocated(self%coupling_matrix)) then
+    contains
+
+        subroutine add_response(vector, product)
+            !
+            ! this subroutine adds the response part to the product of a vector, both
+            ! in the packed parameters of the eigenbasis of the static part, in which
+            ! the low-rank factors express it as expansion * coupling * projection^T,
+            ! already carrying both the projection onto the non-redundant subspace
+            ! (trivial in the MO basis) and the scaling applied to the static part, the
+            ! projection directions being the expansion directions where they are not
+            ! held apart
+            !
+            real(rp), intent(in) :: vector(:)
+            real(rp), intent(inout) :: product(:)
+
+            integer(ip) :: n_param, n_dirs
+            real(rp), allocatable :: projected(:), coupled(:)
+            external :: dgemv
+
+            ! nothing to add without a low-rank part
+            if (.not. allocated(self%coupling_matrix)) return
+
+            ! number of parameters and directions
+            n_param = size(vector, kind=ip)
             n_dirs = size(self%expansion_dirs, 2)
-            allocate(projected_x(n_dirs), coupled_x(n_dirs))
+
+            ! product += E C P^T vector
+            allocate(projected(n_dirs), coupled(n_dirs))
             if (allocated(self%projection_dirs)) then
-                call dgemv("T", size(x, kind=ip), n_dirs, 1.0_rp, &
-                           self%projection_dirs, size(x, kind=ip), x, 1_ip, 0.0_rp, &
-                           projected_x, 1_ip)
+                call dgemv("T", n_param, n_dirs, 1.0_rp, self%projection_dirs, &
+                           n_param, vector, 1_ip, 0.0_rp, projected, 1_ip)
             else
-                call dgemv("T", size(x, kind=ip), n_dirs, 1.0_rp, self%expansion_dirs, &
-                           size(x, kind=ip), x, 1_ip, 0.0_rp, projected_x, 1_ip)
+                call dgemv("T", n_param, n_dirs, 1.0_rp, self%expansion_dirs, n_param, &
+                           vector, 1_ip, 0.0_rp, projected, 1_ip)
             end if
             call dgemv("N", n_dirs, n_dirs, 1.0_rp, self%coupling_matrix, n_dirs, &
-                       projected_x, 1_ip, 0.0_rp, coupled_x, 1_ip)
-            call dgemv("N", size(hess_x, kind=ip), n_dirs, 1.0_rp, &
-                       self%expansion_dirs, size(hess_x, kind=ip), coupled_x, 1_ip, &
-                       1.0_rp, hess_x, 1_ip)
-            deallocate(projected_x, coupled_x)
-        end if
+                       projected, 1_ip, 0.0_rp, coupled, 1_ip)
+            call dgemv("N", n_param, n_dirs, 1.0_rp, self%expansion_dirs, n_param, &
+                       coupled, 1_ip, 1.0_rp, product, 1_ip)
+            deallocate(projected, coupled)
+
+        end subroutine add_response
 
     end subroutine hess_x_density_qn
 
@@ -1430,32 +1461,22 @@ contains
         integer(ip), intent(out) :: error
         real(rp), intent(in), optional :: level_shift
 
-        integer(ip) :: n_param, n_dirs, i
+        integer(ip) :: n_param, n_dirs
         real(rp) :: mu
         real(rp), allocatable :: rotated_x(:), divisors(:), scaled_x(:), correction(:)
 
         ! initialize error flag
         error = 0
 
-        ! rebuild the approximate Hessian model if it is stale
+        ! rebuild the approximate Hessian model if it is stale; every build refreshes
+        ! the eigendecomposition of the static part, which only changes together with
+        ! the model
         call self%rebuild_stale_hess_model(error)
         if (error /= 0) return
 
         ! an absent level shift gives the plain inverse of the approximate Hessian
         mu = 0.0_rp
         if (present(level_shift)) mu = level_shift
-
-        ! refresh the eigendecomposition if the static Hessian part has changed, which
-        ! discards the directions rotated into the previous eigenbasis (none for the
-        ! diagonal approximation)
-        if (self%orbitals%hess_eigen_stale) then
-            if (allocated(self%rotated_expansion_dirs)) &
-                deallocate(self%rotated_expansion_dirs)
-            if (allocated(self%rotated_projection_dirs)) &
-                deallocate(self%rotated_projection_dirs)
-        end if
-        call self%orbitals%refresh_hess_eigen(error)
-        if (error /= 0) return
 
         ! rotate x into the static-Hessian eigenbasis and apply the level-shifted
         ! diagonal D^-1
@@ -1473,42 +1494,14 @@ contains
         n_param = size(x)
         n_dirs = size(self%expansion_dirs, 2)
 
-        ! apply the low-rank correction with both sets of directions in the eigenbasis
-        ! of the static part: those of the diagonal approximation are used as they are,
-        ! without copying them, while those of the exact static part are rotated into
-        ! its eigenbasis once for every model and eigendecomposition; the projection
-        ! directions are the expansion directions where they are not held apart, as for
-        ! every method but standard ARH
-        if (self%orbitals%settings%static_hess_eigen == "diagonal") then
-            if (allocated(self%projection_dirs)) then
-                call apply_correction(self%expansion_dirs, self%projection_dirs)
-            else
-                call apply_correction(self%expansion_dirs, self%expansion_dirs)
-            end if
+        ! apply the low-rank correction with the directions, which are held in the
+        ! eigenbasis of the static part, the projection directions being the expansion
+        ! directions where they are not held apart, as for every method but standard
+        ! ARH
+        if (allocated(self%projection_dirs)) then
+            call apply_correction(self%expansion_dirs, self%projection_dirs)
         else
-            if (.not. allocated(self%rotated_expansion_dirs)) then
-                allocate(self%rotated_expansion_dirs(n_param, n_dirs))
-                do i = 1, n_dirs
-                    self%rotated_expansion_dirs(:, i) = &
-                        self%orbitals%rotate_to_hess_eigenbasis( &
-                            self%expansion_dirs(:, i))
-                end do
-                if (allocated(self%projection_dirs)) then
-                    allocate(self%rotated_projection_dirs(n_param, n_dirs))
-                    do i = 1, n_dirs
-                        self%rotated_projection_dirs(:, i) = &
-                            self%orbitals%rotate_to_hess_eigenbasis( &
-                                self%projection_dirs(:, i))
-                    end do
-                end if
-            end if
-            if (allocated(self%rotated_projection_dirs)) then
-                call apply_correction(self%rotated_expansion_dirs, &
-                                      self%rotated_projection_dirs)
-            else
-                call apply_correction(self%rotated_expansion_dirs, &
-                                      self%rotated_expansion_dirs)
-            end if
+            call apply_correction(self%expansion_dirs, self%expansion_dirs)
         end if
         if (error /= 0) return
 
@@ -1708,6 +1701,7 @@ contains
         if (allocated(oao%s_inv_sqrt)) density_qn%s_inv_sqrt => oao%s_inv_sqrt
         if (allocated(oao%dm_oao)) density_qn%dm_oao => oao%dm_oao
         if (allocated(oao%fock_static)) density_qn%fock_static => oao%fock_static
+        if (allocated(oao%hess_eigvecs)) density_qn%hess_eigvecs => oao%hess_eigvecs
 
     end function construct_density_qn_oao
 
@@ -1836,8 +1830,11 @@ contains
         ! this subroutine returns the partition of the current point into occupied and
         ! virtual space in the history basis (for the MO basis the current MOs of every
         ! particle channel in it, C_h^T S C with C_h the coefficients of the history
-        ! basis) and returns an error if they do not span the space of the history
-        ! basis, as they do as long as only the orbital updates rotate them
+        ! basis), the occupied and the virtual MOs rotated by the eigenvectors of their
+        ! Fock matrix blocks, which it refreshes, so that the differences are packed
+        ! into the parameters of the eigenbasis of the static part, and returns an
+        ! error if the MOs do not span the space of the history basis, as they do as
+        ! long as only the orbital updates rotate them
         !
         use opentrustregion_core, only: verbosity_error
 
@@ -1845,13 +1842,18 @@ contains
         real(rp), intent(out), allocatable :: partition(:, :, :)
         integer(ip), intent(out) :: error
 
-        integer(ip) :: n_ao, i, j
+        integer(ip) :: n_ao, n_occ, n_virt, i, j
         character(len=300) :: msg
+        real(rp), allocatable :: block(:, :)
         real(rp), external :: dnrm2
         external :: dgemm
 
         ! initialize error flag
         error = 0
+
+        ! refresh the eigendecomposition of the static part if it has changed
+        call self%orbitals%refresh_hess_eigen(error)
+        if (error /= 0) return
 
         ! number of AOs
         n_ao = size(self%mo_coeff, 1, kind=ip)
@@ -1879,22 +1881,64 @@ contains
             end do
         end do
 
+        ! rotate the occupied and the virtual MOs of every particle channel by the
+        ! eigenvectors of the occupied-occupied and virtual-virtual Fock matrix blocks,
+        ! except for the diagonal approximation, whose eigenbasis is the MO basis
+        if (self%orbitals%settings%static_hess_eigen == "diagonal") return
+        do i = 1, self%orbitals%n_particle
+            n_occ = self%mo_channels(i)%n_occ
+            n_virt = self%n_hist - n_occ
+            if (n_occ > 0) then
+                block = partition(:, :n_occ, i)
+                call dgemm("N", "N", self%n_hist, n_occ, n_occ, 1.0_rp, block, &
+                           self%n_hist, self%mo_channels(i)%occ_eigvecs, n_occ, &
+                           0.0_rp, partition(:, :n_occ, i), self%n_hist)
+            end if
+            if (n_virt > 0) then
+                block = partition(:, n_occ + 1:, i)
+                call dgemm("N", "N", self%n_hist, n_virt, n_virt, 1.0_rp, block, &
+                           self%n_hist, self%mo_channels(i)%virt_eigvecs, n_virt, &
+                           0.0_rp, partition(:, n_occ + 1:, i), self%n_hist)
+            end if
+        end do
+
     end subroutine ov_partition_density_qn_mo
 
     subroutine ov_partition_density_qn_oao(self, partition, error)
         !
         ! this subroutine returns the partition of the current point into occupied and
-        ! virtual space in the history basis (for the OAO basis the density matrix,
-        ! the projector onto the occupied space)
+        ! virtual space in the history basis (for the OAO basis the density matrix, the
+        ! projector onto the occupied space), multiplied from the right by the
+        ! eigenvectors of the static part of the Hessian, which it refreshes, so that
+        ! the differences are packed into the parameters of its eigenbasis
         !
         class(density_qn_oao_type), intent(in) :: self
         real(rp), intent(out), allocatable :: partition(:, :, :)
         integer(ip), intent(out) :: error
 
+        integer(ip) :: n_ao, i
+        external :: dgemm
+
         ! initialize error flag
         error = 0
 
-        partition = self%dm_oao
+        ! refresh the eigendecomposition of the static part if it has changed
+        call self%orbitals%refresh_hess_eigen(error)
+        if (error /= 0) return
+
+        ! the density matrix itself for the diagonal approximation, whose eigenbasis is
+        ! the OAO basis, and D W with the eigenvectors W otherwise
+        if (self%orbitals%settings%static_hess_eigen == "diagonal") then
+            partition = self%dm_oao
+            return
+        end if
+        n_ao = self%n_hist
+        allocate(partition, mold=self%dm_oao)
+        do i = 1, self%orbitals%n_particle
+            call dgemm("N", "N", n_ao, n_ao, n_ao, 1.0_rp, self%dm_oao(:, :, i), n_ao, &
+                       self%hess_eigvecs(:, :, i), n_ao, 0.0_rp, partition(:, :, i), &
+                       n_ao)
+        end do
 
     end subroutine ov_partition_density_qn_oao
 
@@ -1955,8 +1999,11 @@ contains
         ! this subroutine packs history columns, the triangles of the difference
         ! matrices M in the history basis, into parameters, for the OAO basis the
         ! occupied-virtual projections D M (I - D) - (I - D) M D with the current
-        ! density matrix D (the partition); since M is symmetric, these equal
-        ! D M - M D = (M D)^T - M D, so that one product M D per matrix suffices
+        ! density matrix D, rotated into the eigenbasis of the static part of the
+        ! Hessian by its eigenvectors W as W^T (...) W; since M and D are symmetric,
+        ! these equal (W^T M D W)^T - W^T M D W, so that the products of M with the
+        ! partition D W and of W^T with the result per matrix suffice, the latter not
+        ! needed for the diagonal approximation, whose eigenbasis is the OAO basis
         !
         use otr_oao, only: pack_add_transpose
 
@@ -1967,24 +2014,35 @@ contains
 
         integer(ip) :: n_ao, i, k
         integer(ip), allocatable :: history_rows(:, :)
-        real(rp), allocatable :: diff(:, :), diff_dm(:, :, :)
-        external :: dsymm
+        real(rp), allocatable :: diff(:, :), diff_partition(:, :), diff_dm(:, :, :)
+        logical :: diagonal
+        external :: dsymm, dgemm
 
         ! number of AOs
         n_ao = self%n_hist
 
-        ! form the product M D of every difference matrix, whose upper triangle is
-        ! filled from the triangle of every particle channel in its column, and pack
-        ! the commutator (M D)^T - M D
+        ! form the product W^T M D W of every difference matrix, whose upper triangle
+        ! is filled from the triangle of every particle channel in its column, and pack
+        ! the commutator (W^T M D W)^T - W^T M D W
+        diagonal = self%orbitals%settings%static_hess_eigen == "diagonal"
         history_rows = self%history_channel_rows()
         allocate(packed(self%orbitals%n_param, size(cols, 2)), diff(n_ao, n_ao), &
                  diff_dm(n_ao, n_ao, self%orbitals%n_particle))
+        if (.not. diagonal) allocate(diff_partition(n_ao, n_ao))
         do k = 1, size(cols, 2, kind=ip)
             do i = 1, self%orbitals%n_particle
                 call triangle_to_upper(cols(history_rows(1, i):history_rows(2, i), k), &
                                        diff)
-                call dsymm("L", "U", n_ao, n_ao, 1.0_rp, diff, n_ao, &
-                           partition(:, :, i), n_ao, 0.0_rp, diff_dm(:, :, i), n_ao)
+                if (diagonal) then
+                    call dsymm("L", "U", n_ao, n_ao, 1.0_rp, diff, n_ao, &
+                               partition(:, :, i), n_ao, 0.0_rp, diff_dm(:, :, i), n_ao)
+                else
+                    call dsymm("L", "U", n_ao, n_ao, 1.0_rp, diff, n_ao, &
+                               partition(:, :, i), n_ao, 0.0_rp, diff_partition, n_ao)
+                    call dgemm("T", "N", n_ao, n_ao, n_ao, 1.0_rp, &
+                               self%hess_eigvecs(:, :, i), n_ao, diff_partition, n_ao, &
+                               0.0_rp, diff_dm(:, :, i), n_ao)
+                end if
             end do
             packed(:, k) = &
                 pack_add_transpose(diff_dm, -1.0_rp, 1.0_rp, self%orbitals%n_param)
@@ -2162,19 +2220,14 @@ contains
 
     subroutine discard_low_rank_hess_factors(self)
         !
-        ! this subroutine discards the low-rank part of the approximate Hessian, its
-        ! factors together with their directions rotated into the eigenbasis of the
-        ! static part
+        ! this subroutine discards the factors of the low-rank part of the approximate
+        ! Hessian
         !
         class(density_qn_type), intent(inout) :: self
 
         if (allocated(self%expansion_dirs)) deallocate(self%expansion_dirs)
         if (allocated(self%projection_dirs)) deallocate(self%projection_dirs)
         if (allocated(self%coupling_matrix)) deallocate(self%coupling_matrix)
-        if (allocated(self%rotated_expansion_dirs)) &
-            deallocate(self%rotated_expansion_dirs)
-        if (allocated(self%rotated_projection_dirs)) &
-            deallocate(self%rotated_projection_dirs)
 
     end subroutine discard_low_rank_hess_factors
 

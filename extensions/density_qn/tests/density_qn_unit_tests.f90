@@ -417,8 +417,9 @@ contains
         !
         ! this subroutine sets up the given OAO object for random density matrices in
         ! an AO basis whose overlap has the inverse square root c I, so that the
-        ! transformation to the OAO basis scales by c^2, and the given density QN
-        ! object pointing to it the way the density QN factory would
+        ! transformation to the OAO basis scales by c^2, with the diagonal
+        ! approximation of the static part, the default of the OAO basis, and the given
+        ! density QN object pointing to it the way the density QN factory would
         !
         use otr_density_qn, only: density_qn_type, density_qn_oao_type, error_density_qn
         use otr_oao, only: oao_type, error_oao
@@ -442,6 +443,7 @@ contains
         n_param = n_particle * n_ao * (n_ao - 1) / 2
         allocate(oao)
         call setup_settings(oao%settings, context)
+        oao%settings%static_hess_eigen = "diagonal"
         oao%error_origin = error_oao
         oao%n_ao = n_ao
         oao%n_particle = n_particle
@@ -887,17 +889,17 @@ contains
         !
         ! this function checks the assembly of the approximate Hessian model from the
         ! history for the closed- or open-shell case: standard ARH has to reproduce any
-        ! history in the MO basis exactly and every other QN method one that symmetric
-        ! linear Coulomb and exact-exchange kernels produce, subspace-projected
-        ! multisecant and symmetrized ARH only in the closed-shell case, where its
-        ! potential differences lie in the span of the density matrix differences,
-        ! while every QN method in the OAO basis has to keep the whole history in the
-        ! linear system, drop the entries beyond the window of the trust radius from
-        ! the non-linear system, keep them without a state, leave the non-linear system
-        ! out without a non-linear response, leave the exact-exchange term of
-        ! multisecant SR1 out without exact exchange and store as many directions as
-        ! both systems hold, without evaluating the density matrix or changing the
-        ! history
+        ! history in the eigenbasis of the static part in the MO basis exactly and
+        ! every other QN method one that symmetric linear Coulomb and exact-exchange
+        ! kernels produce, subspace-projected multisecant and symmetrized ARH only in
+        ! the closed-shell case, where its potential differences lie in the span of the
+        ! density matrix differences, while every QN method in the OAO basis has to
+        ! keep the whole history in the linear system, drop the entries beyond the
+        ! window of the trust radius from the non-linear system, keep them without a
+        ! state, leave the non-linear system out without a non-linear response, leave
+        ! the exact-exchange term of multisecant SR1 out without exact exchange and
+        ! store as many directions as both systems hold, without evaluating the density
+        ! matrix or changing the history
         !
         use opentrustregion_core, only: solver_state_type
         use otr_density_qn, only: density_qn_type, qn_methods, density_qn_oao_type
@@ -912,7 +914,8 @@ contains
                                          generate_random_density_matrix, &
                                          generate_random_orthogonal_matrix
         use otr_mo_unit_tests, only: generate_random_ao_overlap, ref_mo_transform, &
-                                     ref_pack_ov, ref_unpack_ov
+                                     ref_pack_ov, ref_unpack_ov, &
+                                     setup_random_mo_channels, ref_rotate_eigenbasis_mo
 
         type(test_context_type), target :: context
         type(oao_type), allocatable, target :: oao
@@ -932,10 +935,10 @@ contains
         real(rp) :: step_mo(n_mo, n_mo, n_particle), &
                     v_diff_mo(n_mo, n_mo, n_particle), perturbation(n_ao, n_ao), &
                     dm_step(n_ao, n_ao), dm_hist(n_ao, n_ao, n_particle)
-        real(rp), allocatable :: steps(:, :), orth(:, :), response(:), &
-                                 dm_list(:, :, :, :), current(:, :, :, :), &
-                                 lists(:, :, :, :, :), history_coeff(:, :), &
-                                 projection(:, :)
+        real(rp), allocatable :: steps(:, :), orth(:, :), eig_step(:), response(:), &
+                                 eig_v_diff(:), dm_list(:, :, :, :), &
+                                 current(:, :, :, :), lists(:, :, :, :, :), &
+                                 history_coeff(:, :), projection(:, :)
         integer(ip) :: n_pot, n_list, n_linear, n_nonlinear, n_systems, n_terms, &
                        n_dirs, i, j, k, i_case, i_method, error
         logical :: built
@@ -952,13 +955,16 @@ contains
         ! set up the density QN object in the MO basis at random orbitals, whose MOs
         ! span the same space for both channels as they do in practice, so that the
         ! history inner product of the two channels agrees and a Coulomb kernel acting
-        ! on both channels is symmetric; the object keeps its history in the basis of
-        ! the MOs of the first channel it is constructed with
+        ! on both channels is symmetric, with random Fock matrix blocks, whose
+        ! eigenvectors define the eigenbasis of the static part the directions are held
+        ! in; the object keeps its history in the basis of the MOs of the first channel
+        ! it is constructed with
         ao_overlap = generate_random_ao_overlap(n_ao)
         mo_coeff = generate_random_shared_mo_coeff(ao_overlap, n_mo, n_particle)
         history_coeff = mo_coeff(:, :, 1)
         call setup_density_qn_and_mo_objects(density_qn, mo, mo_coeff, ao_overlap, &
                                              n_occ(:n_particle), context)
+        call setup_random_mo_channels(mo, n_occ(:n_particle), n_mo)
 
         ! current density matrix, multiplied by the AO overlap matrix from both sides
         do j = 1, n_particle
@@ -1003,10 +1009,11 @@ contains
             lists(:, :, :, k, n_pot) = current(:, :, :, n_pot)
         end do
 
-        ! build the model for every QN method and determine if the low-rank part
-        ! reproduces the linear potential difference of every step, which pins the
-        ! scaling of the low-rank part, the matrices it couples the directions with and
-        ! the (map, chol) pair its directions are rebased with
+        ! build the model for every QN method and determine if the low-rank part, held
+        ! in the eigenbasis of the static part, reproduces the linear potential
+        ! difference of every step there, which pins the scaling of the low-rank part,
+        ! the matrices it couples the directions with, the (map, chol) pair its
+        ! directions are rebased with and their rotation into the eigenbasis
         do i_method = 1, size(qn_methods)
             case_qn_method = trim(qn_methods(i_method))
             density_qn%settings%qn_method = case_qn_method
@@ -1053,17 +1060,20 @@ contains
             if (allocated(density_qn%projection_dirs)) &
                 projection = density_qn%projection_dirs
             do k = 1, n_hist
+                eig_step = ref_rotate_eigenbasis_mo(steps(:, k), mo%mo_channels, n_mo, &
+                                                    .true.)
                 response = matmul(density_qn%expansion_dirs, &
                                   matmul(density_qn%coupling_matrix, &
-                                         matmul(transpose(projection), steps(:, k))))
+                                         matmul(transpose(projection), eig_step)))
                 do j = 1, n_particle
                     v_diff_mo(:, :, j) = ref_mo_transform(mo_coeff(:, :, j), sum( &
                         lists(:, :, :, k, 1) - current(:, :, :, 1), &
                         dim=3) - (lists(:, :, j, k, 2) - current(:, :, j, 2)))
                 end do
-                if (.not. is_at_most( &
-                    norm2(response - merge(4.0_rp, 2.0_rp, n_particle == 1) * &
-                          ref_pack_ov(v_diff_mo, mo%mo_channels)), &
+                eig_v_diff = ref_rotate_eigenbasis_mo(ref_pack_ov( &
+                    v_diff_mo, mo%mo_channels), mo%mo_channels, n_mo, .true.)
+                if (.not. is_at_most(norm2( &
+                    response - merge(4.0_rp, 2.0_rp, n_particle == 1) * eig_v_diff), &
                     tol * (1.0_rp + norm2(response)))) then
                     write(stderr, *) test_name//" failed: History not reproduced "// &
                         "exactly for "//case_qn_method//" in the MO basis."
@@ -1074,9 +1084,11 @@ contains
         deallocate(density_qn, mo, dm_list, current, lists, history_coeff)
 
         ! set up the OAO object with an orthonormal AO basis, so that the AO and the
-        ! OAO basis coincide
+        ! OAO basis coincide, and the diagonal approximation of the static part, whose
+        ! eigenbasis is the OAO basis
         allocate(oao)
         call setup_settings(oao%settings, context)
+        oao%settings%static_hess_eigen = "diagonal"
         oao%n_ao = n_ao
         oao%n_particle = n_particle
         oao%n_param = n_particle * n_ao * (n_ao - 1) / 2
@@ -1192,13 +1204,6 @@ contains
                      case_qn_method == "arh")) then
                     write(stderr, *) test_name//" failed: Low-rank Hessian factors "// &
                         "not assembled for "//case_qn_method//" and "//case_name//"."
-                    passed = .false.
-                end if
-                if (allocated(density_qn%rotated_expansion_dirs) .or. &
-                    allocated(density_qn%rotated_projection_dirs)) then
-                    write(stderr, *) test_name//" failed: Rotated directions of "// &
-                        "the previous model not discarded for "//case_qn_method// &
-                        " and "//case_name//"."
                     passed = .false.
                 end if
 
@@ -1335,10 +1340,6 @@ contains
                 density_qn%evaluate_dm_os => mock_evaluate_dm_os
             end if
             density_qn%model_stale = .true.
-
-            ! rotated directions of a previous model, which the build has to discard
-            density_qn%rotated_expansion_dirs = reshape([1.0_rp], [1, 1])
-            density_qn%rotated_projection_dirs = reshape([1.0_rp], [1, 1])
 
             ! build the model
             mock_requests = [integer(ip) :: ]
@@ -2799,7 +2800,8 @@ contains
         use otr_mo_test_reference, only: n_mo
         use otr_common_test_reference, only: n_ao, n_occ, n_particle
         use otr_mo_unit_tests, only: generate_random_ao_overlap, &
-                                     setup_random_mo_channels, ref_hess_x_static_mo
+                                     setup_random_mo_channels, ref_hess_x_static_mo, &
+                                     ref_rotate_eigenbasis_mo
         use opentrustregion_unit_tests, only: test_context_type
 
         type(test_context_type), target :: context
@@ -2808,7 +2810,7 @@ contains
         type(mo_type), allocatable, target :: mo
         class(density_qn_type), allocatable, target :: density_qn
         real(rp), target :: mo_coeff(n_ao, n_mo, n_particle), ao_overlap(n_ao, n_ao)
-        real(rp), allocatable :: x(:), hess_x(:), expected_hess_x(:)
+        real(rp), allocatable :: x(:), eig_x(:), hess_x(:), expected_hess_x(:)
         integer(ip) :: n_param, i_case, error
         character(len=:), allocatable :: case_name
 
@@ -2825,13 +2827,17 @@ contains
         n_param = density_qn%orbitals%n_param
         allocate(x(n_param), hess_x(n_param))
         call random_number(x)
+        eig_x = ref_rotate_eigenbasis_mo(x, mo%mo_channels, n_mo, .true.)
 
         ! call routine for a low-rank part with random, and hence non-symmetric,
-        ! coupling matrix, with projection directions held apart and with the expansion
-        ! directions alone, for a stale model on an empty history, which has to be
-        ! rebuilt before it is applied and thereby loses the low-rank part, and for the
-        ! model without low-rank part which this leaves behind
-        do i_case = 1, 4
+        ! coupling matrix, for which the static and the response part are applied in
+        ! the eigenbasis of the static part, with projection directions held apart and
+        ! with the expansion directions alone, for the diagonal approximation of the
+        ! static part, whose eigenbasis is the parameter basis, and, for the exact
+        ! eigendecomposition again, for a stale model on an empty history, which has to
+        ! be rebuilt before it is applied and thereby loses the low-rank part, and for
+        ! the model without low-rank part which this leaves behind
+        do i_case = 1, 5
             expected_hess_x = ref_hess_x_static_mo(x, mo%mo_channels)
             if (i_case == 1) then
                 case_name = "with low-rank part"
@@ -2841,19 +2847,29 @@ contains
                 call random_number(density_qn%expansion_dirs)
                 call random_number(density_qn%projection_dirs)
                 call random_number(density_qn%coupling_matrix)
-                expected_hess_x = expected_hess_x + matmul( &
+                expected_hess_x = expected_hess_x + ref_rotate_eigenbasis_mo(matmul( &
                     density_qn%expansion_dirs, &
                     matmul(density_qn%coupling_matrix, &
-                           matmul(transpose(density_qn%projection_dirs), x)))
+                           matmul(transpose(density_qn%projection_dirs), eig_x))), &
+                    mo%mo_channels, n_mo, .false.)
             else if (i_case == 2) then
                 case_name = "with low-rank part in the expansion directions alone"
                 deallocate(density_qn%projection_dirs)
+                expected_hess_x = expected_hess_x + ref_rotate_eigenbasis_mo(matmul( &
+                    density_qn%expansion_dirs, &
+                    matmul(density_qn%coupling_matrix, &
+                           matmul(transpose(density_qn%expansion_dirs), eig_x))), &
+                    mo%mo_channels, n_mo, .false.)
+            else if (i_case == 3) then
+                case_name = "with low-rank part for the diagonal approximation"
+                mo%settings%static_hess_eigen = "diagonal"
                 expected_hess_x = expected_hess_x + matmul( &
                     density_qn%expansion_dirs, &
                     matmul(density_qn%coupling_matrix, &
                            matmul(transpose(density_qn%expansion_dirs), x)))
-            else if (i_case == 3) then
+            else if (i_case == 4) then
                 case_name = "for stale model"
+                mo%settings%static_hess_eigen = "exact"
                 call setup_empty_history(density_qn, n_particle)
                 density_qn%model_stale = .true.
             else
@@ -3050,16 +3066,18 @@ contains
             !
             ! this function performs the exact-inverse check of the density QN Woodbury
             ! preconditioner for one orbital basis and the current shell with random
-            ! expansion and projection directions and a random coupling matrix, for the
-            ! diagonal approximation of the static part and for a stale model on an
-            ! empty history, which has to be rebuilt without low-rank part before it is
-            ! inverted
+            ! expansion and projection directions, held in the eigenbasis of the static
+            ! part, and a random coupling matrix, for the diagonal approximation of the
+            ! static part and for a stale model on an empty history, which has to be
+            ! rebuilt without low-rank part before it is inverted
             !
             use otr_mo_test_reference, only: n_mo
             use otr_common_test_reference, only: n_ao, n_occ, shell_names
             use opentrustregion_unit_tests, only: identity_matrix, setup_settings
-            use otr_oao_unit_tests, only: ref_unpack_asymm, ref_hess_x_oao, &
-                                          generate_random_nonredundant_vector
+            use otr_mo_unit_tests, only: ref_rotate_eigenbasis_mo
+            use otr_oao_unit_tests, only: &
+                ref_unpack_asymm, ref_hess_x_oao, generate_random_nonredundant_vector, &
+                ref_diagonalize_static_part, ref_rotate_eigenbasis_oao
             use otr_density_qn, only: density_qn_oao_type
 
             logical, intent(in) :: mo_basis
@@ -3077,7 +3095,7 @@ contains
                         fock_static(n_ao, n_ao, n_particle), &
                         zero_response(n_ao, n_ao, n_particle), coupling(n_dirs, n_dirs)
             real(rp), allocatable :: static_hess(:, :), hess(:, :), e_i(:), &
-                                     dirs(:, :), projection(:, :)
+                                     dirs(:, :), eig_dirs(:, :), projection(:, :)
             integer(ip) :: n_param, i, k, i_variant
             character(len=:), allocatable :: case_name, variant
 
@@ -3112,8 +3130,9 @@ contains
                                            oao_shift * identity_matrix(n_ao)
                 end do
 
-                ! set up the OAO object, whose eigendecomposition of the static part
-                ! the inverse refreshes, and the density QN object in the OAO basis
+                ! set up the OAO object with the eigendecomposition of its static part,
+                ! which the inverse does not refresh, and the density QN object in the
+                ! OAO basis
                 allocate(oao)
                 call setup_settings(oao%settings, context)
                 oao%n_ao = n_ao
@@ -3121,21 +3140,13 @@ contains
                 oao%n_param = n_particle * n_ao * (n_ao - 1) / 2
                 oao%dm_oao = dm_oao
                 oao%fock_static = fock_static
-                oao%hess_eigen_stale = .true.
+                allocate(oao%hess_eigvecs(n_ao, n_ao, n_particle), &
+                         oao%hess_eigvals(n_ao, n_particle))
+                call ref_diagonalize_static_part(fock_static, oao%hess_eigvecs, &
+                                                 oao%hess_eigvals)
+                oao%hess_eigen_stale = .false.
                 allocate(density_qn, source=density_qn_oao_type(oao))
                 call setup_settings(density_qn%settings, context)
-
-                ! cache a wrong eigendecomposition and wrong directions rotated into
-                ! its eigenbasis, which have to be refreshed since the static part is
-                ! marked as changed
-                allocate(oao%hess_eigvecs(n_ao, n_ao, n_particle), &
-                         oao%hess_eigvals(n_ao, n_particle), &
-                         density_qn%rotated_expansion_dirs(oao%n_param, n_dirs), &
-                         density_qn%rotated_projection_dirs(oao%n_param, n_dirs))
-                oao%hess_eigvecs = 0.0_rp
-                oao%hess_eigvals = 1.0_rp
-                density_qn%rotated_expansion_dirs = 0.0_rp
-                density_qn%rotated_projection_dirs = 0.0_rp
             end if
             n_param = density_qn%orbitals%n_param
 
@@ -3166,50 +3177,51 @@ contains
                         n_param, n_particle, n_ao, dm_oao)
                 end if
             end do
-            density_qn%expansion_dirs = dirs(:, :n_dirs)
-            density_qn%projection_dirs = dirs(:, n_dirs + 1:2 * n_dirs)
+
+            ! expansion and projection directions rotated into the eigenbasis of the
+            ! static part, in which the density QN object holds them
+            allocate(eig_dirs(n_param, 2 * n_dirs))
+            do i = 1, 2 * n_dirs
+                if (mo_basis) then
+                    eig_dirs(:, i) = ref_rotate_eigenbasis_mo( &
+                        dirs(:, i), mo%mo_channels, n_mo, .true.)
+                else
+                    eig_dirs(:, i) = ref_rotate_eigenbasis_oao( &
+                        dirs(:, i), oao%hess_eigvecs, n_particle, n_ao, .true.)
+                end if
+            end do
+            density_qn%expansion_dirs = eig_dirs(:, :n_dirs)
+            density_qn%projection_dirs = eig_dirs(:, n_dirs + 1:)
 
             ! random, and hence non-symmetric, coupling matrix, so that a transposed
             ! coupling matrix would not go unnoticed
             call random_number(coupling)
             density_qn%coupling_matrix = low_rank_scale * (coupling - 0.5_rp)
 
-            ! check inverse against the dense approximate Hessian
-            hess = static_hess + matmul(density_qn%expansion_dirs, matmul( &
-                density_qn%coupling_matrix, transpose(density_qn%projection_dirs)))
+            ! check inverse against the dense approximate Hessian, whose low-rank part
+            ! acts with the directions rotated out of the eigenbasis
+            hess = static_hess + matmul(dirs(:, :n_dirs), matmul( &
+                density_qn%coupling_matrix, transpose(dirs(:, n_dirs + 1:2 * n_dirs))))
             call check_inv_hess_x_density_qn(hess, dirs(:, 2 * n_dirs + 1), mu, &
                                              case_name, passed)
-            if (.not. (allocated(density_qn%rotated_expansion_dirs) .and. &
-                       allocated(density_qn%rotated_projection_dirs))) then
-                write(stderr, *) "test_inv_hess_x_density_qn failed: Directions "// &
-                    "rotated into the eigenbasis not kept for the "//case_name//" case."
-                passed = .false.
-            end if
 
             ! check the inverse for projection directions which are the expansion
             ! directions, as for every QN method but standard ARH, and are therefore
-            ! not held apart, whose expansion directions alone have to be rotated anew
-            deallocate(density_qn%projection_dirs, density_qn%rotated_expansion_dirs, &
-                       density_qn%rotated_projection_dirs)
-            hess = static_hess + matmul(density_qn%expansion_dirs, matmul( &
-                density_qn%coupling_matrix, transpose(density_qn%expansion_dirs)))
+            ! not held apart
+            deallocate(density_qn%projection_dirs)
+            hess = static_hess + matmul(dirs(:, :n_dirs), matmul( &
+                density_qn%coupling_matrix, transpose(dirs(:, :n_dirs))))
             call check_inv_hess_x_density_qn(hess, dirs(:, 2 * n_dirs + 1), mu, &
                                              "equal-directions "//case_name, passed)
-            if (.not. allocated(density_qn%rotated_expansion_dirs) .or. &
-                allocated(density_qn%rotated_projection_dirs)) then
-                write(stderr, *) "test_inv_hess_x_density_qn failed: Expansion "// &
-                    "directions alone not rotated into the eigenbasis and kept for "// &
-                    "equal directions for the "//case_name//" case."
-                passed = .false.
-            end if
 
             ! switch the orbital basis to the diagonal approximation of the static
-            ! part, a random Hessian diagonal bounded away from zero, and determine if
-            ! the directions are used without rotating them, with projection directions
-            ! held apart and without, and if the OAO basis projects the result onto the
-            ! occupied-virtual and virtual-occupied subspace
+            ! part, a random Hessian diagonal bounded away from zero, whose eigenbasis
+            ! is the parameter basis, and determine if the directions are used without
+            ! rotating them, with projection directions held apart and without, and if
+            ! the OAO basis projects the result onto the occupied-virtual and
+            ! virtual-occupied subspace
             density_qn%orbitals%settings%static_hess_eigen = "diagonal"
-            deallocate(density_qn%rotated_expansion_dirs)
+            density_qn%expansion_dirs = dirs(:, :n_dirs)
             call random_number(e_i)
             density_qn%orbitals%h_diag = 1.0_rp + e_i
             do i_variant = 1, 2
@@ -3234,12 +3246,6 @@ contains
                     call check_inv_hess_x_density_qn(hess, dirs(:, 2 * n_dirs + 1), &
                                                      mu, variant//case_name, passed, &
                                                      dm_oao)
-                end if
-                if (allocated(density_qn%rotated_expansion_dirs) .or. &
-                    allocated(density_qn%rotated_projection_dirs)) then
-                    write(stderr, *) "test_inv_hess_x_density_qn failed: "// &
-                        "Directions rotated for the "//variant//case_name//" case."
-                    passed = .false.
                 end if
             end do
             density_qn%orbitals%settings%static_hess_eigen = "exact"
@@ -3579,11 +3585,13 @@ contains
         test_construct_density_qn_oao = .true.
 
         ! set up an OAO object whose basis-specific quantities are allocated except for
-        ! the static part
+        ! the static part itself, including the eigenvectors of the static part, which
+        ! the factory allocates for the exact eigendecomposition
         allocate(oao)
         oao%n_ao = n_ao
         oao%n_param = n_param
-        allocate(oao%s_inv_sqrt(n_ao, n_ao), oao%dm_oao(n_ao, n_ao, n_particle))
+        allocate(oao%s_inv_sqrt(n_ao, n_ao), oao%dm_oao(n_ao, n_ao, n_particle), &
+                 oao%hess_eigvecs(n_ao, n_ao, n_particle))
 
         ! call routine and determine if the allocated quantities are associated and the
         ! others are not
@@ -3601,6 +3609,11 @@ contains
         if (.not. associated(density_qn%dm_oao, oao%dm_oao)) then
             write(stderr, *) "test_construct_density_qn_oao failed: Density matrix "// &
                 "in the OAO basis not associated."
+            test_construct_density_qn_oao = .false.
+        end if
+        if (.not. associated(density_qn%hess_eigvecs, oao%hess_eigvecs)) then
+            write(stderr, *) "test_construct_density_qn_oao failed: Eigenvectors "// &
+                "of the static part not associated."
             test_construct_density_qn_oao = .false.
         end if
         if (associated(density_qn%fock_static)) then
@@ -4113,7 +4126,8 @@ contains
         !
         ! this function tests the subroutine which returns the partition of the current
         ! point into occupied and virtual space, the current MOs in the history basis,
-        ! for the MO basis
+        ! the occupied and the virtual MOs rotated by the eigenvectors of their Fock
+        ! matrix blocks, which it refreshes, for the MO basis
         !
         use otr_density_qn, only: density_qn_mo_type, history_span_thresh
         use otr_mo, only: mo_type
@@ -4122,30 +4136,34 @@ contains
         use opentrustregion_unit_tests, only: test_context_type, setup_settings, &
                                               setup_error_logging, identity_matrix
         use otr_common_unit_tests, only: generate_random_orthogonal_matrix
-        use otr_mo_unit_tests, only: generate_random_ao_overlap, setup_mo_object
+        use otr_mo_unit_tests, only: generate_random_ao_overlap, setup_mo_object, &
+                                     setup_random_mo_channels
 
         type(test_context_type), target :: context
         type(mo_type), allocatable, target :: mo
         type(density_qn_mo_type) :: density_qn
         real(rp), target :: mo_coeff(n_ao, n_mo, n_particle_ref), ao_overlap(n_ao, n_ao)
-        real(rp) :: history_coeff(n_ao, n_mo), outside(n_ao), tilted(n_ao), weight
+        real(rp) :: history_coeff(n_ao, n_mo), expected_mos(n_ao, n_mo), &
+                    outside(n_ao), tilted(n_ao), weight
         real(rp), allocatable :: partition(:, :, :)
-        integer(ip) :: n_particle, k, error
+        integer(ip) :: n_particle, n_occ_k, k, i_mode, error
+        character(len=:), allocatable :: mode
 
         ! assume tests pass
         test_ov_partition_density_qn_mo = .true.
 
         do n_particle = 1, n_particle_ref
             ! set up the MO object with random orthonormal MO coefficients spanning the
-            ! same space for every channel, construct the density QN object, whose
-            ! history basis the MOs of the first channel are, and rotate the MOs among
-            ! each other as the orbital updates do
+            ! same space for every channel and random Fock matrix blocks, construct the
+            ! density QN object, whose history basis the MOs of the first channel are,
+            ! and rotate the MOs among each other as the orbital updates do
             ao_overlap = generate_random_ao_overlap(n_ao)
             mo_coeff(:, :, :n_particle) = &
                 generate_random_shared_mo_coeff(ao_overlap, n_mo, n_particle)
             history_coeff = mo_coeff(:, :, 1)
             call setup_mo_object(mo, mo_coeff(:, :, :n_particle), ao_overlap, &
                                  n_occ(:n_particle))
+            call setup_random_mo_channels(mo, n_occ(:n_particle), n_mo)
             density_qn = density_qn_mo_type(mo)
             call setup_settings(density_qn%settings, context)
             do k = 1, n_particle
@@ -4153,30 +4171,64 @@ contains
                                            generate_random_orthogonal_matrix(n_mo))
             end do
 
-            ! call routine and determine if the partition expands the current MOs in
-            ! the history basis orthonormally
-            call density_qn%ov_partition(partition, error)
-            if (error /= 0) then
-                write(stderr, *) "test_ov_partition_density_qn_mo failed: Produced "// &
-                    "error."
-                test_ov_partition_density_qn_mo = .false.
-            else if (any(shape(partition) /= [n_mo, n_mo, n_particle])) then
-                write(stderr, *) "test_ov_partition_density_qn_mo failed: "// &
-                    "Incorrect dimensions."
-                test_ov_partition_density_qn_mo = .false.
-            else
+            ! call routine for the exact eigendecomposition, marked as changed so that
+            ! it has to be refreshed, and for the diagonal approximation of the static
+            ! part, whose eigenbasis is the MO basis, and determine if the partition
+            ! expands the current MOs in the history basis orthonormally, the occupied
+            ! and the virtual MOs rotated by the eigenvectors of their Fock matrix
+            ! blocks cached after the call for the exact eigendecomposition
+            do i_mode = 1, 2
+                if (i_mode == 1) then
+                    mode = "exact eigendecomposition"
+                    mo%hess_eigen_stale = .true.
+                else
+                    mode = "diagonal approximation"
+                    mo%settings%static_hess_eigen = "diagonal"
+                end if
+                call density_qn%ov_partition(partition, error)
+                if (error /= 0) then
+                    write(stderr, *) "test_ov_partition_density_qn_mo failed: "// &
+                        "Produced error for the "//mode//"."
+                    test_ov_partition_density_qn_mo = .false.
+                    cycle
+                end if
+                if (i_mode == 1 .and. mo%hess_eigen_stale) then
+                    write(stderr, *) "test_ov_partition_density_qn_mo failed: "// &
+                        "Eigendecomposition not refreshed."
+                    test_ov_partition_density_qn_mo = .false.
+                end if
+                if (any(shape(partition) /= [n_mo, n_mo, n_particle])) then
+                    write(stderr, *) "test_ov_partition_density_qn_mo failed: "// &
+                        "Incorrect dimensions for the "//mode//"."
+                    test_ov_partition_density_qn_mo = .false.
+                    cycle
+                end if
                 do k = 1, n_particle
-                    if (.not. is_at_most(norm2( &
-                        matmul(history_coeff, partition(:, :, k)) - &
-                        mo_coeff(:, :, k)), tol) .or. .not. is_at_most(norm2(matmul( &
-                            transpose(partition(:, :, k)), partition(:, :, k)) - &
-                            identity_matrix(n_mo)), tol)) then
+                    expected_mos = mo_coeff(:, :, k)
+                    if (i_mode == 1) then
+                        n_occ_k = n_occ(k)
+                        expected_mos(:, :n_occ_k) = matmul( &
+                            mo_coeff(:, :n_occ_k, k), mo%mo_channels(k)%occ_eigvecs)
+                        expected_mos(:, n_occ_k + 1:) = matmul( &
+                            mo_coeff(:, n_occ_k + 1:, k), &
+                            mo%mo_channels(k)%virt_eigvecs)
+                    end if
+                    if (.not. is_at_most(norm2(matmul( &
+                        history_coeff, partition(:, :, k)) - expected_mos), tol)) then
                         write(stderr, *) "test_ov_partition_density_qn_mo failed: "// &
-                            "Partition does not expand the current MOs orthonormally."
+                            "Partition does not expand the current MOs for the "// &
+                            mode//"."
+                        test_ov_partition_density_qn_mo = .false.
+                    end if
+                    if (.not. is_at_most(norm2( &
+                        matmul(transpose(partition(:, :, k)), partition(:, :, k)) - &
+                        identity_matrix(n_mo)), tol)) then
+                        write(stderr, *) "test_ov_partition_density_qn_mo failed: "// &
+                            "Partition not orthonormal for the "//mode//"."
                         test_ov_partition_density_qn_mo = .false.
                     end if
                 end do
-            end if
+            end do
 
             ! tilt the first MO of the last channel towards a direction outside the
             ! history basis, so that it keeps all but half and all but twice the
@@ -4221,48 +4273,88 @@ contains
     logical(c_bool) function test_ov_partition_density_qn_oao() bind(C)
         !
         ! this function tests the subroutine which returns the partition of the current
-        ! point into occupied and virtual space, the density matrix, for the OAO basis
+        ! point into occupied and virtual space, the density matrix, multiplied by the
+        ! eigenvectors of the static part, which it refreshes, for the OAO basis
         !
         use otr_density_qn, only: density_qn_oao_type
         use otr_oao, only: oao_type
         use otr_oao_test_reference, only: n_param
         use otr_common_test_reference, only: n_ao, n_occ, n_particle
+        use opentrustregion_unit_tests, only: generate_random_symm_matrix
         use otr_common_unit_tests, only: generate_random_density_matrix
 
         type(oao_type), allocatable, target :: oao
         type(density_qn_oao_type) :: density_qn
-        real(rp), allocatable :: partition(:, :, :)
-        integer(ip) :: k, error
+        real(rp), allocatable :: partition(:, :, :), expected(:, :, :)
+        integer(ip) :: k, i_mode, error
+        character(len=:), allocatable :: mode
 
         ! assume tests pass
         test_ov_partition_density_qn_oao = .true.
 
         ! set up the OAO object with random density matrices of the differently
-        ! occupied channels
+        ! occupied channels and a random static part, whose eigendecomposition is
+        ! marked as changed, and the density QN object
         allocate(oao)
         oao%n_ao = n_ao
         oao%n_particle = n_particle
         oao%n_param = n_param
-        allocate(oao%dm_oao(n_ao, n_ao, n_particle))
+        allocate(oao%dm_oao(n_ao, n_ao, n_particle), &
+                 oao%fock_static(n_ao, n_ao, n_particle), &
+                 oao%hess_eigvecs(n_ao, n_ao, n_particle), &
+                 oao%hess_eigvals(n_ao, n_particle), expected(n_ao, n_ao, n_particle))
         do k = 1, n_particle
             oao%dm_oao(:, :, k) = generate_random_density_matrix(n_ao, n_occ(k))
+            oao%fock_static(:, :, k) = generate_random_symm_matrix(n_ao)
         end do
+        oao%hess_eigvecs = 0.0_rp
+        oao%hess_eigen_stale = .true.
         density_qn = density_qn_oao_type(oao)
 
-        ! call routine and determine if the partition is the density matrix
-        call density_qn%ov_partition(partition, error)
-        if (error /= 0) then
-            write(stderr, *) "test_ov_partition_density_qn_oao failed: Produced error."
-            test_ov_partition_density_qn_oao = .false.
-        else if (any(shape(partition) /= [n_ao, n_ao, n_particle])) then
-            write(stderr, *) "test_ov_partition_density_qn_oao failed: Incorrect "// &
-                "dimensions."
-            test_ov_partition_density_qn_oao = .false.
-        else if (.not. all(is_close(partition, oao%dm_oao, 0.0_rp))) then
-            write(stderr, *) "test_ov_partition_density_qn_oao failed: Partition "// &
-                "is not the density matrix."
-            test_ov_partition_density_qn_oao = .false.
-        end if
+        ! call routine for the exact eigendecomposition, which has to be refreshed, and
+        ! determine if the partition is the density matrix multiplied by the
+        ! eigenvectors cached after the call, and for the diagonal approximation of the
+        ! static part, whose eigenbasis is the OAO basis, and determine if it is the
+        ! density matrix itself
+        do i_mode = 1, 2
+            if (i_mode == 1) then
+                mode = "exact eigendecomposition"
+            else
+                mode = "diagonal approximation"
+                oao%settings%static_hess_eigen = "diagonal"
+            end if
+            call density_qn%ov_partition(partition, error)
+            if (error /= 0) then
+                write(stderr, *) "test_ov_partition_density_qn_oao failed: "// &
+                    "Produced error for the "//mode//"."
+                test_ov_partition_density_qn_oao = .false.
+                cycle
+            end if
+            if (i_mode == 1 .and. oao%hess_eigen_stale) then
+                write(stderr, *) "test_ov_partition_density_qn_oao failed: "// &
+                    "Eigendecomposition not refreshed."
+                test_ov_partition_density_qn_oao = .false.
+            end if
+            if (any(shape(partition) /= [n_ao, n_ao, n_particle])) then
+                write(stderr, *) "test_ov_partition_density_qn_oao failed: "// &
+                    "Incorrect dimensions for the "//mode//"."
+                test_ov_partition_density_qn_oao = .false.
+                cycle
+            end if
+            do k = 1, n_particle
+                if (i_mode == 1) then
+                    expected(:, :, k) = matmul(oao%dm_oao(:, :, k), &
+                                               oao%hess_eigvecs(:, :, k))
+                else
+                    expected(:, :, k) = oao%dm_oao(:, :, k)
+                end if
+            end do
+            if (.not. is_at_most(norm2(partition - expected), tol)) then
+                write(stderr, *) "test_ov_partition_density_qn_oao failed: "// &
+                    "Incorrect partition for the "//mode//"."
+                test_ov_partition_density_qn_oao = .false.
+            end if
+        end do
 
         ! deallocate OAO object
         deallocate(oao)
@@ -4358,65 +4450,90 @@ contains
         !
         ! this function tests the subroutine which expresses history columns as packed
         ! columns, the packed projections of the difference matrices onto the
-        ! occupied-virtual and virtual-occupied subspace of the density matrix, for the
-        ! OAO basis
+        ! occupied-virtual and virtual-occupied subspace of the density matrix, rotated
+        ! into the eigenbasis of the static part, for the OAO basis
         !
         use otr_density_qn, only: density_qn_oao_type
         use otr_oao, only: oao_type
         use otr_oao_test_reference, only: n_param
         use otr_common_test_reference, only: n_ao, n_particle, n_occ
         use opentrustregion_unit_tests, only: generate_random_symm_matrix
-        use otr_common_unit_tests, only: generate_random_density_matrix
-        use otr_oao_unit_tests, only: ref_project_ov, ref_pack_add_transpose
+        use otr_common_unit_tests, only: generate_random_density_matrix, &
+                                         generate_random_orthogonal_matrix
+        use otr_oao_unit_tests, only: ref_project_ov, ref_pack_add_transpose, &
+                                      ref_rotate_eigenbasis_oao
 
         integer(ip), parameter :: n_list = 2
 
         type(oao_type), allocatable, target :: oao
         type(density_qn_oao_type) :: density_qn
-        real(rp) :: dm_oao(n_ao, n_ao, n_particle), &
+        real(rp) :: dm_oao(n_ao, n_ao, n_particle), partition(n_ao, n_ao, n_particle), &
                     diff(n_ao, n_ao, n_particle, n_list), expected(n_param, n_list), &
                     cols(n_particle * n_ao * (n_ao + 1) / 2, n_list)
         real(rp), allocatable :: packed(:, :)
-        integer(ip) :: j, k
+        integer(ip) :: i_mode, j, k
+        character(len=:), allocatable :: mode
 
         ! assume tests pass
         test_pack_differences_density_qn_oao = .true.
 
-        ! set up the OAO and density QN objects, random density matrices, the
-        ! partition, and random difference matrices, whose projections are
-        ! independently packed
+        ! set up the OAO object with random eigenvectors of the static part, the
+        ! density QN object, random density matrices and random difference matrices
+        allocate(oao)
+        oao%n_ao = n_ao
+        oao%n_particle = n_particle
+        oao%n_param = n_param
+        allocate(oao%hess_eigvecs(n_ao, n_ao, n_particle))
         do j = 1, n_particle
+            oao%hess_eigvecs(:, :, j) = generate_random_orthogonal_matrix(n_ao)
             dm_oao(:, :, j) = generate_random_density_matrix(n_ao, n_occ(j))
             do k = 1, n_list
                 diff(:, :, j, k) = generate_random_symm_matrix(n_ao)
             end do
         end do
-        do k = 1, n_list
-            expected(:, k) = ref_pack_add_transpose( &
-                ref_project_ov(diff(:, :, :, k), dm_oao), 1.0_rp, -1.0_rp, n_param)
-        end do
-        allocate(oao)
-        oao%n_ao = n_ao
-        oao%n_particle = n_particle
-        oao%n_param = n_param
         density_qn = density_qn_oao_type(oao)
-
-        ! call routine for the flattened difference matrices and determine if the
-        ! packed columns are correct
         do k = 1, n_list
             cols(:, k) = reshape(ref_upper_to_triangle(diff(:, :, :, k)), &
                                  [size(cols, 1)])
         end do
-        call density_qn%pack_differences(cols, dm_oao, packed)
-        if (any(shape(packed) /= [n_param, n_list])) then
-            write(stderr, *) "test_pack_differences_density_qn_oao failed: "// &
-                "Incorrect dimensions."
-            test_pack_differences_density_qn_oao = .false.
-        else if (.not. is_at_most(norm2(packed - expected), tol)) then
-            write(stderr, *) "test_pack_differences_density_qn_oao failed: "// &
-                "Incorrect packed columns."
-            test_pack_differences_density_qn_oao = .false.
-        end if
+
+        ! call routine for the flattened difference matrices with the partition of the
+        ! exact eigendecomposition, the density matrix multiplied by the eigenvectors,
+        ! and of the diagonal approximation of the static part, the density matrix
+        ! itself, and determine if the packed columns are the independently packed
+        ! projections, rotated into the eigenbasis for the exact eigendecomposition
+        do i_mode = 1, 2
+            if (i_mode == 1) then
+                mode = "exact eigendecomposition"
+            else
+                mode = "diagonal approximation"
+                oao%settings%static_hess_eigen = "diagonal"
+            end if
+            do j = 1, n_particle
+                if (i_mode == 1) then
+                    partition(:, :, j) = matmul(dm_oao(:, :, j), &
+                                                oao%hess_eigvecs(:, :, j))
+                else
+                    partition(:, :, j) = dm_oao(:, :, j)
+                end if
+            end do
+            do k = 1, n_list
+                expected(:, k) = ref_pack_add_transpose( &
+                    ref_project_ov(diff(:, :, :, k), dm_oao), 1.0_rp, -1.0_rp, n_param)
+                if (i_mode == 1) expected(:, k) = ref_rotate_eigenbasis_oao( &
+                    expected(:, k), oao%hess_eigvecs, n_particle, n_ao, .true.)
+            end do
+            call density_qn%pack_differences(cols, partition, packed)
+            if (any(shape(packed) /= [n_param, n_list])) then
+                write(stderr, *) "test_pack_differences_density_qn_oao failed: "// &
+                    "Incorrect dimensions for the "//mode//"."
+                test_pack_differences_density_qn_oao = .false.
+            else if (.not. is_at_most(norm2(packed - expected), tol)) then
+                write(stderr, *) "test_pack_differences_density_qn_oao failed: "// &
+                    "Incorrect packed columns for the "//mode//"."
+                test_pack_differences_density_qn_oao = .false.
+            end if
+        end do
 
         ! deallocate OAO object
         deallocate(oao)
@@ -4786,9 +4903,8 @@ contains
 
     logical(c_bool) function test_discard_low_rank_hess_factors() bind(C)
         !
-        ! this function tests the subroutine which discards the low-rank part of the
-        ! approximate Hessian, its factors together with their directions rotated into
-        ! the eigenbasis of the static part
+        ! this function tests the subroutine which discards the factors of the low-rank
+        ! part of the approximate Hessian
         !
         use otr_density_qn, only: density_qn_type, density_qn_oao_type
         use otr_oao, only: oao_type
@@ -4811,19 +4927,15 @@ contains
         allocate(density_qn, source=density_qn_oao_type(oao))
 
         ! call routine for factors with and without projection directions held apart
-        ! and determine if every factor and rotated direction is discarded
+        ! and determine if every factor is discarded
         do i_case = 1, size(case_names)
             allocate(density_qn%expansion_dirs(n_param, n_dirs), &
-                     density_qn%coupling_matrix(n_dirs, n_dirs), &
-                     density_qn%rotated_expansion_dirs(n_param, n_dirs))
-            if (i_case == 1) allocate(density_qn%projection_dirs( &
-                n_param, n_dirs), density_qn%rotated_projection_dirs(n_param, n_dirs))
+                     density_qn%coupling_matrix(n_dirs, n_dirs))
+            if (i_case == 1) allocate(density_qn%projection_dirs(n_param, n_dirs))
             call density_qn%discard_low_rank_hess_factors()
             if (allocated(density_qn%expansion_dirs) .or. &
                 allocated(density_qn%projection_dirs) .or. &
-                allocated(density_qn%coupling_matrix) .or. &
-                allocated(density_qn%rotated_expansion_dirs) .or. &
-                allocated(density_qn%rotated_projection_dirs)) then
+                allocated(density_qn%coupling_matrix)) then
                 write(stderr, *) "test_discard_low_rank_hess_factors failed: "// &
                     "Factors not discarded "//trim(case_names(i_case))//"."
                 test_discard_low_rank_hess_factors = .false.

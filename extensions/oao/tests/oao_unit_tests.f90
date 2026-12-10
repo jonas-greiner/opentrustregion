@@ -652,7 +652,7 @@ contains
         type(test_context_type), target :: context
         type(extension_level_type), pointer :: level, other_level
         integer(ip) :: n_particle, n_param, i, i_case, error
-        logical :: owned, stored
+        logical :: owned, eigen_correct, stored
         character(len=45), parameter :: case_names(4) = &
             [character(len=45) :: "for the closed-shell case", "for the open-shell "// &
              "case", "without settings", "without a density matrix evaluating function"]
@@ -756,7 +756,8 @@ contains
                 ! caller and the numbers of AOs and particle channels of the case,
                 ! whose dimensions the remaining checks compare arrays of, with the
                 ! square roots of the overlap matrix, the density matrix transformed to
-                ! the OAO basis, the static part, the gradient and Hessian diagonal,
+                ! the OAO basis, the static part, its eigenvectors and eigenvalues only
+                ! for its exact eigendecomposition, the gradient and Hessian diagonal,
                 ! the roles it performs itself, nothing evaluated yet and the expected
                 ! settings stored
                 n_param = n_particle * n_ao * (n_ao - 1) / 2
@@ -792,6 +793,23 @@ contains
                             "Virtual-virtual minus occupied-occupied part of the "// &
                             "Fock matrix not allocated for every particle channel "// &
                             trim(case_names(i_case))//"."
+                        test_oao_factory_common = .false.
+                    end if
+                    if (i_case == 2) then
+                        eigen_correct = allocated(oao%hess_eigvecs) .and. &
+                                        allocated(oao%hess_eigvals)
+                        if (eigen_correct) eigen_correct = &
+                            all(shape(oao%hess_eigvecs) == &
+                                [n_ao, n_ao, n_particle]) .and. &
+                            all(shape(oao%hess_eigvals) == [n_ao, n_particle])
+                    else
+                        eigen_correct = .not. (allocated(oao%hess_eigvecs) .or. &
+                                               allocated(oao%hess_eigvals))
+                    end if
+                    if (.not. eigen_correct) then
+                        write(stderr, *) "test_oao_factory_common failed: "// &
+                            "Eigendecomposition of the static part allocated "// &
+                            "wrongly "//trim(case_names(i_case))//"."
                         test_oao_factory_common = .false.
                     end if
                     if (.not. all([oao%provides%update_orbs, oao%provides%obj_func, &
@@ -2189,8 +2207,9 @@ contains
     logical(c_bool) function test_refresh_hess_eigen_oao() bind(C)
         !
         ! this function tests the subroutine that diagonalizes the static part of the
-        ! Hessian and caches the result if the static part has changed, which the
-        ! diagonal approximation of the static part never needs
+        ! Hessian if it has changed and caches the eigenvectors and eigenvalues in the
+        ! arrays the factory allocates for them, which the diagonal approximation of
+        ! the static part never needs
         !
         use otr_oao, only: oao_type
         use opentrustregion_unit_tests, only: test_context_type, setup_settings, &
@@ -2216,10 +2235,13 @@ contains
             fock_static(:, :, j) = generate_random_symm_matrix(n_ao)
         end do
 
-        ! set up the OAO object with a stale eigendecomposition
+        ! set up the OAO object with a stale eigendecomposition and the arrays the
+        ! factory allocates for it
         oao%n_ao = n_ao
         oao%n_particle = n_particle
         oao%fock_static = fock_static
+        allocate(oao%hess_eigvecs(n_ao, n_ao, n_particle), &
+                 oao%hess_eigvals(n_ao, n_particle))
         oao%hess_eigen_stale = .true.
 
         ! independently diagonalize the static part

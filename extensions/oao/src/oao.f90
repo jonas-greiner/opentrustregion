@@ -226,9 +226,14 @@ contains
 
             ! allocate the virtual-virtual minus the occupied-occupied part of the Fock
             ! matrix, from which the static part of the Hessian is built, the gradient
-            ! and the Hessian diagonal
+            ! and the Hessian diagonal, and, for the exact eigendecomposition of the
+            ! static part, its eigenvectors and eigenvalues, so that objects built on
+            ! the OAO object can point to them
             allocate(object%fock_static(n_ao, n_ao, n_particle), &
                      object%grad(object%n_param), object%h_diag(object%n_param))
+            if (object%settings%static_hess_eigen == "exact") &
+                allocate(object%hess_eigvecs(n_ao, n_ao, n_particle), &
+                         object%hess_eigvals(n_ao, n_particle))
         end select
 
         ! wire the solver settings with the object, which reads the record of the state
@@ -658,14 +663,15 @@ contains
     subroutine refresh_hess_eigen_oao(self, error)
         !
         ! this subroutine diagonalizes the static part of the Hessian for each particle
-        ! channel and caches the result if the static part has changed since it was
-        ! last diagonalized; this operator is symmetric and, since the
-        ! occupied-occupied/virtual-virtual blocks of the Fock matrix are sandwiched
-        ! between the (idempotent) density matrix and its complement, its eigenspaces
-        ! coincide with the occupied and virtual subspaces even though
-        ! occupied-occupied and virtual-virtual parts of the Fock matrix are not
-        ! individually diagonal in the OAO basis; the diagonal approximation of the
-        ! static part needs no eigendecomposition, since its eigenbasis is the OAO basis
+        ! channel if it has changed since it was last diagonalized and caches the
+        ! eigenvectors and eigenvalues in the arrays the factory allocates for them;
+        ! this operator is symmetric and, since the occupied-occupied/virtual-virtual
+        ! blocks of the Fock matrix are sandwiched between the (idempotent) density
+        ! matrix and its complement, its eigenspaces coincide with the occupied and
+        ! virtual subspaces even though occupied-occupied and virtual-virtual parts of
+        ! the Fock matrix are not individually diagonal in the OAO basis; the diagonal
+        ! approximation of the static part needs no eigendecomposition, since its
+        ! eigenbasis is the OAO basis
         !
         use opentrustregion_core, only: verbosity_error
 
@@ -690,10 +696,6 @@ contains
         ! number of AOs and particles
         n_ao = self%n_ao
         n_particle = self%n_particle
-
-        ! allocate cache arrays if necessary
-        if (.not. allocated(self%hess_eigvecs)) allocate(self%hess_eigvecs( &
-            n_ao, n_ao, n_particle), self%hess_eigvals(n_ao, n_particle))
 
         allocate(a(n_ao, n_ao))
         do i = 1, n_particle
