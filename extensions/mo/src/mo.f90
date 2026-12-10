@@ -404,8 +404,8 @@ contains
         end if
 
         ! convert the option of the eigendecomposition of the static part of the
-        ! Hessian to lowercase and check it
-        call check_static_hess_eigen(settings, error)
+        ! Hessian to lowercase and check it, by default the exact eigendecomposition
+        call check_static_hess_eigen(settings, "exact", error)
 
     end subroutine mo_sanity_check
 

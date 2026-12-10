@@ -483,9 +483,9 @@ the origin parameters).
   derive same-irrep pairs from the irreps, never from `param_mask`.
 - `static_hess_eigen` selects the exact eigendecomposition of the static Hessian part or
   its diagonal approximation, whose eigenbasis is the parameter basis (no decomposition,
-  rotations return their vector, eigenvalues are the Hessian diagonal). Code using the
-  eigenbasis goes through the orbital basis's `refresh_hess_eigen` and rotation methods,
-  so that it works in both modes.
+  eigenvalues are the Hessian diagonal). Code using the eigenbasis goes through the
+  orbital basis's `refresh_hess_eigen` and rotation methods, so that it works in both
+  modes.
 - The density QN history lives in a fixed orthonormal history basis (OAO: the OAO basis;
   MO: the MOs the object was constructed with) as √2-scaled upper triangles, newest first,
   and is transformed once on entry. What it holds is recorded explicitly: the `step` of a

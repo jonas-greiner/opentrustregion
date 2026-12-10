@@ -923,8 +923,8 @@ solver(update_orbs_oao, obj_func_oao, n_param, settings, state)
 The OAO factory can be fine-tuned using the following settings:
 
 - **`static_hess_eigen`** (string): Specifies the eigendecomposition of the static part of the Hessian, the part without the response of the potential to the orbitals, on which the preconditioners and extra trial vectors, also those of a density QN object built on the OAO object, are built. Options include:
-  - `"exact"` (default): its exact eigendecomposition, which has a cubic cost whenever the orbitals have moved,
-  - `"diagonal"`: that of its diagonal approximation, the parameter basis with the Hessian diagonal `update_orbs` returns as eigenvalues, which costs nothing, at the price of a weaker preconditioner where the static part is far from diagonal.
+  - `"exact"`: its exact eigendecomposition, which has a cubic cost whenever the orbitals have moved and, being dense, cannot exploit the sparsity of the density matrix the OAO basis is meant for,
+  - `"diagonal"` (default): that of its diagonal approximation, the parameter basis with the Hessian diagonal `update_orbs` returns as eigenvalues, which needs no eigendecomposition, at the price of a weaker preconditioner, since the static part is far from diagonal in the OAO basis.
 - **`verbose`** (integer): Controls the verbosity of output of the OAO routines.
 - **`logger`** (subroutine): Accepts a log message of the OAO routines. Logging is otherwise routed to stdout, and error messages to stderr. Receives the host context as its last argument.
 - **`context`** (unlimited polymorphic pointer in Fortran, `void *` in C, absent in Python): Opaque host data, handed back unchanged as the last argument of `evaluate_dm`, of the `get_response` it returns and of the logging function, as the `context` of the solver settings is to the callback functions of the `solver`. The object keeps it until the extension is released, so it has to stay valid that long. A Python host carries its data in closures instead.

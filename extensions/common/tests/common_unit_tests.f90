@@ -3442,39 +3442,61 @@ contains
         !
         ! this function tests the subroutine which converts the option of the
         ! eigendecomposition of the static part of the Hessian of the settings of an
-        ! orbital basis to lowercase and returns an error with a message if it is
-        ! unknown
+        ! orbital basis to lowercase, replaces the sentinel by the default of the
+        ! orbital basis and returns an error with a message if the option is unknown
         !
         use otr_common, only: orbital_basis_settings_type, check_static_hess_eigen
         use opentrustregion_unit_tests, only: test_context_type, setup_error_logging
 
+        character(len=8), parameter :: defaults(2) = &
+            [character(len=8) :: "exact", "diagonal"]
+
         type(orbital_basis_settings_type) :: settings
         type(test_context_type), target :: log_context
-        integer(ip) :: error
+        integer(ip) :: error, i_default
 
         ! assume tests pass
         test_check_static_hess_eigen = .true.
 
         ! check a known option in uppercase, which has to be accepted without an error
-        ! message and converted to lowercase
+        ! message, converted to lowercase and kept instead of the default of the
+        ! orbital basis
         call setup_error_logging(settings, log_context)
         settings%static_hess_eigen = "DIAGONAL"
-        call check_static_hess_eigen(settings, error)
+        call check_static_hess_eigen(settings, "exact", error)
         if (error /= 0 .or. log_context%log_message /= "") then
             write(stderr, *) "test_check_static_hess_eigen failed: Known option "// &
                 "refused."
             test_check_static_hess_eigen = .false.
         end if
         if (settings%static_hess_eigen /= "diagonal") then
-            write(stderr, *) "test_check_static_hess_eigen failed: Option not "// &
-                "converted to lowercase."
+            write(stderr, *) "test_check_static_hess_eigen failed: Option not kept "// &
+                "in lowercase."
             test_check_static_hess_eigen = .false.
         end if
+
+        ! check the sentinel, in uppercase and in lowercase, which has to be accepted
+        ! without an error message and replaced by the default of the orbital basis,
+        ! once for each option, so that a fixed replacement would not go unnoticed
+        do i_default = 1, size(defaults)
+            settings%static_hess_eigen = merge("NONE", "none", i_default == 1)
+            call check_static_hess_eigen(settings, defaults(i_default), error)
+            if (error /= 0 .or. log_context%log_message /= "") then
+                write(stderr, *) "test_check_static_hess_eigen failed: Sentinel "// &
+                    "refused for the "//trim(defaults(i_default))//" default."
+                test_check_static_hess_eigen = .false.
+            end if
+            if (settings%static_hess_eigen /= defaults(i_default)) then
+                write(stderr, *) "test_check_static_hess_eigen failed: Sentinel "// &
+                    "not replaced by the "//trim(defaults(i_default))//" default."
+                test_check_static_hess_eigen = .false.
+            end if
+        end do
 
         ! check an unknown option, which has to be refused with an error and an error
         ! message
         settings%static_hess_eigen = "unknown"
-        call check_static_hess_eigen(settings, error)
+        call check_static_hess_eigen(settings, "exact", error)
         if (error /= 1) then
             write(stderr, *) "test_check_static_hess_eigen failed: No error "// &
                 "returned for an unknown option."

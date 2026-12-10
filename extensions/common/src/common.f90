@@ -23,9 +23,11 @@ module otr_common
     ! preconditioners, the extra trial vectors and the inverse of the approximate
     ! Hessian of density QN are built, is either the exact one ("exact") or that of its
     ! diagonal approximation ("diagonal"), the parameter basis with the diagonal of the
-    ! Hessian as eigenvalues, which products with the density and Fock matrices give
+    ! Hessian as eigenvalues, which products with the density and Fock matrices give;
+    ! its default depends on the orbital basis, so that the sentinel "none" stands for
+    ! it until the sanity check of the factory resolves it
     type, extends(orbital_settings_type) :: orbital_basis_settings_type
-        character(len=kw_len) :: static_hess_eigen = "exact"
+        character(len=kw_len) :: static_hess_eigen = "none"
     end type
 
     ! options of the eigendecomposition of the static part of the Hessian
@@ -1312,15 +1314,17 @@ contains
 
     end subroutine check_evaluate_dm_orbital_basis
 
-    subroutine check_static_hess_eigen(settings, error)
+    subroutine check_static_hess_eigen(settings, basis_default, error)
         !
         ! this subroutine converts the option of the eigendecomposition of the static
-        ! part of the Hessian of the settings of an orbital basis to lowercase and
-        ! returns an error with a message if it is unknown
+        ! part of the Hessian of the settings of an orbital basis to lowercase,
+        ! replaces the sentinel "none" by the default of the orbital basis and returns
+        ! an error with a message if the option is unknown
         !
         use opentrustregion_core, only: verbosity_error, string_to_lowercase
 
         class(orbital_basis_settings_type), intent(inout) :: settings
+        character(len=*), intent(in) :: basis_default
         integer(ip), intent(out) :: error
 
         ! initialize error flag
@@ -1328,6 +1332,10 @@ contains
 
         ! convert string to lowercase
         settings%static_hess_eigen = string_to_lowercase(settings%static_hess_eigen)
+
+        ! resolve the default of the orbital basis
+        if (settings%static_hess_eigen == "none") &
+            settings%static_hess_eigen = basis_default
 
         ! check for character option
         if (.not. any(settings%static_hess_eigen == static_hess_eigens)) then

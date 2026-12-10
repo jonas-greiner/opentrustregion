@@ -301,14 +301,16 @@ contains
         !
         use otr_oao, only: oao_type
         use otr_oao_test_reference, only: n_param
-        use otr_common_test_reference, only: n_ao, n_particle
-        use otr_common_unit_tests, only: generate_random_orthogonal_matrix
+        use otr_common_test_reference, only: n_ao, n_occ, n_particle
+        use otr_common_unit_tests, only: generate_random_orthogonal_matrix, &
+                                         generate_random_density_matrix
 
         logical, intent(in) :: to_eigenbasis
         logical :: passed
 
         type(oao_type) :: oao
-        real(rp) :: eigvecs(n_ao, n_ao, n_particle), vector(n_param), rotated(n_param)
+        real(rp) :: eigvecs(n_ao, n_ao, n_particle), dm_oao(n_ao, n_ao, n_particle), &
+                    vector(n_param), rotated(n_param), expected(n_param)
         integer(ip) :: j
         character(len=:), allocatable :: test_name
 
@@ -317,9 +319,11 @@ contains
         test_name = trim(merge("test_rotate_to_hess_eigenbasis_oao  ", &
                                "test_rotate_from_hess_eigenbasis_oao", to_eigenbasis))
 
-        ! generate random orthogonal eigenvectors for every particle channel
+        ! generate random orthogonal eigenvectors and a random density matrix for every
+        ! particle channel
         do j = 1, n_particle
             eigvecs(:, :, j) = generate_random_orthogonal_matrix(n_ao)
+            dm_oao(:, :, j) = generate_random_density_matrix(n_ao, n_occ(j))
         end do
         call random_number(vector)
 
@@ -328,6 +332,7 @@ contains
         oao%n_particle = n_particle
         oao%n_param = n_param
         oao%hess_eigvecs = eigvecs
+        oao%dm_oao = dm_oao
 
         ! call routine and determine if the rotation matches
         if (to_eigenbasis) then
@@ -342,16 +347,21 @@ contains
         end if
 
         ! call routine for the diagonal approximation of the static part, whose
-        ! eigenbasis is the OAO basis, and determine if the vector is returned unchanged
+        ! eigenbasis is the OAO basis, and determine if the vector is returned
+        ! unchanged into the eigenbasis and projected onto the occupied-virtual and
+        ! virtual-occupied subspace out of it
         oao%settings%static_hess_eigen = "diagonal"
         if (to_eigenbasis) then
             rotated = oao%rotate_to_hess_eigenbasis(vector)
+            expected = vector
         else
             rotated = oao%rotate_from_hess_eigenbasis(vector)
+            expected = ref_pack_add_transpose(ref_project_ov(ref_unpack_asymm( &
+                vector, n_particle, n_ao), dm_oao), 1.0_rp, -1.0_rp, n_param)
         end if
-        if (.not. is_at_most(norm2(rotated - vector), 0.0_rp)) then
+        if (.not. is_at_most(norm2(rotated - expected), tol)) then
             write(stderr, *) test_name// &
-                " failed: Vector changed for the diagonal approximation."
+                " failed: Incorrect vector for the diagonal approximation."
             passed = .false.
         end if
 
@@ -393,8 +403,10 @@ contains
         ! assume tests pass
         test_oao_factory_cs = .true.
 
-        ! setup settings objects
+        ! setup settings objects with an option of the eigendecomposition of the static
+        ! Hessian part other than the default, which the object has to hold unchanged
         call setup_settings(settings, context)
+        settings%static_hess_eigen = "exact"
 
         ! initialize density matrix and an orthonormal AO basis
         dm_ao = generate_random_density_matrix(n_ao, n_occ(1))
@@ -519,8 +531,10 @@ contains
         ! assume tests pass
         test_oao_factory_os = .true.
 
-        ! setup settings objects
+        ! setup settings objects with an option of the eigendecomposition of the static
+        ! Hessian part other than the default, which the object has to hold unchanged
         call setup_settings(settings, context)
+        settings%static_hess_eigen = "exact"
 
         ! initialize density matrices and an orthonormal AO basis
         do i = 1, n_particle
@@ -668,21 +682,22 @@ contains
             dm_ao(:, :, i) = generate_random_density_matrix(n_ao, n_occ(i))
         end do
 
-        ! create objects for either shell, the open shell with the diagonal
-        ! approximation of the static Hessian part, for no settings and without a
+        ! create objects for either shell, the open shell with the exact
+        ! eigendecomposition of the static Hessian part, for no settings and without a
         ! density matrix evaluating function, which prints a warning at the verbosity
         ! of warnings, each of which has to be an OAO object set up for the density
-        ! matrix of the caller with the settings and the density matrix evaluating
-        ! function and to wire the solver settings, which own it, with the record of
-        ! the state
+        ! matrix of the caller with the settings, an unset eigendecomposition resolved
+        ! to the diagonal approximation, and the density matrix evaluating function and
+        ! to wire the solver settings, which own it, with the record of the state
         do i_case = 1, size(case_names)
             allocate(solver_settings)
             n_particle = merge(2_ip, 1_ip, i_case == 2)
             call setup_settings(settings, context)
-            if (i_case == 2) settings%static_hess_eigen = "diagonal"
+            if (i_case == 2) settings%static_hess_eigen = "exact"
             if (i_case == 4) settings%verbose = verbosity_warning
             expected_settings = settings
             if (i_case == 3) expected_settings = default_oao_settings
+            if (i_case /= 2) expected_settings%static_hess_eigen = "diagonal"
             evaluate_dm_cs_funptr => null()
             evaluate_dm_os_funptr => null()
             if (i_case == 2) then
@@ -741,9 +756,9 @@ contains
                 ! caller and the numbers of AOs and particle channels of the case,
                 ! whose dimensions the remaining checks compare arrays of, with the
                 ! square roots of the overlap matrix, the density matrix transformed to
-                ! the OAO basis, the Fock matrix blocks, the gradient and Hessian
-                ! diagonal, the roles it performs itself, nothing evaluated yet and the
-                ! expected settings stored
+                ! the OAO basis, the static part, the gradient and Hessian diagonal,
+                ! the roles it performs itself, nothing evaluated yet and the expected
+                ! settings stored
                 n_param = n_particle * n_ao * (n_ao - 1) / 2
                 if (any([oao%n_ao, oao%n_particle, oao%n_param] /= &
                         [n_ao, n_particle, n_param])) then
@@ -1012,6 +1027,19 @@ contains
                 end if
             end if
         end do
+
+        ! call routine for valid dimensions with the default settings and determine if
+        ! the eigendecomposition of the static part of the Hessian defaults to that of
+        ! its diagonal approximation
+        settings = oao_settings_type()
+        call setup_error_logging(settings, context)
+        call oao_sanity_check(settings, [3_ip, 3_ip, 1_ip], [3_ip, 3_ip], 1_ip, 3_ip, &
+                              error)
+        if (settings%static_hess_eigen /= "diagonal") then
+            write(stderr, *) "test_oao_sanity_check failed: Static Hessian part "// &
+                "eigendecomposition does not default to the diagonal approximation."
+            test_oao_sanity_check = .false.
+        end if
 
         ! call routine for valid dimensions with an unknown option of the
         ! eigendecomposition of the static part of the Hessian and determine if it is
@@ -2288,7 +2316,9 @@ contains
     logical(c_bool) function test_rotate_from_hess_eigenbasis_oao() bind(C)
         !
         ! this function tests the function which rotates a packed antisymmetric vector
-        ! out of the eigenbasis of the static part of the Hessian for the OAO basis
+        ! out of the eigenbasis of the static part of the Hessian for the OAO basis or,
+        ! for its diagonal approximation, projects it onto the occupied-virtual and
+        ! virtual-occupied subspace
         !
         test_rotate_from_hess_eigenbasis_oao = check_rotate_hess_eigenbasis_oao(.false.)
 
@@ -2482,11 +2512,11 @@ contains
         end do
 
         ! set up the OAO object for the diagonal approximation of the static part
-        ! without an eigendecomposition, Fock matrix blocks or an idempotent density
-        ! matrix, whose diagonal assigns the first and the third OAO to the occupied
-        ! space, so that the most negative Hessian diagonal element, at the redundant
-        ! pair (1, 3) at packed index 2, is excluded and the pairs (1, 2) and (2, 3) at
-        ! indices 1 and 3 remain, while the trailing slot stays empty
+        ! without an eigendecomposition, a static part or an idempotent density matrix,
+        ! whose diagonal assigns the first and the third OAO to the occupied space, so
+        ! that the most negative Hessian diagonal element, at the redundant pair (1, 3)
+        ! at packed index 2, is excluded and the pairs (1, 2) and (2, 3) at indices 1
+        ! and 3 remain, while the trailing slot stays empty
         oao%settings%static_hess_eigen = "diagonal"
         oao%n_particle = 1
         oao%n_param = n_ao * (n_ao - 1) / 2
@@ -2501,8 +2531,10 @@ contains
         ref_idx = [1_ip, 3_ip]
 
         ! call routine and determine if the unit vectors at the expected packed
-        ! indices, ordered by increasing Hessian diagonal element, are returned and the
-        ! trailing slot vanishes
+        ! indices, ordered by increasing Hessian diagonal element, are returned
+        ! projected onto the occupied-virtual and virtual-occupied subspace of the
+        ! density matrix, as every vector out of the eigenbasis of the diagonal
+        ! approximation, and the trailing slot vanishes
         allocate(trial_vectors(oao%n_param, size(ref_idx) + 1), &
                  unit_vector(oao%n_param))
         call oao%get_extra_trial_vectors(trial_vectors, error, level_context(oao, 1_ip))
@@ -2514,6 +2546,8 @@ contains
         do i = 1, size(ref_idx, kind=ip)
             unit_vector = 0.0_rp
             unit_vector(ref_idx(i)) = 1.0_rp
+            unit_vector = ref_pack_add_transpose(ref_project_ov(ref_unpack_asymm( &
+                unit_vector, 1_ip, n_ao), oao%dm_oao), 1.0_rp, -1.0_rp, oao%n_param)
             if (.not. is_at_most(norm2(trial_vectors(:, i) - unit_vector), tol)) then
                 write(stderr, *) "test_get_extra_trial_vectors_oao failed: "// &
                     "Incorrect extra trial vector for the diagonal approximation."

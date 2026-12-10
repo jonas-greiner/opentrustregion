@@ -631,8 +631,10 @@ contains
         ! assume tests pass
         test_mo_factory_cs = .true.
 
-        ! setup settings objects
+        ! setup settings objects with an option of the eigendecomposition of the static
+        ! Hessian part other than the default, which the object has to hold unchanged
         call setup_settings(settings, context)
+        settings%static_hess_eigen = "diagonal"
 
         ! initialize random orthonormal MO coefficients
         ao_overlap = generate_random_ao_overlap(n_ao)
@@ -774,8 +776,10 @@ contains
         ! assume tests pass
         test_mo_factory_os = .true.
 
-        ! setup settings objects
+        ! setup settings objects with an option of the eigendecomposition of the static
+        ! Hessian part other than the default, which the object has to hold unchanged
         call setup_settings(settings, context)
+        settings%static_hess_eigen = "diagonal"
 
         ! initialize random orthonormal MO coefficients
         ao_overlap = generate_random_ao_overlap(n_ao)
@@ -933,9 +937,10 @@ contains
         ! approximation of the static Hessian part, for no settings and without a
         ! density matrix evaluating function, which prints a warning at the verbosity
         ! of warnings, each of which has to be an MO object set up for the MO
-        ! coefficients of the caller and the irreps of their MOs with the settings and
-        ! the density matrix evaluating function and to wire the solver settings, which
-        ! own it, with the record of the state
+        ! coefficients of the caller and the irreps of their MOs with the settings, an
+        ! unset eigendecomposition resolved to the exact one, and the density matrix
+        ! evaluating function and to wire the solver settings, which own it, with the
+        ! record of the state
         i_sym = findloc(case_names, "open-shell with symmetry", dim=1, kind=ip)
         do i_case = 1, size(case_names_factory)
             allocate(solver_settings)
@@ -945,6 +950,7 @@ contains
             if (i_case == 4) settings%verbose = verbosity_warning
             expected_settings = settings
             if (i_case == 3) expected_settings = default_mo_settings
+            if (i_case /= 2) expected_settings%static_hess_eigen = "exact"
             evaluate_dm_cs_funptr => null()
             evaluate_dm_os_funptr => null()
             if (i_case == 2) then
@@ -1363,6 +1369,19 @@ contains
         if (.not. check_irreps_case([4_ip], reshape([0_ip, 1_ip, 0_ip], [3, 1]), &
                                     .false., "irreps for more occupied orbitals "// &
                                     "than MOs")) test_mo_sanity_check = .false.
+
+        ! call routine for valid dimensions with the default settings and determine if
+        ! the eigendecomposition of the static part of the Hessian defaults to the
+        ! exact one
+        settings = mo_settings_type()
+        call setup_error_logging(settings, context)
+        call mo_sanity_check(settings, [4_ip, 3_ip, 1_ip], [4_ip, 4_ip], [1_ip], 1_ip, &
+                             4_ip, 3_ip, error)
+        if (settings%static_hess_eigen /= "exact") then
+            write(stderr, *) "test_mo_sanity_check failed: Static Hessian part "// &
+                "eigendecomposition does not default to the exact one."
+            test_mo_sanity_check = .false.
+        end if
 
         ! call routine for valid dimensions with an unknown option of the
         ! eigendecomposition of the static part of the Hessian and determine if it is
