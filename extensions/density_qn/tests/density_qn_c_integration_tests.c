@@ -66,12 +66,13 @@ bool test_density_qn_settings_layout(void) {
   /* check that every logical is read back under its own name, only one is set at a
    * time so that swapped logicals can be told apart */
   bool ok = true;
-  static const char *logicals[] = {"initialized", "history_on_disk"};
+  static const char *logicals[] = {"initialized", "history_on_disk",
+                                   "precond_response"};
   const int n_logicals = sizeof logicals / sizeof *logicals;
   for (int i = 0; i < n_logicals; i++) {
     density_qn_settings_type s = {0};
     get_reference_density_qn_values(&s, logicals[i]);
-    const c_bool *read[] = {&s.initialized, &s.history_on_disk};
+    const c_bool *read[] = {&s.initialized, &s.history_on_disk, &s.precond_response};
     _Static_assert(sizeof read / sizeof *read == sizeof logicals / sizeof *logicals,
                    "test_density_qn_settings_layout: every logical needs a name and a "
                    "field");

@@ -22,7 +22,8 @@ module otr_density_qn_test_reference
     ! than the defaults in the fields of density QN
     type(density_qn_settings_type), parameter :: ref_density_qn_settings = &
         density_qn_settings_type(orbital_settings_type=ref_orbital_settings, &
-                                 history_on_disk=.true., qn_method="sym_arh")
+                                 history_on_disk=.true., precond_response=.false., &
+                                 qn_method="sym_arh")
 
     ! warning the C factory prints for density QN settings that were not initialized,
     ! as a null-terminated string for the C integration tests
@@ -365,9 +366,11 @@ contains
         if (len(name) == 0) then
             values_out%initialized = .true.
             values_out%history_on_disk = ref_density_qn_settings%history_on_disk
+            values_out%precond_response = ref_density_qn_settings%precond_response
         else
             values_out%initialized = name == "initialized"
             values_out%history_on_disk = name == "history_on_disk"
+            values_out%precond_response = name == "precond_response"
         end if
 
         ! set integer and keyword
@@ -409,6 +412,8 @@ contains
             field_value = merge(1.0_c_rp, 0.0_c_rp, values%initialized)
         case ("history_on_disk")
             field_value = merge(1.0_c_rp, 0.0_c_rp, values%history_on_disk)
+        case ("precond_response")
+            field_value = merge(1.0_c_rp, 0.0_c_rp, values%precond_response)
         case ("verbose")
             field_value = values%verbose
         case ("qn_method")
@@ -447,6 +452,7 @@ contains
         equal_density_qn = &
             lhs%orbital_settings_type == rhs%orbital_settings_type .and. &
             (lhs%history_on_disk .eqv. rhs%history_on_disk) .and. &
+            (lhs%precond_response .eqv. rhs%precond_response) .and. &
             lhs%qn_method == rhs%qn_method
 
     end function equal_density_qn
@@ -477,6 +483,7 @@ contains
         equal_density_qn_c = &
             lhs_c%initialized .and. &
             (logical(lhs_c%history_on_disk) .eqv. rhs%history_on_disk) .and. &
+            (logical(lhs_c%precond_response) .eqv. rhs%precond_response) .and. &
             lhs_c%verbose == rhs%verbose .and. &
             ref_character_from_c(lhs_c%qn_method) == trim(rhs%qn_method)
 

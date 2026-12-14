@@ -556,8 +556,8 @@ contains
         use c_interface_unit_tests, only: mock_logger
         use test_reference, only: arm_host_context_c, host_context, host_context_reached
 
-        character(len=15), parameter :: logical_names(2) = &
-            [character(len=15) :: "initialized", "history_on_disk"]
+        character(len=16), parameter :: logical_names(2) = &
+            [character(len=16) :: "history_on_disk", "precond_response"]
 
         type(density_qn_settings_type_c) :: settings_c
         type(density_qn_settings_type) :: settings, expected_settings
@@ -601,18 +601,17 @@ contains
             test_assign_density_qn_f_c = .false.
         end if
 
-        ! convert again with only one of the logicals set at a time and the settings
-        ! marked as initialized, since the logicals cannot all differ from each other
-        ! and from their default values, so that a logical that is swapped with another
-        ! or not converted is detected; unlike in the core, initialized alone is one of
-        ! the cases, since with a single other logical only this case leaves that one
-        ! false, which a swap with initialized would turn true
+        ! convert again with only one of the logicals other than initialized set at a
+        ! time and the settings marked as initialized, since the logicals cannot all
+        ! differ from each other and from their default values, so that a logical that
+        ! is swapped with another or not converted is detected
         do i = 1, size(logical_names)
             call get_reference_density_qn_values(settings_c, &
                                                  trim(logical_names(i))//c_null_char)
             settings_c%initialized = .true.
             expected_settings = ref_density_qn_settings
             expected_settings%history_on_disk = logical_names(i) == "history_on_disk"
+            expected_settings%precond_response = logical_names(i) == "precond_response"
             settings = settings_c
             if (settings /= expected_settings) then
                 write(stderr, *) "test_assign_density_qn_f_c failed: Settings with "// &
@@ -645,8 +644,8 @@ contains
         use otr_density_qn_test_reference, only: &
             operator(/=), ref_density_qn_settings, get_reference_density_qn_values
 
-        character(len=15), parameter :: logical_names(2) = &
-            [character(len=15) :: "initialized", "history_on_disk"]
+        character(len=16), parameter :: logical_names(2) = &
+            [character(len=16) :: "history_on_disk", "precond_response"]
 
         type(density_qn_settings_type) :: settings
         type(density_qn_settings_type_c) :: settings_c
@@ -701,15 +700,14 @@ contains
             test_assign_density_qn_c_f = .false.
         end if
 
-        ! convert again with only one of the logicals set at a time, initialized by the
-        ! conversion itself, since the logicals cannot all differ from each other and
-        ! from their default values, so that a logical that is swapped with another or
-        ! not converted is detected; unlike in the core, initialized alone is one of
-        ! the cases, since with a single other logical only this case leaves that one
-        ! false, which a swap with initialized would turn true
+        ! convert again with only one of the logicals other than initialized, which the
+        ! conversion sets itself, set at a time, since the logicals cannot all differ
+        ! from each other and from their default values, so that a logical that is
+        ! swapped with another or not converted is detected
         do i = 1, size(logical_names)
             settings = ref_density_qn_settings
             settings%history_on_disk = logical_names(i) == "history_on_disk"
+            settings%precond_response = logical_names(i) == "precond_response"
             settings_c = settings
             if (settings_c /= settings) then
                 write(stderr, *) "test_assign_density_qn_c_f failed: Settings with "// &

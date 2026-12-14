@@ -98,9 +98,12 @@ fortran_tests = {
         "inv_hess_x_density_qn",
         "invoke_density_qn_evaluate_dm_cs",
         "invoke_density_qn_evaluate_dm_os",
+        "low_rank_columns",
         "obj_func_density_qn",
         "ov_partition_density_qn_mo",
         "ov_partition_density_qn_oao",
+        "pack_adjoint_density_qn_mo",
+        "pack_adjoint_density_qn_oao",
         "pack_differences_density_qn_mo",
         "pack_differences_density_qn_oao",
         "packed_channel_rows_density_qn_mo",
@@ -108,6 +111,7 @@ fortran_tests = {
         "precond_density_qn",
         "precond_pd_density_qn",
         "prepend",
+        "read_difference",
         "read_entry",
         "rebase_dirs",
         "rebuild_stale_hess_model",
@@ -527,12 +531,13 @@ class DensityQNPyIntegrationTests(unittest.TestCase):
         """
         this function solves the toy model with density QN, built through the density
         QN factory on the objects of both orbital bases in the closed and the open
-        shell, with the history in memory and on disk, compares with the minimum the
-        exact Hessian of the orbital basis reaches, checks that a failure of the
-        response function of the orbital basis, which the exact Hessian of the
-        stability check reaches through the orbital basis object, is in the causes of
-        the error of a solve and that the density QN and the orbital basis object are
-        released once nothing keeps them alive
+        shell, with the history in memory and on disk and without the response in the
+        preconditioner, compares with the minimum the exact Hessian of the orbital
+        basis reaches, checks that a failure of the response function of the orbital
+        basis, which the exact Hessian of the stability check reaches through the
+        orbital basis object, is in the causes of the error of a solve and that the
+        density QN and the orbital basis object are released once nothing keeps them
+        alive
         """
         test_passed = True
 
@@ -561,10 +566,17 @@ class DensityQNPyIntegrationTests(unittest.TestCase):
                     continue
                 exact_energy = run.state.func
 
-                # solve with density QN with the history in memory and on disk
-                for history_on_disk in (False, True):
+                # solve with density QN with the history in memory and on disk, and
+                # with the history in memory without the response in the
+                # preconditioner
+                for history_on_disk, precond_response in (
+                    (False, True),
+                    (True, True),
+                    (False, False),
+                ):
                     storage_case_name = (
                         f"{case_name} {'on disk' if history_on_disk else 'in memory'}"
+                        f"{'' if precond_response else ' without the response'}"
                     )
 
                     # wire the settings with a new orbital basis object and set the
@@ -581,6 +593,7 @@ class DensityQNPyIntegrationTests(unittest.TestCase):
                     run.settings.stability_hess_x = hess_x
                     settings = DensityQNSettings()
                     settings.history_on_disk = history_on_disk
+                    settings.precond_response = precond_response
                     update_orbs, obj_func = density_qn_factory(
                         run.density_qn_evaluate_dm, run.settings, run.state, settings
                     )

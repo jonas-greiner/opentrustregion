@@ -39,17 +39,20 @@ module otr_density_qn_unit_tests
     ! to, for the tests of these roles
     type, extends(mock_orbital_basis_type) :: recording_basis_type
         real(rp), allocatable :: received(:)
+        real(rp) :: received_level_shift = 0.0_rp
         class(*), pointer :: received_context => null()
         integer(ip) :: error = 0
     contains
+        procedure :: precond => recording_basis_precond
         procedure :: precond_pd => recording_basis_precond_pd
         procedure :: get_extra_trial_vectors => recording_basis_extra_trial_vectors
     end type
 
     ! density QN object in the MO basis which records the calls of the inverse of its
-    ! approximate Hessian and of the builders of its model and returns three times the
-    ! vector it receives with the error code it is set to, for the tests of the
-    ! routines which hand on to them
+    ! approximate Hessian, of the builders of its model and of its packing and returns
+    ! three times the vector or columns it receives, and whose differences of history
+    ! entries encode the entry and the quantity they are read for, with the error code
+    ! it is set to, for the tests of the routines which hand on to them
     type, extends(density_qn_mo_type) :: recording_density_qn_type
         real(rp), allocatable :: received(:)
         logical :: level_shift_received = .false.
@@ -60,7 +63,15 @@ module otr_density_qn_unit_tests
         procedure :: inv_hess_x => recording_inv_hess_x
         procedure :: build_hess_model_cs => recording_build_hess_model_cs
         procedure :: build_hess_model_os => recording_build_hess_model_os
+        procedure :: pack_differences => recording_pack_differences
+        procedure :: read_difference => recording_read_difference
     end type
+
+    ! history columns, partition and source channels the packing of the recording
+    ! density QN object received last, the latter unallocated if none were given, kept
+    ! in the module since the packing does not change its object
+    real(rp), allocatable :: received_cols(:, :), received_partition(:, :, :)
+    integer(ip), allocatable :: received_sources(:)
 
     ! dispatch the mock potential by density matrix rank
     interface mock_potential
@@ -219,6 +230,27 @@ contains
 
     end subroutine mock_evaluate_dm_os
 
+    subroutine recording_basis_precond(self, residual, mu, precond_residual, error, &
+                                       context)
+        !
+        ! this subroutine records the residual, the level shift and the context the
+        ! level-shifted preconditioner of the recording orbital basis receives
+        !
+        class(recording_basis_type), intent(inout) :: self
+        real(rp), intent(in), target :: residual(:)
+        real(rp), intent(in) :: mu
+        real(rp), intent(out), target :: precond_residual(:)
+        integer(ip), intent(out) :: error
+        class(*), intent(in), pointer :: context
+
+        self%received = residual
+        self%received_level_shift = mu
+        self%received_context => context
+        precond_residual = 3.0_rp * residual
+        error = self%error
+
+    end subroutine recording_basis_precond
+
     subroutine recording_basis_precond_pd(self, residual, precond_residual, error, &
                                           context)
         !
@@ -298,6 +330,45 @@ contains
         error = self%error
 
     end subroutine recording_build_hess_model_os
+
+    subroutine recording_pack_differences(self, cols, partition, packed, sources)
+        !
+        ! this subroutine records the history columns, the partition and the source
+        ! channels the packing of the recording density QN object receives
+        !
+        class(recording_density_qn_type), intent(in) :: self
+        real(rp), intent(in) :: cols(:, :)
+        real(rp), intent(in), allocatable :: partition(:, :, :)
+        real(rp), intent(out), allocatable :: packed(:, :)
+        integer(ip), intent(in), optional :: sources(:)
+
+        received_cols = cols
+        received_partition = partition
+        if (allocated(received_sources)) deallocate(received_sources)
+        if (present(sources)) received_sources = sources
+        packed = 3.0_rp * cols
+
+    end subroutine recording_pack_differences
+
+    subroutine recording_read_difference(self, i_entry, quantity, difference, error)
+        !
+        ! this subroutine returns the difference of a history entry of the recording
+        ! density QN object as its element numbers in column-major order plus 100 times
+        ! the entry and 1000 times the quantity
+        !
+        class(recording_density_qn_type), intent(in) :: self
+        integer(ip), intent(in) :: i_entry, quantity
+        real(rp), intent(out) :: difference(:, :)
+        integer(ip), intent(out) :: error
+
+        integer(ip) :: i
+
+        difference = &
+            reshape([(real(i, kind=rp), i=1, size(difference))], shape(difference)) + &
+            100.0_rp * real(i_entry, kind=rp) + 1000.0_rp * real(quantity, kind=rp)
+        error = self%error
+
+    end subroutine recording_read_difference
 
     subroutine generate_random_fock_partition(n_ao, n_occ, dm_oao, fock_static)
         !
@@ -607,6 +678,54 @@ contains
 
     end function stacked_potentials
 
+    function ref_packed_history_differences(differences, transforms, channels) &
+        result(packed)
+        !
+        ! this function independently packs the difference matrices of every quantity
+        ! of every source channel of every history entry into every channel alone, as
+        ! the occupied-virtual block of T^T M T with the transformation T of the
+        ! channel into its MO basis, in the order of the coefficients of the directions
+        ! without the response in the preconditioner, the entry running fastest,
+        ! followed by the source channel, the quantity and the channel
+        !
+        use otr_mo, only: mo_channel_type
+        use otr_mo_unit_tests, only: ref_pack_ov
+
+        real(rp), intent(in) :: differences(:, :, :, :, :), transforms(:, :, :)
+        type(mo_channel_type), intent(in) :: channels(:)
+        real(rp), allocatable :: packed(:, :)
+
+        integer(ip) :: n_mo, n_part, n_list, n_quant, k, s, q, c, row
+        real(rp), allocatable :: full(:, :, :)
+
+        ! numbers of MOs, channels, history entries and quantities
+        n_mo = size(transforms, 2, kind=ip)
+        n_part = size(transforms, 3, kind=ip)
+        n_list = size(differences, 4, kind=ip)
+        n_quant = size(differences, 5, kind=ip)
+
+        ! pack the transformed difference matrix into its channel for every column
+        allocate(full(n_mo, n_mo, n_part))
+        full = 0.0_rp
+        allocate(packed(size(ref_pack_ov(full, channels)), &
+                        n_list * n_part * n_quant * n_part))
+        row = 0
+        do c = 1, n_part
+            do q = 1, n_quant
+                do s = 1, n_part
+                    do k = 1, n_list
+                        row = row + 1
+                        full = 0.0_rp
+                        full(:, :, c) = matmul(transpose(transforms(:, :, c)), matmul( &
+                            differences(:, :, s, k, q), transforms(:, :, c)))
+                        packed(:, row) = ref_pack_ov(full, channels)
+                    end do
+                end do
+            end do
+        end do
+
+    end function ref_packed_history_differences
+
     function ref_build_a_part(dm_cols, v_cols) result(a)
         !
         ! this function independently reproduces the raw product A = S^T Y of the
@@ -902,7 +1021,8 @@ contains
         ! matrix or changing the history
         !
         use opentrustregion_core, only: solver_state_type
-        use otr_density_qn, only: density_qn_type, qn_methods, density_qn_oao_type
+        use otr_density_qn, only: density_qn_type, qn_methods, density_qn_oao_type, &
+                                  n_quantities
         use otr_mo, only: mo_type
         use otr_oao, only: oao_type
         use otr_mo_test_reference, only: n_mo
@@ -938,7 +1058,8 @@ contains
         real(rp), allocatable :: steps(:, :), orth(:, :), eig_step(:), response(:), &
                                  eig_v_diff(:), dm_list(:, :, :, :), &
                                  current(:, :, :, :), lists(:, :, :, :, :), &
-                                 history_coeff(:, :), projection(:, :)
+                                 history_coeff(:, :), projection(:, :), &
+                                 packed_differences(:, :), differences(:, :, :, :, :)
         integer(ip) :: n_pot, n_list, n_linear, n_nonlinear, n_systems, n_terms, &
                        n_dirs, i, j, k, i_case, i_method, error
         logical :: built
@@ -1077,6 +1198,70 @@ contains
                     tol * (1.0_rp + norm2(response)))) then
                     write(stderr, *) test_name//" failed: History not reproduced "// &
                         "exactly for "//case_qn_method//" in the MO basis."
+                    passed = .false.
+                end if
+            end do
+
+            ! build the model again without the response in the preconditioner and
+            ! determine if it keeps the partition of the parameter basis, the current
+            ! MOs in the history basis, and if the low-rank part, its coefficients
+            ! applied to the packed history differences, reproduces the linear
+            ! potential difference of every step in the parameter basis
+            density_qn%settings%precond_response = .false.
+            call build_from_history()
+            density_qn%settings%precond_response = .true.
+            if (error /= 0) then
+                write(stderr, *) test_name//" failed: Produced error for "// &
+                    case_qn_method//" in the MO basis without the response."
+                passed = .false.
+            end if
+            if (.not. (allocated(density_qn%coupling_matrix) .and. &
+                       allocated(density_qn%partition))) then
+                write(stderr, *) test_name// &
+                    " failed: No low-rank part or partition for "//case_qn_method// &
+                    " in the MO basis without the response."
+                passed = .false.
+                cycle
+            end if
+            do j = 1, n_particle
+                if (.not. is_at_most( &
+                    norm2(matmul(history_coeff, density_qn%partition(:, :, j)) - &
+                          mo_coeff(:, :, j)), tol)) then
+                    write(stderr, *) test_name// &
+                        " failed: Partition of the parameter basis not kept for "// &
+                        case_qn_method//" in the MO basis without the response."
+                    passed = .false.
+                end if
+            end do
+            allocate(differences(n_ao, n_ao, n_particle, n_hist, n_quantities))
+            do k = 1, n_hist
+                differences(:, :, :, k, 1) = dm_list(:, :, :, k) - dm_hist
+                differences(:, :, :, k, 2:) = lists(:, :, :, k, :) - current
+            end do
+            packed_differences = &
+                ref_packed_history_differences(differences, mo_coeff, mo%mo_channels)
+            deallocate(differences)
+            projection = density_qn%expansion_dirs
+            if (allocated(density_qn%projection_dirs)) &
+                projection = density_qn%projection_dirs
+            do k = 1, n_hist
+                response = matmul( &
+                    packed_differences, matmul(density_qn%expansion_dirs, matmul( &
+                        density_qn%coupling_matrix, &
+                        matmul(transpose(projection), &
+                               matmul(transpose(packed_differences), steps(:, k))))))
+                do j = 1, n_particle
+                    v_diff_mo(:, :, j) = ref_mo_transform(mo_coeff(:, :, j), sum( &
+                        lists(:, :, :, k, 1) - current(:, :, :, 1), &
+                        dim=3) - (lists(:, :, j, k, 2) - current(:, :, j, 2)))
+                end do
+                if (.not. is_at_most( &
+                    norm2(response - merge(4.0_rp, 2.0_rp, n_particle == 1) * &
+                          ref_pack_ov(v_diff_mo, mo%mo_channels)), &
+                    tol * (1.0_rp + norm2(response)))) then
+                    write(stderr, *) test_name// &
+                        " failed: History not reproduced exactly for "// &
+                        case_qn_method//" in the MO basis without the response."
                     passed = .false.
                 end if
             end do
@@ -2810,7 +2995,8 @@ contains
         type(mo_type), allocatable, target :: mo
         class(density_qn_type), allocatable, target :: density_qn
         real(rp), target :: mo_coeff(n_ao, n_mo, n_particle), ao_overlap(n_ao, n_ao)
-        real(rp), allocatable :: x(:), eig_x(:), hess_x(:), expected_hess_x(:)
+        real(rp), allocatable :: x(:), eig_x(:), hess_x(:), expected_hess_x(:), &
+                                 packed_differences(:, :)
         integer(ip) :: n_param, i_case, error
         character(len=:), allocatable :: case_name
 
@@ -2835,9 +3021,14 @@ contains
         ! with the expansion directions alone, for the diagonal approximation of the
         ! static part, whose eigenbasis is the parameter basis, and, for the exact
         ! eigendecomposition again, for a stale model on an empty history, which has to
-        ! be rebuilt before it is applied and thereby loses the low-rank part, and for
-        ! the model without low-rank part which this leaves behind
-        do i_case = 1, 5
+        ! be rebuilt before it is applied and thereby loses the low-rank part, for the
+        ! model without low-rank part which this leaves behind and for a low-rank part
+        ! without the response in the preconditioner, applied in the parameter basis
+        ! from the coefficients of its directions over the history differences, of the
+        ! projection directions only over the density matrix differences and of the
+        ! expansion directions only over the potential differences, so that both are
+        ! read
+        do i_case = 1, 6
             expected_hess_x = ref_hess_x_static_mo(x, mo%mo_channels)
             if (i_case == 1) then
                 case_name = "with low-rank part"
@@ -2872,8 +3063,16 @@ contains
                 mo%settings%static_hess_eigen = "exact"
                 call setup_empty_history(density_qn, n_particle)
                 density_qn%model_stale = .true.
-            else
+            else if (i_case == 5) then
                 case_name = "without low-rank part"
+            else
+                case_name = "without the response in the preconditioner"
+                call setup_history_response()
+                expected_hess_x = expected_hess_x + matmul(packed_differences, matmul( &
+                    density_qn%expansion_dirs, &
+                    matmul(density_qn%coupling_matrix, &
+                           matmul(transpose(density_qn%projection_dirs), &
+                                  matmul(transpose(packed_differences), x)))))
             end if
             call density_qn%hess_x(x, hess_x, error, level_context(density_qn, 1_ip))
             if (error /= 0) then
@@ -2895,6 +3094,77 @@ contains
 
         ! deallocate density QN and MO objects
         deallocate(density_qn, mo)
+
+    contains
+
+        subroutine setup_history_response()
+            !
+            ! this subroutine sets up the density QN object without the response in the
+            ! preconditioner with a history of random quantities, random quantities of
+            ! the current point, a random partition and random coefficients of the
+            ! projection directions over the density matrix differences and of the
+            ! expansion directions over the potential differences, and the packed
+            ! differences of the quantity of every source channel of every entry in
+            ! every channel, independently packed in the order of the coefficients
+            !
+            use otr_density_qn, only: n_quantities
+            use opentrustregion_unit_tests, only: generate_random_symm_matrix
+
+            integer(ip), parameter :: n_list = 2
+
+            real(rp) :: entries(n_mo, n_mo, n_particle, n_list, n_quantities), &
+                        current(n_mo, n_mo, n_particle, n_quantities)
+            integer(ip) :: n_coeffs, k, s, q, c
+
+            ! random quantities of the entries and the current point and a random
+            ! partition
+            density_qn%settings%precond_response = .false.
+            allocate(density_qn%partition(n_mo, n_mo, n_particle))
+            do s = 1, n_particle
+                call random_number(density_qn%partition(:, :, s))
+                do q = 1, n_quantities
+                    current(:, :, s, q) = generate_random_symm_matrix(n_mo)
+                    do k = 1, n_list
+                        entries(:, :, s, k, q) = generate_random_symm_matrix(n_mo)
+                    end do
+                end do
+            end do
+            density_qn%history = history_entries( &
+                entries(:, :, :, :, 1), entries(:, :, :, :, 2), &
+                entries(:, :, :, :, 3), entries(:, :, :, :, 4))
+            density_qn%dm_current = ref_upper_to_triangle(current(:, :, :, 1))
+            density_qn%v_coulomb = ref_upper_to_triangle(current(:, :, :, 2))
+            density_qn%v_exchange = ref_upper_to_triangle(current(:, :, :, 3))
+            density_qn%v_nonlinear = ref_upper_to_triangle(current(:, :, :, 4))
+
+            ! packed differences in the order of the coefficients
+            packed_differences = ref_packed_history_differences(entries - spread( &
+                current, 4, n_list), density_qn%partition, mo%mo_channels)
+
+            ! random coefficients of the projection directions over the density matrix
+            ! differences and of the expansion directions over the potential
+            ! differences, the rows of every quantity n_list * n_particle apart
+            n_coeffs = size(packed_differences, 2, kind=ip)
+            allocate(density_qn%expansion_dirs(n_coeffs, n_dirs), &
+                     density_qn%projection_dirs(n_coeffs, n_dirs), &
+                     density_qn%coupling_matrix(n_dirs, n_dirs))
+            call random_number(density_qn%expansion_dirs)
+            call random_number(density_qn%projection_dirs)
+            call random_number(density_qn%coupling_matrix)
+            do c = 1, n_particle
+                do q = 1, n_quantities
+                    k = n_list * n_particle * ((q - 1) + n_quantities * (c - 1))
+                    if (q == 1) then
+                        density_qn%expansion_dirs(k + 1:k + n_list * n_particle, :) = &
+                            0.0_rp
+                    else
+                        density_qn%projection_dirs(k + 1:k + n_list * n_particle, :) = &
+                            0.0_rp
+                    end if
+                end do
+            end do
+
+        end subroutine setup_history_response
 
     end function test_hess_x_density_qn
 
@@ -3277,8 +3547,9 @@ contains
         !
         ! this function tests the subroutine which defines the level-shifted
         ! preconditioner of the density QN approximate Hessian, which hands the
-        ! residual and the level shift to the inverse of the approximate Hessian and
-        ! passes on what it returns
+        ! residual and the level shift to the inverse of the approximate Hessian or,
+        ! without the response in the preconditioner, together with the context to the
+        ! preconditioner of the orbital basis and passes on what it returns
         !
         use otr_common_unit_tests, only: level_context
         use otr_mo_test_reference, only: n_param
@@ -3286,6 +3557,8 @@ contains
         real(rp), parameter :: mu = 0.3_rp
 
         type(recording_density_qn_type), target :: density_qn
+        type(recording_basis_type), target :: basis
+        class(*), pointer :: context
         real(rp) :: residual(n_param), precond_residual(n_param)
         integer(ip) :: error
 
@@ -3324,6 +3597,56 @@ contains
         if (error /= 1) then
             write(stderr, *) "test_precond_density_qn failed: Error of the inverse "// &
                 "not passed on."
+            test_precond_density_qn = .false.
+        end if
+
+        ! call routine without the response in the preconditioner for a recording
+        ! orbital basis whose preconditioner fails and determine if the residual, the
+        ! level shift and the context are handed to it instead of the inverse and its
+        ! result and error are passed on
+        if (allocated(density_qn%received)) deallocate(density_qn%received)
+        density_qn%settings%precond_response = .false.
+        density_qn%orbitals => basis
+        basis%error = 1
+        context => level_context(density_qn, 1_ip)
+        precond_residual = 0.0_rp
+        call density_qn%precond(residual, mu, precond_residual, error, context)
+        if (allocated(density_qn%received)) then
+            write(stderr, *) "test_precond_density_qn failed: Inverse called "// &
+                "without the response."
+            test_precond_density_qn = .false.
+        end if
+        if (.not. allocated(basis%received)) then
+            write(stderr, *) "test_precond_density_qn failed: Preconditioner of "// &
+                "the orbital basis not called without the response."
+            test_precond_density_qn = .false.
+        else if (any(shape(basis%received) /= [n_param])) then
+            write(stderr, *) "test_precond_density_qn failed: Residual not handed "// &
+                "to the orbital basis."
+            test_precond_density_qn = .false.
+        else if (.not. is_at_most(norm2(basis%received - residual), tol)) then
+            write(stderr, *) "test_precond_density_qn failed: Residual not handed "// &
+                "to the orbital basis."
+            test_precond_density_qn = .false.
+        end if
+        if (.not. is_close(basis%received_level_shift, mu)) then
+            write(stderr, *) "test_precond_density_qn failed: Level shift not "// &
+                "handed to the orbital basis."
+            test_precond_density_qn = .false.
+        end if
+        if (.not. associated(basis%received_context, context)) then
+            write(stderr, *) "test_precond_density_qn failed: Context not handed "// &
+                "to the orbital basis."
+            test_precond_density_qn = .false.
+        end if
+        if (.not. is_at_most(norm2(precond_residual - 3.0_rp * residual), tol)) then
+            write(stderr, *) "test_precond_density_qn failed: Result of the "// &
+                "orbital basis not passed on."
+            test_precond_density_qn = .false.
+        end if
+        if (error /= 1) then
+            write(stderr, *) "test_precond_density_qn failed: Error of the orbital "// &
+                "basis not passed on."
             test_precond_density_qn = .false.
         end if
 
@@ -4127,7 +4450,8 @@ contains
         ! this function tests the subroutine which returns the partition of the current
         ! point into occupied and virtual space, the current MOs in the history basis,
         ! the occupied and the virtual MOs rotated by the eigenvectors of their Fock
-        ! matrix blocks, which it refreshes, for the MO basis
+        ! matrix blocks, which it refreshes, unless the directions are formed in the
+        ! parameter basis, for the MO basis
         !
         use otr_density_qn, only: density_qn_mo_type, history_span_thresh
         use otr_mo, only: mo_type
@@ -4172,18 +4496,25 @@ contains
             end do
 
             ! call routine for the exact eigendecomposition, marked as changed so that
-            ! it has to be refreshed, and for the diagonal approximation of the static
-            ! part, whose eigenbasis is the MO basis, and determine if the partition
-            ! expands the current MOs in the history basis orthonormally, the occupied
-            ! and the virtual MOs rotated by the eigenvectors of their Fock matrix
-            ! blocks cached after the call for the exact eigendecomposition
-            do i_mode = 1, 2
+            ! it has to be refreshed, for the diagonal approximation of the static
+            ! part, whose eigenbasis is the MO basis, and for the exact
+            ! eigendecomposition, marked as changed again, without the response in the
+            ! preconditioner, which neither refreshes nor uses it, and determine if the
+            ! partition expands the current MOs in the history basis orthonormally, the
+            ! occupied and the virtual MOs rotated by the eigenvectors of their Fock
+            ! matrix blocks cached after the call in the first case
+            do i_mode = 1, 3
                 if (i_mode == 1) then
                     mode = "exact eigendecomposition"
                     mo%hess_eigen_stale = .true.
-                else
+                else if (i_mode == 2) then
                     mode = "diagonal approximation"
                     mo%settings%static_hess_eigen = "diagonal"
+                else
+                    mode = "exact eigendecomposition without the response"
+                    mo%settings%static_hess_eigen = "exact"
+                    mo%hess_eigen_stale = .true.
+                    density_qn%settings%precond_response = .false.
                 end if
                 call density_qn%ov_partition(partition, error)
                 if (error /= 0) then
@@ -4195,6 +4526,11 @@ contains
                 if (i_mode == 1 .and. mo%hess_eigen_stale) then
                     write(stderr, *) "test_ov_partition_density_qn_mo failed: "// &
                         "Eigendecomposition not refreshed."
+                    test_ov_partition_density_qn_mo = .false.
+                end if
+                if (i_mode == 3 .and. .not. mo%hess_eigen_stale) then
+                    write(stderr, *) "test_ov_partition_density_qn_mo failed: "// &
+                        "Eigendecomposition refreshed for the "//mode//"."
                     test_ov_partition_density_qn_mo = .false.
                 end if
                 if (any(shape(partition) /= [n_mo, n_mo, n_particle])) then
@@ -4274,7 +4610,8 @@ contains
         !
         ! this function tests the subroutine which returns the partition of the current
         ! point into occupied and virtual space, the density matrix, multiplied by the
-        ! eigenvectors of the static part, which it refreshes, for the OAO basis
+        ! eigenvectors of the static part, which it refreshes, or none where the
+        ! directions are formed in the parameter basis, for the OAO basis
         !
         use otr_density_qn, only: density_qn_oao_type
         use otr_oao, only: oao_type
@@ -4314,14 +4651,21 @@ contains
         ! call routine for the exact eigendecomposition, which has to be refreshed, and
         ! determine if the partition is the density matrix multiplied by the
         ! eigenvectors cached after the call, and for the diagonal approximation of the
-        ! static part, whose eigenbasis is the OAO basis, and determine if it is the
-        ! density matrix itself
-        do i_mode = 1, 2
+        ! static part, whose eigenbasis is the OAO basis, and for the exact
+        ! eigendecomposition, marked as changed again, without the response in the
+        ! preconditioner, which neither refreshes nor uses it, and determine if none is
+        ! returned, the partition being the density matrix the object holds
+        do i_mode = 1, 3
             if (i_mode == 1) then
                 mode = "exact eigendecomposition"
-            else
+            else if (i_mode == 2) then
                 mode = "diagonal approximation"
                 oao%settings%static_hess_eigen = "diagonal"
+            else
+                mode = "exact eigendecomposition without the response"
+                oao%settings%static_hess_eigen = "exact"
+                oao%hess_eigen_stale = .true.
+                density_qn%settings%precond_response = .false.
             end if
             call density_qn%ov_partition(partition, error)
             if (error /= 0) then
@@ -4335,6 +4679,25 @@ contains
                     "Eigendecomposition not refreshed."
                 test_ov_partition_density_qn_oao = .false.
             end if
+            if (i_mode == 3 .and. .not. oao%hess_eigen_stale) then
+                write(stderr, *) "test_ov_partition_density_qn_oao failed: "// &
+                    "Eigendecomposition refreshed for the "//mode//"."
+                test_ov_partition_density_qn_oao = .false.
+            end if
+            if (i_mode > 1) then
+                if (allocated(partition)) then
+                    write(stderr, *) "test_ov_partition_density_qn_oao failed: "// &
+                        "Partition returned for the "//mode//"."
+                    test_ov_partition_density_qn_oao = .false.
+                end if
+                cycle
+            end if
+            if (.not. allocated(partition)) then
+                write(stderr, *) "test_ov_partition_density_qn_oao failed: No "// &
+                    "partition returned for the "//mode//"."
+                test_ov_partition_density_qn_oao = .false.
+                cycle
+            end if
             if (any(shape(partition) /= [n_ao, n_ao, n_particle])) then
                 write(stderr, *) "test_ov_partition_density_qn_oao failed: "// &
                     "Incorrect dimensions for the "//mode//"."
@@ -4342,12 +4705,8 @@ contains
                 cycle
             end if
             do k = 1, n_particle
-                if (i_mode == 1) then
-                    expected(:, :, k) = matmul(oao%dm_oao(:, :, k), &
-                                               oao%hess_eigvecs(:, :, k))
-                else
-                    expected(:, :, k) = oao%dm_oao(:, :, k)
-                end if
+                expected(:, :, k) = matmul(oao%dm_oao(:, :, k), &
+                                           oao%hess_eigvecs(:, :, k))
             end do
             if (.not. is_at_most(norm2(partition - expected), tol)) then
                 write(stderr, *) "test_ov_partition_density_qn_oao failed: "// &
@@ -4365,8 +4724,8 @@ contains
         !
         ! this function tests the subroutine which expresses history columns as packed
         ! columns, the same-irrep entries of the occupied-virtual blocks of the
-        ! difference matrices between the current MOs in the history basis, for the MO
-        ! basis
+        ! difference matrices of the given source channels between the current MOs in
+        ! the history basis, for the MO basis
         !
         use otr_density_qn, only: density_qn_mo_type
         use otr_mo, only: mo_type
@@ -4386,9 +4745,10 @@ contains
         real(rp), target :: mo_coeff(n_ao, n_mo, n_particle), ao_overlap(n_ao, n_ao)
         real(rp), allocatable :: diff(:, :, :, :), partition(:, :, :), full(:, :, :), &
                                  cols(:, :), packed(:, :), expected(:, :)
-        integer(ip), allocatable :: n_occ(:)
-        integer(ip) :: i_case, n_part, j, k
+        integer(ip), allocatable :: n_occ(:), sources(:)
+        integer(ip) :: i_case, n_part, i_sources, source, j, k
         character(len=:), allocatable :: case_name
+        character(len=17) :: sources_name
 
         ! assume tests pass
         test_pack_differences_density_qn_mo = .true.
@@ -4401,15 +4761,15 @@ contains
             n_occ = case_n_occ(:n_part, i_case)
 
             ! set up the MO and density QN objects, a random orthonormal partition of
-            ! every channel and random difference matrices, whose occupied-virtual
-            ! blocks between the partition are independently packed
+            ! every channel and random difference matrices
             ao_overlap = generate_random_ao_overlap(n_ao)
             mo_coeff = generate_random_mo_coeff(ao_overlap, n_mo, n_particle)
             call setup_mo_object(mo, mo_coeff(:, :, :n_part), ao_overlap, n_occ, &
                                  case_irreps(:, :n_part, i_case))
             density_qn = density_qn_mo_type(mo)
             allocate(diff(n_mo, n_mo, n_part, n_list), partition(n_mo, n_mo, n_part), &
-                     full(n_mo, n_mo, n_part), expected(mo%n_param, n_list))
+                     full(n_mo, n_mo, n_part), expected(mo%n_param, n_list), &
+                     cols(n_part * n_mo * (n_mo + 1) / 2, n_list))
             do j = 1, n_part
                 partition(:, :, j) = generate_random_orthogonal_matrix(n_mo)
                 do k = 1, n_list
@@ -4417,30 +4777,43 @@ contains
                 end do
             end do
             do k = 1, n_list
-                do j = 1, n_part
-                    full(:, :, j) = matmul(transpose(partition(:, :, j)), &
-                                           matmul(diff(:, :, j, k), partition(:, :, j)))
-                end do
-                expected(:, k) = ref_pack_ov(full, mo%mo_channels)
-            end do
-
-            ! call routine for the flattened difference matrices and determine if the
-            ! packed columns are correct
-            allocate(cols(n_part * n_mo * (n_mo + 1) / 2, n_list))
-            do k = 1, n_list
                 cols(:, k) = reshape(ref_upper_to_triangle(diff(:, :, :, k)), &
                                      [size(cols, 1)])
             end do
-            call density_qn%pack_differences(cols, partition, packed)
-            if (any(shape(packed) /= shape(expected))) then
-                write(stderr, *) "test_pack_differences_density_qn_mo failed: "// &
-                    "Incorrect dimensions in the "//case_name//" case."
-                test_pack_differences_density_qn_mo = .false.
-            else if (.not. is_at_most(norm2(packed - expected), tol)) then
-                write(stderr, *) "test_pack_differences_density_qn_mo failed: "// &
-                    "Incorrect packed columns in the "//case_name//" case."
-                test_pack_differences_density_qn_mo = .false.
-            end if
+
+            ! call routine for the flattened difference matrices, every channel packed
+            ! from its own and from the source channels in reverse order, and determine
+            ! if the packed columns are the independently packed occupied-virtual
+            ! blocks between the partition of the source channels
+            sources = [(n_part + 1 - j, j=1, n_part)]
+            do i_sources = 1, 2
+                sources_name = &
+                    merge("own channels     ", "reversed channels", i_sources == 1)
+                do k = 1, n_list
+                    do j = 1, n_part
+                        source = merge(j, sources(j), i_sources == 1)
+                        full(:, :, j) = matmul(transpose(partition(:, :, j)), matmul( &
+                            diff(:, :, source, k), partition(:, :, j)))
+                    end do
+                    expected(:, k) = ref_pack_ov(full, mo%mo_channels)
+                end do
+                if (i_sources == 1) then
+                    call density_qn%pack_differences(cols, partition, packed)
+                else
+                    call density_qn%pack_differences(cols, partition, packed, sources)
+                end if
+                if (any(shape(packed) /= shape(expected))) then
+                    write(stderr, *) "test_pack_differences_density_qn_mo failed: "// &
+                        "Incorrect dimensions in the "//case_name//" case from the "// &
+                        trim(sources_name)//"."
+                    test_pack_differences_density_qn_mo = .false.
+                else if (.not. is_at_most(norm2(packed - expected), tol)) then
+                    write(stderr, *) "test_pack_differences_density_qn_mo failed: "// &
+                        "Incorrect packed columns in the "//case_name// &
+                        " case from the "//trim(sources_name)//"."
+                    test_pack_differences_density_qn_mo = .false.
+                end if
+            end do
             deallocate(diff, partition, full, cols, expected, mo)
         end do
 
@@ -4449,9 +4822,11 @@ contains
     logical(c_bool) function test_pack_differences_density_qn_oao() bind(C)
         !
         ! this function tests the subroutine which expresses history columns as packed
-        ! columns, the packed projections of the difference matrices onto the
-        ! occupied-virtual and virtual-occupied subspace of the density matrix, rotated
-        ! into the eigenbasis of the static part, for the OAO basis
+        ! columns, the packed projections of the difference matrices of the given
+        ! source channels onto the occupied-virtual and virtual-occupied subspace of
+        ! the density matrix, rotated into the eigenbasis of the static part with a
+        ! partition and with the density matrix the object holds without one, for the
+        ! OAO basis
         !
         use otr_density_qn, only: density_qn_oao_type
         use otr_oao, only: oao_type
@@ -4467,10 +4842,10 @@ contains
 
         type(oao_type), allocatable, target :: oao
         type(density_qn_oao_type) :: density_qn
-        real(rp) :: dm_oao(n_ao, n_ao, n_particle), partition(n_ao, n_ao, n_particle), &
-                    diff(n_ao, n_ao, n_particle, n_list), expected(n_param, n_list), &
+        real(rp), target :: dm_oao(n_ao, n_ao, n_particle)
+        real(rp) :: diff(n_ao, n_ao, n_particle, n_list), expected(n_param, n_list), &
                     cols(n_particle * n_ao * (n_ao + 1) / 2, n_list)
-        real(rp), allocatable :: packed(:, :)
+        real(rp), allocatable :: partition(:, :, :), packed(:, :), source_diff(:, :, :)
         integer(ip) :: i_mode, j, k
         character(len=:), allocatable :: mode
 
@@ -4478,7 +4853,8 @@ contains
         test_pack_differences_density_qn_oao = .true.
 
         ! set up the OAO object with random eigenvectors of the static part, the
-        ! density QN object, random density matrices and random difference matrices
+        ! density QN object pointing at random density matrices and random difference
+        ! matrices
         allocate(oao)
         oao%n_ao = n_ao
         oao%n_particle = n_particle
@@ -4492,6 +4868,7 @@ contains
             end do
         end do
         density_qn = density_qn_oao_type(oao)
+        density_qn%dm_oao => dm_oao
         do k = 1, n_list
             cols(:, k) = reshape(ref_upper_to_triangle(diff(:, :, :, k)), &
                                  [size(cols, 1)])
@@ -4499,31 +4876,39 @@ contains
 
         ! call routine for the flattened difference matrices with the partition of the
         ! exact eigendecomposition, the density matrix multiplied by the eigenvectors,
-        ! and of the diagonal approximation of the static part, the density matrix
-        ! itself, and determine if the packed columns are the independently packed
-        ! projections, rotated into the eigenbasis for the exact eigendecomposition
+        ! every channel packed from its own, and without a partition, every channel
+        ! packed from the source channels in reverse order, and determine if the packed
+        ! columns are the independently packed projections of the source channels,
+        ! rotated into the eigenbasis in the first case
         do i_mode = 1, 2
             if (i_mode == 1) then
-                mode = "exact eigendecomposition"
-            else
-                mode = "diagonal approximation"
-                oao%settings%static_hess_eigen = "diagonal"
-            end if
-            do j = 1, n_particle
-                if (i_mode == 1) then
+                mode = "partition of the exact eigendecomposition"
+                allocate(partition(n_ao, n_ao, n_particle))
+                do j = 1, n_particle
                     partition(:, :, j) = matmul(dm_oao(:, :, j), &
                                                 oao%hess_eigvecs(:, :, j))
-                else
-                    partition(:, :, j) = dm_oao(:, :, j)
-                end if
-            end do
+                end do
+            else
+                mode = "density matrix of the object from the reversed channels"
+                deallocate(partition)
+            end if
             do k = 1, n_list
+                if (i_mode == 2) then
+                    source_diff = diff(:, :, n_particle:1:-1, k)
+                else
+                    source_diff = diff(:, :, :, k)
+                end if
                 expected(:, k) = ref_pack_add_transpose( &
-                    ref_project_ov(diff(:, :, :, k), dm_oao), 1.0_rp, -1.0_rp, n_param)
+                    ref_project_ov(source_diff, dm_oao), 1.0_rp, -1.0_rp, n_param)
                 if (i_mode == 1) expected(:, k) = ref_rotate_eigenbasis_oao( &
                     expected(:, k), oao%hess_eigvecs, n_particle, n_ao, .true.)
             end do
-            call density_qn%pack_differences(cols, partition, packed)
+            if (i_mode == 2) then
+                call density_qn%pack_differences( &
+                    cols, partition, packed, [(n_particle + 1 - j, j=1, n_particle)])
+            else
+                call density_qn%pack_differences(cols, partition, packed)
+            end if
             if (any(shape(packed) /= [n_param, n_list])) then
                 write(stderr, *) "test_pack_differences_density_qn_oao failed: "// &
                     "Incorrect dimensions for the "//mode//"."
@@ -4539,6 +4924,162 @@ contains
         deallocate(oao)
 
     end function test_pack_differences_density_qn_oao
+
+    logical(c_bool) function test_pack_adjoint_density_qn_mo() bind(C)
+        !
+        ! this function tests the function which returns the adjoint of the packing of
+        ! history columns with the partition the object keeps applied to a parameter
+        ! vector, whose element of every unit triangle of a channel is the dot product
+        ! of the independently packed occupied-virtual block of the matrix of the
+        ! triangle with the vector, for the MO basis
+        !
+        use otr_density_qn, only: density_qn_mo_type
+        use otr_mo, only: mo_type
+        use otr_mo_test_reference, only: n_mo, n_cases, case_n_particle, case_n_occ, &
+                                         case_irreps, case_names
+        use otr_common_test_reference, only: n_ao, n_particle
+        use otr_common_unit_tests, only: generate_random_orthogonal_matrix
+        use otr_mo_unit_tests, only: generate_random_ao_overlap, &
+                                     generate_random_mo_coeff, setup_mo_object, &
+                                     ref_pack_ov
+
+        type(mo_type), allocatable, target :: mo
+        type(density_qn_mo_type) :: density_qn
+        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle), ao_overlap(n_ao, n_ao)
+        real(rp), allocatable :: x(:), unit_triangle(:, :), full(:, :, :), &
+                                 adjoint(:, :), expected(:, :)
+        integer(ip), allocatable :: n_occ(:)
+        integer(ip) :: i_case, n_part, n_tri, i, j, l
+        character(len=:), allocatable :: case_name
+
+        ! assume tests pass
+        test_pack_adjoint_density_qn_mo = .true.
+
+        ! size of the triangle of a matrix in the history basis
+        n_tri = n_mo * (n_mo + 1) / 2
+
+        ! loop over every occupation case, with and without symmetry, including
+        ! channels without occupied and without virtual orbitals
+        do i_case = 1, n_cases
+            case_name = trim(case_names(i_case))
+            n_part = case_n_particle(i_case)
+            n_occ = case_n_occ(:n_part, i_case)
+
+            ! set up the MO and density QN objects, the latter keeping a random
+            ! orthonormal partition of every channel, and a random parameter vector
+            ao_overlap = generate_random_ao_overlap(n_ao)
+            mo_coeff = generate_random_mo_coeff(ao_overlap, n_mo, n_particle)
+            call setup_mo_object(mo, mo_coeff(:, :, :n_part), ao_overlap, n_occ, &
+                                 case_irreps(:, :n_part, i_case))
+            density_qn = density_qn_mo_type(mo)
+            allocate(density_qn%partition(n_mo, n_mo, n_part), x(mo%n_param), &
+                     unit_triangle(n_tri, n_part), expected(n_tri, n_part))
+            do j = 1, n_part
+                density_qn%partition(:, :, j) = generate_random_orthogonal_matrix(n_mo)
+            end do
+            call random_number(x)
+
+            ! dot product of the packed occupied-virtual blocks between the partition
+            ! of the matrix of every unit triangle with the vector
+            do j = 1, n_part
+                do i = 1, n_tri
+                    unit_triangle = 0.0_rp
+                    unit_triangle(i, j) = 1.0_rp
+                    full = ref_triangle_to_symm(unit_triangle, n_mo)
+                    do l = 1, n_part
+                        full(:, :, l) = matmul( &
+                            transpose(density_qn%partition(:, :, l)), &
+                            matmul(full(:, :, l), density_qn%partition(:, :, l)))
+                    end do
+                    expected(i, j) = dot_product(ref_pack_ov(full, mo%mo_channels), x)
+                end do
+            end do
+
+            ! call routine and determine if the adjoint is correct
+            adjoint = density_qn%pack_adjoint(x)
+            if (any(shape(adjoint) /= shape(expected))) then
+                write(stderr, *) "test_pack_adjoint_density_qn_mo failed: "// &
+                    "Incorrect dimensions in the "//case_name//" case."
+                test_pack_adjoint_density_qn_mo = .false.
+            else if (.not. is_at_most(norm2(adjoint - expected), tol)) then
+                write(stderr, *) "test_pack_adjoint_density_qn_mo failed: "// &
+                    "Incorrect adjoint in the "//case_name//" case."
+                test_pack_adjoint_density_qn_mo = .false.
+            end if
+            deallocate(x, unit_triangle, expected, mo)
+        end do
+
+    end function test_pack_adjoint_density_qn_mo
+
+    logical(c_bool) function test_pack_adjoint_density_qn_oao() bind(C)
+        !
+        ! this function tests the function which returns the adjoint of the packing of
+        ! history columns with the partition the object keeps applied to a parameter
+        ! vector, whose element of every unit triangle of a channel is the dot product
+        ! of the independently packed projection of the matrix of the triangle onto the
+        ! occupied-virtual and virtual-occupied subspace of the density matrix with the
+        ! vector, for the OAO basis, which keeps none, so that the partition is the
+        ! density matrix the object holds
+        !
+        use otr_density_qn, only: density_qn_oao_type
+        use otr_oao, only: oao_type
+        use otr_oao_test_reference, only: n_param
+        use otr_common_test_reference, only: n_ao, n_particle, n_occ
+        use otr_common_unit_tests, only: generate_random_density_matrix
+        use otr_oao_unit_tests, only: ref_project_ov, ref_pack_add_transpose
+
+        type(oao_type), allocatable, target :: oao
+        type(density_qn_oao_type) :: density_qn
+        real(rp), target :: dm_oao(n_ao, n_ao, n_particle)
+        real(rp) :: x(n_param), unit_triangle(n_ao * (n_ao + 1) / 2, n_particle), &
+                    expected(n_ao * (n_ao + 1) / 2, n_particle)
+        real(rp), allocatable :: adjoint(:, :)
+        integer(ip) :: i, j
+
+        ! assume tests pass
+        test_pack_adjoint_density_qn_oao = .true.
+
+        ! set up the OAO and density QN objects, the latter pointing at random density
+        ! matrices, and a random parameter vector
+        allocate(oao)
+        oao%n_ao = n_ao
+        oao%n_particle = n_particle
+        oao%n_param = n_param
+        density_qn = density_qn_oao_type(oao)
+        do j = 1, n_particle
+            dm_oao(:, :, j) = generate_random_density_matrix(n_ao, n_occ(j))
+        end do
+        density_qn%dm_oao => dm_oao
+        call random_number(x)
+
+        ! dot product of the packed projection of the matrix of every unit triangle
+        ! with the vector
+        do j = 1, n_particle
+            do i = 1, size(unit_triangle, 1, kind=ip)
+                unit_triangle = 0.0_rp
+                unit_triangle(i, j) = 1.0_rp
+                expected(i, j) = dot_product(ref_pack_add_transpose( &
+                    ref_project_ov(ref_triangle_to_symm(unit_triangle, n_ao), dm_oao), &
+                    1.0_rp, -1.0_rp, n_param), x)
+            end do
+        end do
+
+        ! call routine and determine if the adjoint is correct
+        adjoint = density_qn%pack_adjoint(x)
+        if (any(shape(adjoint) /= shape(expected))) then
+            write(stderr, *) "test_pack_adjoint_density_qn_oao failed: Incorrect "// &
+                "dimensions."
+            test_pack_adjoint_density_qn_oao = .false.
+        else if (.not. is_at_most(norm2(adjoint - expected), tol)) then
+            write(stderr, *) "test_pack_adjoint_density_qn_oao failed: Incorrect "// &
+                "adjoint."
+            test_pack_adjoint_density_qn_oao = .false.
+        end if
+
+        ! deallocate OAO object
+        deallocate(oao)
+
+    end function test_pack_adjoint_density_qn_oao
 
     logical(c_bool) function test_packed_channel_rows_density_qn_mo() bind(C)
         !
@@ -4904,19 +5445,21 @@ contains
     logical(c_bool) function test_discard_low_rank_hess_factors() bind(C)
         !
         ! this function tests the subroutine which discards the factors of the low-rank
-        ! part of the approximate Hessian
+        ! part of the approximate Hessian and the partition
         !
         use otr_density_qn, only: density_qn_type, density_qn_oao_type
         use otr_oao, only: oao_type
         use otr_oao_test_reference, only: n_param
+        use otr_common_test_reference, only: n_ao, n_particle
 
         integer(ip), parameter :: n_dirs = 3
 
         type(oao_type), allocatable, target :: oao
         class(density_qn_type), allocatable, target :: density_qn
         integer(ip) :: i_case
-        character(len=26), parameter :: case_names(2) = &
-            [character(len=26) :: "with projection directions", "without them"]
+        character(len=40), parameter :: case_names(2) = &
+            [character(len=40) :: "with projection directions and partition", &
+             "without them"]
 
         ! assume tests pass
         test_discard_low_rank_hess_factors = .true.
@@ -4926,16 +5469,20 @@ contains
         oao%n_param = n_param
         allocate(density_qn, source=density_qn_oao_type(oao))
 
-        ! call routine for factors with and without projection directions held apart
-        ! and determine if every factor is discarded
+        ! call routine for factors with projection directions held apart and with the
+        ! partition, which the Hessian linear transformation forms the directions with
+        ! without the response in the preconditioner, and for factors without either,
+        ! and determine if every factor and the partition are discarded
         do i_case = 1, size(case_names)
             allocate(density_qn%expansion_dirs(n_param, n_dirs), &
                      density_qn%coupling_matrix(n_dirs, n_dirs))
-            if (i_case == 1) allocate(density_qn%projection_dirs(n_param, n_dirs))
+            if (i_case == 1) allocate(density_qn%projection_dirs(n_param, n_dirs), &
+                                      density_qn%partition(n_ao, n_ao, n_particle))
             call density_qn%discard_low_rank_hess_factors()
             if (allocated(density_qn%expansion_dirs) .or. &
                 allocated(density_qn%projection_dirs) .or. &
-                allocated(density_qn%coupling_matrix)) then
+                allocated(density_qn%coupling_matrix) .or. &
+                allocated(density_qn%partition)) then
                 write(stderr, *) "test_discard_low_rank_hess_factors failed: "// &
                     "Factors not discarded "//trim(case_names(i_case))//"."
                 test_discard_low_rank_hess_factors = .false.
@@ -4946,6 +5493,164 @@ contains
         deallocate(density_qn, oao)
 
     end function test_discard_low_rank_hess_factors
+
+    logical(c_bool) function test_low_rank_columns() bind(C)
+        !
+        ! this function tests the subroutine which returns the columns the directions
+        ! of the low-rank part of the approximate Hessian are rebased from, which hands
+        ! the history columns, the partition and the source channels to the packing and
+        ! passes on what it returns or, without the response in the preconditioner,
+        ! returns the coefficients of the quantity of every entry and channel over the
+        ! history differences, for the closed and the open shell
+        !
+        use otr_density_qn, only: coulomb_quantity, exchange_quantity, &
+                                  nonlinear_quantity, linear_quantity, n_quantities
+
+        integer(ip), parameter :: n_list = 3, n_rows = 5, n_hist = 2
+
+        type(recording_density_qn_type), target :: density_qn
+        type(recording_basis_type), target :: basis
+        real(rp) :: cols(n_rows, n_list)
+        real(rp), allocatable :: partition(:, :, :), columns(:, :), expected(:, :)
+        integer(ip), allocatable :: sources(:)
+        integer(ip) :: n_part, i_quantity, quantity, i_sources, source, k, i
+        character(len=:), allocatable :: case_name
+
+        ! assume tests pass
+        test_low_rank_columns = .true.
+
+        ! set up the density QN object with a history and a recording orbital basis,
+        ! random history columns and a random partition
+        density_qn%orbitals => basis
+        allocate(density_qn%history(n_list), partition(n_hist, n_hist, 2))
+        call random_number(cols)
+        call random_number(partition)
+
+        ! call routine with the response in the preconditioner, with and without source
+        ! channels, and determine if the history columns, the partition and the source
+        ! channels are handed to the packing and its result is passed on
+        basis%n_particle = 2
+        do i_sources = 1, 2
+            if (i_sources == 1) then
+                call density_qn%low_rank_columns(coulomb_quantity, cols, partition, &
+                                                 columns, [2_ip, 1_ip])
+            else
+                call density_qn%low_rank_columns(coulomb_quantity, cols, partition, &
+                                                 columns)
+            end if
+            if (.not. allocated(received_cols) .or. &
+                .not. allocated(received_partition)) then
+                write(stderr, *) "test_low_rank_columns failed: Packing not called."
+                test_low_rank_columns = .false.
+                return
+            end if
+            if (.not. all(is_close(received_cols, cols, 0.0_rp)) .or. &
+                .not. all(is_close(received_partition, partition, 0.0_rp))) then
+                write(stderr, *) "test_low_rank_columns failed: History columns or "// &
+                    "partition not handed to the packing."
+                test_low_rank_columns = .false.
+            end if
+            if (i_sources == 1) then
+                if (.not. allocated(received_sources)) then
+                    write(stderr, *) "test_low_rank_columns failed: Source "// &
+                        "channels not handed to the packing."
+                    test_low_rank_columns = .false.
+                else if (any(received_sources /= [2_ip, 1_ip])) then
+                    write(stderr, *) "test_low_rank_columns failed: Source "// &
+                        "channels not handed to the packing."
+                    test_low_rank_columns = .false.
+                end if
+            else if (allocated(received_sources)) then
+                write(stderr, *) "test_low_rank_columns failed: Source channels "// &
+                    "handed to the packing without any given."
+                test_low_rank_columns = .false.
+            end if
+            if (.not. all(is_close(columns, 3.0_rp * cols, 0.0_rp))) then
+                write(stderr, *) "test_low_rank_columns failed: Result of the "// &
+                    "packing not passed on."
+                test_low_rank_columns = .false.
+            end if
+            deallocate(received_cols, received_partition)
+        end do
+
+        ! call routine without the response in the preconditioner for a quantity of its
+        ! own and for the linear potential, with every channel taken from its own and,
+        ! in the open shell, from the other channel, and determine if the column of
+        ! every entry holds one at the row of the entry, the source channel, the
+        ! quantity and the channel, for the linear potential one at the Coulomb and
+        ! minus one at the exact-exchange potential, without handing anything to the
+        ! packing
+        density_qn%settings%precond_response = .false.
+        do n_part = 1, 2
+            basis%n_particle = n_part
+            sources = [(n_part + 1 - i, i=1, n_part)]
+            do i_quantity = 1, 2
+                quantity = merge(nonlinear_quantity, linear_quantity, i_quantity == 1)
+                do i_sources = 1, n_part
+                    case_name = trim(merge("non-linear", "linear    ", &
+                                           i_quantity == 1))//" potential with "// &
+                                trim(merge("own    ", "swapped", i_sources == 1))// &
+                                " channels in the "// &
+                                trim(merge("closed", "open  ", n_part == 1))//" shell"
+                    allocate(expected(n_list * n_part * n_quantities * n_part, n_list))
+                    expected = 0.0_rp
+                    do k = 1, n_list
+                        do i = 1, n_part
+                            source = merge(i, sources(i), i_sources == 1)
+                            if (quantity == linear_quantity) then
+                                expected(coeff_row(k, source, coulomb_quantity, i), &
+                                         k) = 1.0_rp
+                                expected(coeff_row(k, source, exchange_quantity, i), &
+                                         k) = -1.0_rp
+                            else
+                                expected(coeff_row(k, source, quantity, i), k) = 1.0_rp
+                            end if
+                        end do
+                    end do
+                    if (i_sources == 1) then
+                        call density_qn%low_rank_columns(quantity, cols, partition, &
+                                                         columns)
+                    else
+                        call density_qn%low_rank_columns(quantity, cols, partition, &
+                                                         columns, sources)
+                    end if
+                    if (allocated(received_cols)) then
+                        write(stderr, *) "test_low_rank_columns failed: Packing "// &
+                            "called for "//case_name//"."
+                        test_low_rank_columns = .false.
+                        deallocate(received_cols, received_partition)
+                    end if
+                    if (any(shape(columns) /= shape(expected))) then
+                        write(stderr, *) "test_low_rank_columns failed: Incorrect "// &
+                            "dimensions for "//case_name//"."
+                        test_low_rank_columns = .false.
+                    else if (.not. all(is_close(columns, expected, 0.0_rp))) then
+                        write(stderr, *) "test_low_rank_columns failed: Incorrect "// &
+                            "coefficients for "//case_name//"."
+                        test_low_rank_columns = .false.
+                    end if
+                    deallocate(expected)
+                end do
+            end do
+        end do
+
+    contains
+
+        integer(ip) function coeff_row(i_entry, i_source, i_quantity, i_channel)
+            !
+            ! this function returns the row of the coefficient of a quantity of a
+            ! source channel of a history entry for a channel, the entry running
+            ! fastest and the channel slowest
+            !
+            integer(ip), intent(in) :: i_entry, i_source, i_quantity, i_channel
+
+            coeff_row = i_entry + n_list * ( &
+                (i_source - 1) + &
+                n_part * ((i_quantity - 1) + n_quantities * (i_channel - 1)))
+
+        end function coeff_row
+
+    end function test_low_rank_columns
 
     logical(c_bool) function test_store_low_rank_dirs() bind(C)
         !
@@ -4962,15 +5667,15 @@ contains
 
         type(test_context_type), target :: context
         integer(ip), parameter :: n_raw = 4, n_linear = 4, n_nonlinear = 2, &
-                                  n_half = n_linear / 2
+                                  n_half = n_linear / 2, n_rows = n_param + 1
         integer(ip), parameter :: &
             map_dm(n_linear) = [3, 1, 4, 2], map_first(n_half) = [2, 4], &
             map_second(n_half) = [1, 3], map_nonlinear(n_nonlinear) = [4, 2]
 
         type(oao_type), allocatable, target :: oao
         class(density_qn_type), allocatable, target :: density_qn
-        real(rp) :: raw_dm(n_param, n_raw), raw_linear(n_param, n_raw), &
-                    raw_dm_nonlinear(n_param, n_raw), raw_nonlinear(n_param, n_raw), &
+        real(rp) :: raw_dm(n_rows, n_raw), raw_linear(n_rows, n_raw), &
+                    raw_dm_nonlinear(n_rows, n_raw), raw_nonlinear(n_rows, n_raw), &
                     chol_dm(n_linear, n_linear), chol_first(n_half, n_half), &
                     chol_second(n_half, n_half), &
                     chol_nonlinear(n_nonlinear, n_nonlinear)
@@ -4983,9 +5688,11 @@ contains
         ! assume tests pass
         test_store_low_rank_dirs = .true.
 
-        ! generate the random packed columns of every block and the Cholesky factors of
-        ! the orthonormalized bases they are rebased into, of the linear potential
-        ! difference directions for two parts
+        ! generate the random columns of every block, with one row more than there are
+        ! parameters, as the coefficients of the directions over the history
+        ! differences can have, and the Cholesky factors of the orthonormalized bases
+        ! they are rebased into, of the linear potential difference directions for two
+        ! parts
         call random_number(raw_dm)
         call random_number(raw_linear)
         call random_number(raw_dm_nonlinear)
@@ -5076,7 +5783,8 @@ contains
                 chol_nonlinear)
 
             ! determine if the expansion directions and, for standard ARH alone, the
-            ! projection directions are allocated for the numbers of directions
+            ! projection directions are allocated for the rows of the columns and the
+            ! numbers of directions
             if (.not. allocated(density_qn%expansion_dirs) .or. ( &
                 allocated(density_qn%projection_dirs) .neqv. case_qn_method == "arh")) &
                 then
@@ -5085,14 +5793,14 @@ contains
                 test_store_low_rank_dirs = .false.
                 cycle
             end if
-            if (any(shape(density_qn%expansion_dirs) /= [n_param, n_dirs])) then
+            if (any(shape(density_qn%expansion_dirs) /= [n_rows, n_dirs])) then
                 write(stderr, *) "test_store_low_rank_dirs failed: Incorrect "// &
                     "dimensions of the expansion directions for "//case_qn_method//"."
                 test_store_low_rank_dirs = .false.
                 cycle
             end if
             if (case_qn_method == "arh") then
-                if (any(shape(density_qn%projection_dirs) /= [n_param, n_dirs])) then
+                if (any(shape(density_qn%projection_dirs) /= [n_rows, n_dirs])) then
                     write(stderr, *) "test_store_low_rank_dirs failed: Incorrect "// &
                         "dimensions of the projection directions for arh."
                     test_store_low_rank_dirs = .false.
@@ -5164,8 +5872,8 @@ contains
         logical function rebased_into(dirs, first, raw, map, chol)
             !
             ! this function returns whether the columns of a set of directions after
-            ! the given one hold the given packed columns gathered and reordered by map
-            ! and rebased by the Cholesky factor, which right-multiplying by it undoes
+            ! the given one hold the given columns gathered and reordered by map and
+            ! rebased by the Cholesky factor, which right-multiplying by it undoes
             !
             real(rp), intent(in) :: dirs(:, :), raw(:, :), chol(:, :)
             integer(ip), intent(in) :: first, map(:)
@@ -6512,10 +7220,12 @@ contains
 
     logical(c_bool) function test_difference_columns() bind(C)
         !
-        ! this function tests the subroutine which returns the history columns of the
-        ! requested quantities, the triangles of the differences of the history entries
-        ! from the current point in their order
+        ! this function tests the subroutine which returns the history columns of a
+        ! quantity, which hands every history entry and the quantity to the reading of
+        ! the difference, writes what it returns into the column of the entry and
+        ! passes on its error
         !
+        use otr_density_qn, only: linear_quantity
         use otr_common_test_reference, only: n_particle
 
         integer(ip), parameter :: n_hist = 3, n_tri = n_hist * (n_hist + 1) / 2, &
@@ -6523,16 +7233,74 @@ contains
 
         type(mock_orbital_basis_type), target :: basis
         type(recording_density_qn_type) :: density_qn
-        real(rp) :: entries(n_tri, n_particle, n_list, 4), &
-                    current(n_tri, n_particle, 4), &
-                    expected(n_tri, n_particle, n_list, 5)
-        real(rp), allocatable :: dm_cols(:, :), v_coulomb_cols(:, :), &
-                                 v_exchange_cols(:, :), v_nonlinear_cols(:, :), &
-                                 v_linear_cols(:, :)
-        integer(ip) :: k, error
+        real(rp) :: expected(n_tri * n_particle, n_list)
+        real(rp), allocatable :: cols(:, :)
+        integer(ip) :: i, k, error
 
         ! assume tests pass
         test_difference_columns = .true.
+
+        ! set up the recording density QN object for orbitals of every particle channel
+        ! with a history
+        basis%n_particle = n_particle
+        density_qn%orbitals => basis
+        density_qn%n_hist = n_hist
+        allocate(density_qn%history(n_list))
+
+        ! call routine and determine if the column of every entry holds the difference
+        ! read for the entry and the quantity
+        do k = 1, n_list
+            expected(:, k) = [(real(i, kind=rp), i=1, n_tri * n_particle)] + &
+                             100.0_rp * real(k, kind=rp) + &
+                             1000.0_rp * real(linear_quantity, kind=rp)
+        end do
+        call density_qn%difference_columns(linear_quantity, cols, error)
+        if (error /= 0) then
+            write(stderr, *) "test_difference_columns failed: Produced error."
+            test_difference_columns = .false.
+        else if (any(shape(cols) /= shape(expected))) then
+            write(stderr, *) "test_difference_columns failed: Incorrect dimensions."
+            test_difference_columns = .false.
+        else if (.not. all(is_close(cols, expected, 0.0_rp))) then
+            write(stderr, *) "test_difference_columns failed: Differences not "// &
+                "written into the columns of their entries."
+            test_difference_columns = .false.
+        end if
+
+        ! call routine with a failing reading and determine if its error is passed on
+        density_qn%error = 1
+        call density_qn%difference_columns(linear_quantity, cols, error)
+        if (error /= 1) then
+            write(stderr, *) "test_difference_columns failed: Error of the reading "// &
+                "not passed on."
+            test_difference_columns = .false.
+        end if
+
+    end function test_difference_columns
+
+    logical(c_bool) function test_read_difference() bind(C)
+        !
+        ! this function tests the subroutine which returns the triangles of the
+        ! difference of a quantity of a history entry from that of the current point
+        !
+        use otr_density_qn, only: density_qn_mo_type, dm_quantity, linear_quantity
+        use otr_common_test_reference, only: n_particle
+
+        integer(ip), parameter :: n_hist = 3, n_tri = n_hist * (n_hist + 1) / 2, &
+                                  n_list = 2
+        character(len=24), parameter :: quantity_names(5) = &
+            [character(len=24) :: "density matrix", "Coulomb potential", &
+             "exact-exchange potential", "non-linear potential", "linear potential"]
+
+        type(mock_orbital_basis_type), target :: basis
+        type(density_qn_mo_type) :: density_qn
+        real(rp) :: &
+            entries(n_tri, n_particle, n_list, 4), current(n_tri, n_particle, 4), &
+            expected(n_tri, n_particle, n_list, 5), difference(n_tri, n_particle)
+        integer(ip) :: quantity, k, error
+
+        ! assume tests pass
+        test_read_difference = .true.
 
         ! set up the density QN object for orbitals of every particle channel with a
         ! history of random triangles and random triangles of the current density
@@ -6558,58 +7326,25 @@ contains
         density_qn%v_exchange = current(:, :, 3)
         density_qn%v_nonlinear = current(:, :, 4)
 
-        ! call routine for every quantity and determine if the columns are the
-        ! flattened differences
-        call density_qn%difference_columns( &
-            dm=dm_cols, v_coulomb=v_coulomb_cols, v_exchange=v_exchange_cols, &
-            v_nonlinear=v_nonlinear_cols, v_linear=v_linear_cols, error=error)
-        if (error /= 0) then
-            write(stderr, *) "test_difference_columns failed: Produced error."
-            test_difference_columns = .false.
-            return
-        end if
-        call check_columns(dm_cols, 1_ip, "density matrix")
-        call check_columns(v_coulomb_cols, 2_ip, "Coulomb potential")
-        call check_columns(v_exchange_cols, 3_ip, "exact-exchange potential")
-        call check_columns(v_nonlinear_cols, 4_ip, "non-linear potential")
-        call check_columns(v_linear_cols, 5_ip, "linear potential")
+        ! call routine for every quantity of every entry and determine if the
+        ! difference is correct
+        do quantity = dm_quantity, linear_quantity
+            do k = 1, n_list
+                call density_qn%read_difference(k, quantity, difference, error)
+                if (error /= 0) then
+                    write(stderr, *) "test_read_difference failed: Produced error "// &
+                        "for the "//trim(quantity_names(quantity))//"."
+                    test_read_difference = .false.
+                else if (.not. is_at_most( &
+                    norm2(difference - expected(:, :, k, quantity)), tol)) then
+                    write(stderr, *) "test_read_difference failed: Incorrect "// &
+                        "difference for the "//trim(quantity_names(quantity))//"."
+                    test_read_difference = .false.
+                end if
+            end do
+        end do
 
-        ! call routine for the linear potential alone, as the ARH family does, and
-        ! determine if its columns are returned without the other quantities
-        deallocate(v_linear_cols)
-        call density_qn%difference_columns(v_linear=v_linear_cols, error=error)
-        call check_columns(v_linear_cols, 5_ip, "linear potential alone")
-
-    contains
-
-        subroutine check_columns(cols, i_quantity, quantity_name)
-            !
-            ! this subroutine checks the columns returned for a quantity against its
-            ! flattened differences
-            !
-            real(rp), intent(in), allocatable :: cols(:, :)
-            integer(ip), intent(in) :: i_quantity
-            character(len=*), intent(in) :: quantity_name
-
-            if (.not. allocated(cols)) then
-                write(stderr, *) "test_difference_columns failed: No columns "// &
-                    "returned for the "//quantity_name//"."
-                test_difference_columns = .false.
-            else if (any(shape(cols) /= [n_tri * n_particle, n_list])) then
-                write(stderr, *) "test_difference_columns failed: Incorrect "// &
-                    "dimensions for the "//quantity_name//"."
-                test_difference_columns = .false.
-            else if (.not. is_at_most( &
-                norm2(cols - reshape(expected(:, :, :, i_quantity), &
-                                     [n_tri * n_particle, n_list])), tol)) then
-                write(stderr, *) "test_difference_columns failed: Incorrect "// &
-                    "columns for the "//quantity_name//"."
-                test_difference_columns = .false.
-            end if
-
-        end subroutine check_columns
-
-    end function test_difference_columns
+    end function test_read_difference
 
     logical(c_bool) function test_read_entry() bind(C)
         !

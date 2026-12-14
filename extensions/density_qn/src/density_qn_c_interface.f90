@@ -45,7 +45,7 @@ module otr_density_qn_c_interface
     ! derived type for density QN settings
     type, bind(C) :: density_qn_settings_type_c
         type(c_funptr) :: logger
-        logical(c_bool) :: initialized, history_on_disk
+        logical(c_bool) :: initialized, history_on_disk, precond_response
         integer(c_ip) :: verbose
         character(kind=c_char) :: qn_method(kw_len + 1)
         type(c_ptr) :: context
@@ -310,8 +310,9 @@ contains
                 settings%logger => null()
             end if
 
-            ! convert logical
+            ! convert logicals
             settings%history_on_disk = logical(settings_c%history_on_disk)
+            settings%precond_response = logical(settings_c%precond_response)
 
             ! convert integers
             settings%verbose = int(settings_c%verbose, kind=ip)
@@ -339,8 +340,9 @@ contains
         ! callback functions cannot be converted
         settings_c%logger = c_null_funptr
 
-        ! convert logical
+        ! convert logicals
         settings_c%history_on_disk = logical(settings%history_on_disk, kind=c_bool)
+        settings_c%precond_response = logical(settings%precond_response, kind=c_bool)
 
         ! convert integers
         settings_c%verbose = int(settings%verbose, kind=c_ip)
