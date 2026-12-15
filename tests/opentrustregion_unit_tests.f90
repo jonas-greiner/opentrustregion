@@ -58,11 +58,18 @@ module opentrustregion_unit_tests
         [0.35_rp, 0.59_rp, 0.48_rp, 0.40_rp, 0.31_rp, 0.32_rp]
     real(rp), parameter :: distant_point(n_param) = &
         [0.9_rp, 0.1_rp, 0.7_rp, 0.2_rp, 0.6_rp, 0.4_rp]
-    real(rp), parameter :: negative_curvature_point(n_param) = &
-        [0.29_rp, 0.47_rp, 0.66_rp, 0.41_rp, 0.23_rp, 0.26_rp]
 
-    ! dimension of the reduced space of subproblems
+    ! dimension of the reduced space of subproblems and Hessians in this space, whose
+    ! first basis vector is the gradient direction
     integer(ip), parameter :: n_trial = 3
+    real(rp), parameter :: positive_definite_hess(n_trial, n_trial) = &
+        reshape([4.0_rp, 1.0_rp, 0.5_rp, &
+                 1.0_rp, 3.0_rp, -1.0_rp, &
+                 0.5_rp, -1.0_rp, 5.0_rp], [n_trial, n_trial])
+    real(rp), parameter :: indefinite_hess(n_trial, n_trial) = &
+        reshape([2.0_rp, 1.0_rp, 0.5_rp, &
+                 1.0_rp, -2.0_rp, -1.0_rp, &
+                 0.5_rp, -1.0_rp, 3.0_rp], [n_trial, n_trial])
 
     real(c_rp), bind(C, name="hartmann6d_minimum1") :: minimum1_c(n_param) = minimum1
     real(c_rp), bind(C, name="hartmann6d_saddle_point") :: saddle_point_c(n_param) = &
@@ -2518,60 +2525,20 @@ contains
 
     end subroutine setup_double_well_state_context
 
-    subroutine setup_reduced_space(vars, grad, grad_norm, red_space_basis, &
-                                   red_space_hess)
+    subroutine setup_hard_case(hess_diag, grad_norm, red_space_hess)
         !
-        ! this subroutine sets up the reduced space of the subproblem at a point of the
-        ! Hartmann 6D function, the gradient, an orthonormal basis which starts with
-        ! the gradient direction and continues with the leading unit vectors and the
-        ! Hessian in this basis
-        !
-        real(rp), intent(in) :: vars(:)
-        real(rp), intent(out) :: grad(:), grad_norm, red_space_basis(:, :), &
-                                 red_space_hess(:, :)
-
-        integer(ip) :: i, j
-
-        ! calculate gradient
-        call hartmann6d_gradient(vars, grad)
-        grad_norm = norm2(grad)
-
-        ! orthonormalize the leading unit vectors against the gradient direction
-        red_space_basis = 0.0_rp
-        red_space_basis(:, 1) = grad / grad_norm
-        do i = 2, size(red_space_basis, 2)
-            red_space_basis(i - 1, i) = 1.0_rp
-            do j = 1, i - 1
-                red_space_basis(:, i) = red_space_basis(:, i) - dot_product( &
-                    red_space_basis(:, i), red_space_basis(:, j)) * &
-                                        red_space_basis(:, j)
-            end do
-            red_space_basis(:, i) = red_space_basis(:, i) / norm2(red_space_basis(:, i))
-        end do
-
-        ! project Hessian onto the basis
-        red_space_hess = matmul(transpose(red_space_basis), &
-                                matmul(hartmann6d_hessian(vars), red_space_basis))
-
-    end subroutine setup_reduced_space
-
-    subroutine setup_hard_case(hess_diag, red_space_basis, grad_norm, red_space_hess)
-        !
-        ! this subroutine sets up the reduced space of a hard case of the subproblem,
-        ! a basis of the leading unit vectors, since the hard case step assumes an
-        ! orthonormal basis, a unit gradient norm and a diagonal Hessian, whose lowest
-        ! eigenvalue is negative and has no eigenvector along the gradient direction,
-        ! the first basis vector
+        ! this subroutine sets up the reduced space of a hard case of the subproblem, a
+        ! unit gradient norm and a diagonal Hessian, whose lowest eigenvalue is
+        ! negative and has no eigenvector along the gradient direction, the first basis
+        ! vector
         !
         real(rp), intent(in) :: hess_diag(:)
-        real(rp), intent(out) :: red_space_basis(:, :), grad_norm, red_space_hess(:, :)
+        real(rp), intent(out) :: grad_norm, red_space_hess(:, :)
 
         integer(ip) :: i
 
-        red_space_basis = 0.0_rp
         red_space_hess = 0.0_rp
         do i = 1, size(hess_diag)
-            red_space_basis(i, i) = 1.0_rp
             red_space_hess(i, i) = hess_diag(i)
         end do
         grad_norm = 1.0_rp
@@ -4907,31 +4874,23 @@ contains
 
         character(len=*), parameter :: case_names(3) = &
             [character(len=10) :: "symmetric", "asymmetric", "singular"]
-        real(rp) :: red_space_basis(n_param, n_trial), grad(n_param), grad_norm, &
-                    red_space_hess(n_trial, n_trial), &
-                    symm_red_space_hess(n_trial, n_trial), eigvals(n_trial), &
+        real(rp), parameter :: grad_norm = 1.0_rp
+        real(rp) :: red_space_hess(n_trial, n_trial), eigvals(n_trial), &
                     eigvals_im(n_trial), right_eigvecs(n_trial, n_trial), &
-                    left_eigvecs(n_trial, n_trial), solution(n_param), &
-                    red_space_solution(n_trial)
+                    left_eigvecs(n_trial, n_trial), red_space_solution(n_trial)
         integer(ip) :: i_case
 
         ! assume tests pass
         test_newton_step = .true.
 
-        ! set up the reduced space near a minimum, where its Hessian is positive
-        ! definite
-        call setup_reduced_space(near_minimum, grad, grad_norm, red_space_basis, &
-                                 symm_red_space_hess)
-
-        ! perform the Newton step with the eigendecomposition of the reduced space
+        ! perform the Newton step with the eigendecomposition of the positive definite
         ! Hessian, of this Hessian made asymmetric and of this Hessian with the last
         ! basis vector, which has no gradient component, decoupled with a vanishing
         ! eigenvalue, whose eigenvector is given a gradient component at the level of
         ! rounding errors, along which the step then has no component, and determine
-        ! whether it solves the Newton equation in the reduced space and is returned in
-        ! the full space
+        ! whether it solves the Newton equation in the reduced space
         do i_case = 1, size(case_names)
-            red_space_hess = symm_red_space_hess
+            red_space_hess = positive_definite_hess
             if (i_case == 1) then
                 call ref_symm_mat_diag(red_space_hess, eigvals, right_eigvecs)
                 left_eigvecs = right_eigvecs
@@ -4951,19 +4910,13 @@ contains
                 left_eigvecs = right_eigvecs
                 left_eigvecs(1, n_trial) = 1e-16_rp
             end if
-            call newton_step(grad_norm, red_space_basis, eigvals, right_eigvecs, &
-                             left_eigvecs, solution, red_space_solution)
-            if (.not. is_at_most(norm2(matmul(red_space_basis, matmul( &
-                red_space_hess, red_space_solution)) + grad), tol)) then
+            call newton_step(grad_norm, eigvals, right_eigvecs, left_eigvecs, &
+                             red_space_solution)
+            if (.not. is_at_most(norm2(matmul(red_space_hess, red_space_solution) + &
+                                       [grad_norm, 0.0_rp, 0.0_rp]), tol)) then
                 write(stderr, *) "test_newton_step failed: Newton step does not "// &
                     "satisfy Newton equation for "//trim(case_names(i_case))// &
                     " Hessian."
-                test_newton_step = .false.
-            end if
-            if (.not. all(is_close(solution, &
-                                   matmul(red_space_basis, red_space_solution)))) then
-                write(stderr, *) "test_newton_step failed: Full space solution not "// &
-                    "correct for "//trim(case_names(i_case))//" Hessian."
                 test_newton_step = .false.
             end if
         end do
@@ -4975,17 +4928,18 @@ contains
         ! this function tests the augmented Hessian bisection subroutine
         !
         use opentrustregion_core, only: solver_settings_type, bisection_ah
-        use, intrinsic :: ieee_arithmetic, only: ieee_is_nan
 
+        character(len=*), parameter :: case_names(3) = &
+            [character(len=19) :: "indefinite", "positive-definite", &
+             "strongly indefinite"]
         type(solver_settings_type) :: settings
-        real(rp) :: red_space_basis(n_param, n_trial), grad(n_param), grad_norm, &
-                    red_space_hess(n_trial, n_trial), red_space_hess_eigvals(n_trial), &
+        real(rp) :: grad_norm, red_space_hess(n_trial, n_trial), &
+                    red_space_hess_eigvals(n_trial), &
                     red_space_hess_left_eigvecs(n_trial, n_trial), &
-                    red_space_hess_right_eigvecs(n_trial, n_trial), solution(n_param), &
+                    red_space_hess_right_eigvecs(n_trial, n_trial), &
                     red_space_solution(n_trial), trust_radius, mu, &
-                    grad_coupled_component, newton_solution(n_param), &
-                    newton_red_space_solution(n_trial)
-        integer(ip) :: error, i
+                    grad_coupled_component, newton_red_space_solution(n_trial)
+        integer(ip) :: error, i_case
         type(test_context_type), target :: context
 
         ! assume tests pass
@@ -4994,100 +4948,63 @@ contains
         ! setup settings object
         call setup_settings(settings, context)
 
-        ! set up the reduced space at a point with strong negative curvature
-        trust_radius = 1.0_rp
-        call setup_reduced_space(negative_curvature_point, grad, grad_norm, &
-                                 red_space_basis, red_space_hess)
-        call ref_symm_mat_diag(red_space_hess, red_space_hess_eigvals, &
-                               red_space_hess_right_eigvecs)
-        red_space_hess_left_eigvecs = red_space_hess_right_eigvecs
-
-        ! perform bisection, check whether error has occurred and determine whether
-        ! resulting solution is correct in reduced and full space and respects target
-        ! trust radius
-        call bisection_ah(red_space_hess, grad_norm, red_space_basis, &
-                          red_space_hess_eigvals, red_space_hess_right_eigvecs, &
-                          red_space_hess_left_eigvecs, trust_radius, solution, &
-                          red_space_solution, mu, settings, error)
-        if (error /= 0) then
-            write(stderr, *) "test_bisection_ah failed: Produced error."
-            test_bisection_ah = .false.
-        end if
-        if (.not. is_close(norm2(solution), trust_radius)) then
-            write(stderr, *) "test_bisection_ah failed: Solution does not respect "// &
-                "trust radius."
-            test_bisection_ah = .false.
-        end if
-        if (.not. is_at_most( &
-            norm2(matmul(red_space_basis, matmul(red_space_hess, red_space_solution) - &
-                         mu * red_space_solution) + grad), tol)) then
-            write(stderr, *) "test_bisection_ah failed: Step does not satisfy "// &
-                "level-shifted Newton equation."
-            test_bisection_ah = .false.
-        end if
-        if (.not. all(is_close(solution, &
-                               matmul(red_space_basis, red_space_solution)))) then
-            write(stderr, *) "test_bisection_ah failed: Full space solution not "// &
-                "correct for symmetric Hessian."
-            test_bisection_ah = .false.
-        end if
-        if (.not. is_below(mu, minval(red_space_hess_eigvals))) then
-            write(stderr, *) "test_bisection_ah failed: Level shift not below "// &
-                "lowest reduced space Hessian eigenvalue."
-            test_bisection_ah = .false.
-        end if
-
-        ! set up a reduced space Hessian in an orthonormal basis with a negative
-        ! eigenvalue whose eigenvector lies along the gradient and which is large
-        ! compared to the gradient, so that the step at the starting alpha is longer
-        ! than the trust radius and alpha has to be increased repeatedly to bracket the
-        ! trust radius
-        red_space_basis = 0.0_rp
-        red_space_hess = 0.0_rp
-        do i = 1, n_trial
-            red_space_basis(i, i) = 1.0_rp
+        ! perform bisection for the indefinite Hessian, for the positive definite
+        ! Hessian with a trust radius below its Newton step, for which the step at the
+        ! starting alpha is shorter than the trust radius and alpha has to be
+        ! decreased, and for a Hessian with a negative eigenvalue whose eigenvector
+        ! lies along the gradient and which is large compared to the gradient, for
+        ! which alpha has to be increased repeatedly, and check whether the solution
+        ! respects the trust radius and satisfies the level-shifted Newton equation
+        ! with a negative level shift below the lowest eigenvalue
+        do i_case = 1, size(case_names)
+            if (i_case == 1) then
+                red_space_hess = indefinite_hess
+                grad_norm = 1.0_rp
+                trust_radius = 1.0_rp
+            else if (i_case == 2) then
+                red_space_hess = positive_definite_hess
+                grad_norm = 1.0_rp
+                trust_radius = 0.2_rp
+            else
+                red_space_hess = 0.0_rp
+                red_space_hess(1, 1) = -10.0_rp
+                red_space_hess(2, 2) = 2.0_rp
+                red_space_hess(3, 3) = 3.0_rp
+                grad_norm = 0.1_rp
+                trust_radius = 0.5_rp
+            end if
+            call ref_symm_mat_diag(red_space_hess, red_space_hess_eigvals, &
+                                   red_space_hess_right_eigvecs)
+            red_space_hess_left_eigvecs = red_space_hess_right_eigvecs
+            call bisection_ah(red_space_hess, grad_norm, red_space_hess_eigvals, &
+                              red_space_hess_right_eigvecs, &
+                              red_space_hess_left_eigvecs, trust_radius, &
+                              red_space_solution, mu, settings, error)
+            if (error /= 0) then
+                write(stderr, *) "test_bisection_ah failed: Produced error for "// &
+                    trim(case_names(i_case))//" Hessian."
+                test_bisection_ah = .false.
+            end if
+            if (.not. is_close(norm2(red_space_solution), trust_radius)) then
+                write(stderr, *) "test_bisection_ah failed: Solution does not "// &
+                    "respect trust radius for "//trim(case_names(i_case))//" Hessian."
+                test_bisection_ah = .false.
+            end if
+            if (.not. is_at_most( &
+                norm2(matmul(red_space_hess, red_space_solution) - &
+                      mu * red_space_solution + [grad_norm, 0.0_rp, 0.0_rp]), tol)) then
+                write(stderr, *) "test_bisection_ah failed: Step does not satisfy "// &
+                    "level-shifted Newton equation for "//trim(case_names(i_case))// &
+                    " Hessian."
+                test_bisection_ah = .false.
+            end if
+            if (.not. is_below(mu, min(0.0_rp, minval(red_space_hess_eigvals)))) then
+                write(stderr, *) "test_bisection_ah failed: Level shift not "// &
+                    "negative and below lowest reduced space Hessian eigenvalue "// &
+                    "for "//trim(case_names(i_case))//" Hessian."
+                test_bisection_ah = .false.
+            end if
         end do
-        red_space_hess(1, 1) = -10.0_rp
-        red_space_hess(2, 2) = 2.0_rp
-        red_space_hess(3, 3) = 3.0_rp
-        grad_norm = 0.1_rp
-        grad = 0.0_rp
-        grad(1) = grad_norm
-        trust_radius = 0.5_rp
-        call ref_symm_mat_diag(red_space_hess, red_space_hess_eigvals, &
-                               red_space_hess_right_eigvecs)
-        red_space_hess_left_eigvecs = red_space_hess_right_eigvecs
-
-        ! perform bisection and check whether the solution respects the trust radius
-        ! and satisfies the level-shifted Newton equation with a level shift below the
-        ! lowest eigenvalue
-        call bisection_ah(red_space_hess, grad_norm, red_space_basis, &
-                          red_space_hess_eigvals, red_space_hess_right_eigvecs, &
-                          red_space_hess_left_eigvecs, trust_radius, solution, &
-                          red_space_solution, mu, settings, error)
-        if (error /= 0) then
-            write(stderr, *) "test_bisection_ah failed: Produced error when alpha "// &
-                "has to be increased."
-            test_bisection_ah = .false.
-        end if
-        if (.not. is_close(norm2(solution), trust_radius)) then
-            write(stderr, *) "test_bisection_ah failed: Solution does not respect "// &
-                "trust radius when alpha has to be increased."
-            test_bisection_ah = .false.
-        end if
-        if (.not. is_at_most( &
-            norm2(matmul(red_space_basis, matmul(red_space_hess, red_space_solution) - &
-                         mu * red_space_solution) + grad), tol)) then
-            write(stderr, *) "test_bisection_ah failed: Step does not satisfy "// &
-                "level-shifted Newton equation when alpha has to be increased."
-            test_bisection_ah = .false.
-        end if
-        if (.not. is_below(mu, minval(red_space_hess_eigvals))) then
-            write(stderr, *) "test_bisection_ah failed: Level shift not below "// &
-                "lowest reduced space Hessian eigenvalue when alpha has to be "// &
-                "increased."
-            test_bisection_ah = .false.
-        end if
 
         ! let the gradient vanish, so that the lowest augmented Hessian eigenvector,
         ! the eigenvector of the negative lowest reduced space Hessian eigenvalue,
@@ -5096,10 +5013,9 @@ contains
         ! message is printed
         grad_norm = 0.0_rp
         call setup_error_logging(settings, context)
-        call bisection_ah(red_space_hess, grad_norm, red_space_basis, &
-                          red_space_hess_eigvals, red_space_hess_right_eigvecs, &
-                          red_space_hess_left_eigvecs, trust_radius, solution, &
-                          red_space_solution, mu, settings, error)
+        call bisection_ah(red_space_hess, grad_norm, red_space_hess_eigvals, &
+                          red_space_hess_right_eigvecs, red_space_hess_left_eigvecs, &
+                          trust_radius, red_space_solution, mu, settings, error)
         if (error /= 1) then
             write(stderr, *) "test_bisection_ah failed: No error returned when "// &
                 "lowest augmented Hessian eigenvector has no level-shift component."
@@ -5112,9 +5028,11 @@ contains
             test_bisection_ah = .false.
         end if
 
-        ! set up the reduced space near a minimum
-        call setup_reduced_space(near_minimum, grad, grad_norm, red_space_basis, &
-                                 red_space_hess)
+        ! set up the positive definite Hessian with a trust radius beyond its Newton
+        ! step
+        red_space_hess = positive_definite_hess
+        grad_norm = 1.0_rp
+        trust_radius = 0.5_rp
         call ref_symm_mat_diag(red_space_hess, red_space_hess_eigvals, &
                                red_space_hess_right_eigvecs)
         red_space_hess_left_eigvecs = red_space_hess_right_eigvecs
@@ -5122,10 +5040,9 @@ contains
         ! perform bisection and determine whether routine correctly falls back to the
         ! Newton step since the minimum is closer than the target trust radius and no
         ! level shift is necessary
-        call bisection_ah(red_space_hess, grad_norm, red_space_basis, &
-                          red_space_hess_eigvals, red_space_hess_right_eigvecs, &
-                          red_space_hess_left_eigvecs, trust_radius, solution, &
-                          red_space_solution, mu, settings, error)
+        call bisection_ah(red_space_hess, grad_norm, red_space_hess_eigvals, &
+                          red_space_hess_right_eigvecs, red_space_hess_left_eigvecs, &
+                          trust_radius, red_space_solution, mu, settings, error)
         if (error /= 0) then
             write(stderr, *) "test_bisection_ah failed: Produced error instead of "// &
                 "falling back to Newton step."
@@ -5139,21 +5056,14 @@ contains
         newton_red_space_solution = -grad_norm * matmul( &
             red_space_hess_right_eigvecs, &
             red_space_hess_left_eigvecs(1, :) / red_space_hess_eigvals)
-        newton_solution = matmul(red_space_basis, newton_red_space_solution)
         if (.not. all(is_close(red_space_solution, newton_red_space_solution))) then
             write(stderr, *) "test_bisection_ah failed: Newton step fallback "// &
-                "reduced space solution not correct."
-            test_bisection_ah = .false.
-        end if
-        if (.not. all(is_close(solution, newton_solution))) then
-            write(stderr, *) "test_bisection_ah failed: Newton step fallback full "// &
-                "space solution not correct."
+                "solution not correct."
             test_bisection_ah = .false.
         end if
 
         ! set up hard case
-        call setup_hard_case([5.0_rp, -2.0_rp, 3.0_rp], red_space_basis, grad_norm, &
-                             red_space_hess)
+        call setup_hard_case([5.0_rp, -2.0_rp, 3.0_rp], grad_norm, red_space_hess)
         trust_radius = 0.6_rp
         call ref_symm_mat_diag(red_space_hess, red_space_hess_eigvals, &
                                red_space_hess_right_eigvecs)
@@ -5163,17 +5073,11 @@ contains
         ! eigenvector has no component along the gradient direction, so no level shift
         ! can reproduce the trust region solution and it must be constructed directly
         ! from the eigendecomposition
-        call bisection_ah(red_space_hess, grad_norm, red_space_basis, &
-                          red_space_hess_eigvals, red_space_hess_right_eigvecs, &
-                          red_space_hess_left_eigvecs, trust_radius, solution, &
-                          red_space_solution, mu, settings, error)
+        call bisection_ah(red_space_hess, grad_norm, red_space_hess_eigvals, &
+                          red_space_hess_right_eigvecs, red_space_hess_left_eigvecs, &
+                          trust_radius, red_space_solution, mu, settings, error)
         if (error /= 0) then
             write(stderr, *) "test_bisection_ah failed: Produced error for hard case."
-            test_bisection_ah = .false.
-        end if
-        if (.not. is_close(norm2(solution), trust_radius)) then
-            write(stderr, *) "test_bisection_ah failed: Hard case solution does "// &
-                "not respect trust radius."
             test_bisection_ah = .false.
         end if
         if (.not. is_close(mu, minval(red_space_hess_eigvals))) then
@@ -5186,14 +5090,7 @@ contains
         if (.not. all(is_close(red_space_solution, [ &
             grad_coupled_component, sqrt(trust_radius**2 - grad_coupled_component**2), &
             0.0_rp]))) then
-            write(stderr, *) "test_bisection_ah failed: Hard case reduced space "// &
-                "solution not correct."
-            test_bisection_ah = .false.
-        end if
-        if (.not. all(is_close(solution, &
-                               matmul(red_space_basis, red_space_solution)))) then
-            write(stderr, *) "test_bisection_ah failed: Hard case full space "// &
-                "solution not correct."
+            write(stderr, *) "test_bisection_ah failed: Hard case solution not correct."
             test_bisection_ah = .false.
         end if
 
@@ -5204,28 +5101,12 @@ contains
         ! the lowest eigenvalue, here the step along the gradient direction with the
         ! level shift -5
         trust_radius = 0.1_rp
-        grad = 0.0_rp
-        grad(1) = grad_norm
-        call bisection_ah(red_space_hess, grad_norm, red_space_basis, &
-                          red_space_hess_eigvals, red_space_hess_right_eigvecs, &
-                          red_space_hess_left_eigvecs, trust_radius, solution, &
-                          red_space_solution, mu, settings, error)
+        call bisection_ah(red_space_hess, grad_norm, red_space_hess_eigvals, &
+                          red_space_hess_right_eigvecs, red_space_hess_left_eigvecs, &
+                          trust_radius, red_space_solution, mu, settings, error)
         if (error /= 0) then
             write(stderr, *) "test_bisection_ah failed: Produced error for hard "// &
                 "case with crossover step outside trust region."
-            test_bisection_ah = .false.
-        end if
-        if (.not. is_close(norm2(solution), trust_radius)) then
-            write(stderr, *) "test_bisection_ah failed: Hard case solution with "// &
-                "crossover step outside trust region does not respect trust radius."
-            test_bisection_ah = .false.
-        end if
-        if (.not. is_at_most( &
-            norm2(matmul(red_space_basis, matmul(red_space_hess, red_space_solution) - &
-                         mu * red_space_solution) + grad), tol)) then
-            write(stderr, *) "test_bisection_ah failed: Hard case solution with "// &
-                "crossover step outside trust region does not satisfy "// &
-                "level-shifted Newton equation."
             test_bisection_ah = .false.
         end if
         if (.not. is_close(mu, -5.0_rp)) then
@@ -5242,8 +5123,7 @@ contains
         end if
 
         ! set up hard case with degenerate lowest eigenvalues
-        call setup_hard_case([5.0_rp, -2.0_rp, -2.0_rp], red_space_basis, grad_norm, &
-                             red_space_hess)
+        call setup_hard_case([5.0_rp, -2.0_rp, -2.0_rp], grad_norm, red_space_hess)
         trust_radius = 0.5_rp
         call ref_symm_mat_diag(red_space_hess, red_space_hess_eigvals, &
                                red_space_hess_right_eigvecs)
@@ -5253,23 +5133,12 @@ contains
         ! the degenerate subspace used to fill the trust radius is not uniquely
         ! defined, so only invariant properties of the solution are checked rather than
         ! exact reduced space solution components
-        call bisection_ah(red_space_hess, grad_norm, red_space_basis, &
-                          red_space_hess_eigvals, red_space_hess_right_eigvecs, &
-                          red_space_hess_left_eigvecs, trust_radius, solution, &
-                          red_space_solution, mu, settings, error)
+        call bisection_ah(red_space_hess, grad_norm, red_space_hess_eigvals, &
+                          red_space_hess_right_eigvecs, red_space_hess_left_eigvecs, &
+                          trust_radius, red_space_solution, mu, settings, error)
         if (error /= 0) then
             write(stderr, *) "test_bisection_ah failed: Produced error for "// &
                 "degenerate hard case."
-            test_bisection_ah = .false.
-        end if
-        if (any(ieee_is_nan(solution)) .or. any(ieee_is_nan(red_space_solution))) then
-            write(stderr, *) "test_bisection_ah failed: Degenerate hard case "// &
-                "solution contains NaN."
-            test_bisection_ah = .false.
-        end if
-        if (.not. is_close(norm2(solution), trust_radius)) then
-            write(stderr, *) "test_bisection_ah failed: Degenerate hard case "// &
-                "solution does not respect trust radius."
             test_bisection_ah = .false.
         end if
         if (.not. is_close(mu, minval(red_space_hess_eigvals))) then
@@ -5290,12 +5159,6 @@ contains
                 "magnitude within degenerate eigenspace not correct."
             test_bisection_ah = .false.
         end if
-        if (.not. all(is_close(solution, &
-                               matmul(red_space_basis, red_space_solution)))) then
-            write(stderr, *) "test_bisection_ah failed: Degenerate hard case full "// &
-                "space solution not correct."
-            test_bisection_ah = .false.
-        end if
 
     end function test_bisection_ah
 
@@ -5305,7 +5168,6 @@ contains
         !
         use opentrustregion_core, only: solver_settings_type, bisection_mu, &
                                         bisection_imaginary_eigval_warning_msg
-        use, intrinsic :: ieee_arithmetic, only: ieee_is_nan
 
         character(len=*), parameter :: case_names(4) = &
             [character(len=29) :: "symmetric, indefinite", "asymmetric, indefinite", &
@@ -5318,10 +5180,9 @@ contains
             [character(len=38) :: "at the trust radius", &
              "exceeding the trust radius by one ulp"]
         type(solver_settings_type) :: settings
-        real(rp) :: red_space_basis(n_param, n_trial), grad(n_param), grad_norm, &
-                    red_space_hess(n_trial, n_trial), &
+        real(rp) :: grad_norm, red_space_hess(n_trial, n_trial), &
                     red_space_hess_left_eigvecs(n_trial, n_trial), &
-                    red_space_hess_right_eigvecs(n_trial, n_trial), solution(n_param), &
+                    red_space_hess_right_eigvecs(n_trial, n_trial), &
                     red_space_solution(n_trial), trust_radius, mu, &
                     grad_coupled_component, expected_red_space_solution(n_trial), &
                     eigvec_overlap, rotation(n_trial, n_trial)
@@ -5336,24 +5197,23 @@ contains
         ! setup settings object
         call setup_settings(settings, context)
 
-        ! perform bisection in the reduced space at a point with strong negative
-        ! curvature and near a minimum, for the reduced space Hessian and for this
-        ! Hessian made asymmetric, check whether error has occurred and determine
-        ! whether the solution is a level-shifted Newton step which reaches the trust
-        ! radius in the indefinite case and the Newton step within it in the positive
-        ! definite case, and whether it is returned in the full space
+        ! perform bisection for the indefinite and the positive definite reduced space
+        ! Hessian and for these Hessians made asymmetric, check whether error has
+        ! occurred and determine whether the solution is a level-shifted Newton step
+        ! which reaches the trust radius in the indefinite case and the Newton step
+        ! within it in the positive definite case
+        grad_norm = 1.0_rp
         trust_radius = 1.0_rp
         do i_case = 1, size(case_names)
             positive_definite = i_case > 2
-            call setup_reduced_space( &
-                merge(near_minimum, negative_curvature_point, positive_definite), &
-                grad, grad_norm, red_space_basis, red_space_hess)
+            red_space_hess = &
+                merge(positive_definite_hess, indefinite_hess, positive_definite)
             if (mod(i_case, 2) == 0) &
                 red_space_hess(1, 2) = red_space_hess(1, 2) + 0.5_rp
             call diagonalize(mod(i_case, 2) == 1)
-            call bisection_mu(red_space_hess, grad_norm, red_space_basis, &
-                              red_space_hess_eigvals, red_space_hess_right_eigvecs, &
-                              red_space_hess_left_eigvecs, trust_radius, solution, &
+            call bisection_mu(red_space_hess, grad_norm, red_space_hess_eigvals, &
+                              red_space_hess_right_eigvecs, &
+                              red_space_hess_left_eigvecs, trust_radius, &
                               red_space_solution, mu, settings, error)
             if (error /= 0) then
                 write(stderr, *) "test_bisection_mu failed: Produced error for "// &
@@ -5361,9 +5221,9 @@ contains
                 test_bisection_mu = .false.
             end if
             if ((positive_definite .and. &
-                 .not. is_at_most(norm2(solution), trust_radius)) .or. &
+                 .not. is_at_most(norm2(red_space_solution), trust_radius)) .or. &
                 (.not. positive_definite .and. &
-                 .not. is_close(norm2(solution), trust_radius))) then
+                 .not. is_close(norm2(red_space_solution), trust_radius))) then
                 write(stderr, *) "test_bisection_mu failed: Solution does not "// &
                     "respect trust radius for "//trim(case_names(i_case))//" Hessian."
                 test_bisection_mu = .false.
@@ -5373,25 +5233,18 @@ contains
                     "vanish for "//trim(case_names(i_case))//" Hessian."
                 test_bisection_mu = .false.
             end if
-            if (.not. is_at_most(norm2( &
-                matmul(red_space_basis, matmul(red_space_hess, red_space_solution) - &
-                       mu * red_space_solution) + grad), tol)) then
+            if (.not. is_at_most( &
+                norm2(matmul(red_space_hess, red_space_solution) - &
+                      mu * red_space_solution + [grad_norm, 0.0_rp, 0.0_rp]), tol)) then
                 write(stderr, *) "test_bisection_mu failed: Step does not satisfy "// &
                     "level-shifted Newton equation for "//trim(case_names(i_case))// &
                     " Hessian."
                 test_bisection_mu = .false.
             end if
-            if (.not. all(is_close(solution, &
-                                   matmul(red_space_basis, red_space_solution)))) then
-                write(stderr, *) "test_bisection_mu failed: Full space solution "// &
-                    "not correct for "//trim(case_names(i_case))//" Hessian."
-                test_bisection_mu = .false.
-            end if
         end do
 
         ! set up hard case
-        call setup_hard_case([5.0_rp, -2.0_rp, 3.0_rp], red_space_basis, grad_norm, &
-                             red_space_hess)
+        call setup_hard_case([5.0_rp, -2.0_rp, 3.0_rp], grad_norm, red_space_hess)
         trust_radius = 0.6_rp
 
         ! test hard case: lowest reduced space Hessian eigenvalue is negative and its
@@ -5411,19 +5264,13 @@ contains
                 :, minloc(red_space_hess_eigvals%re, dim=1)) = &
                 merge(1.0_rp, -1.0_rp, i_case == 2) * [1.0_rp, 1.0_rp, 0.0_rp] / &
                 sqrt(2.0_rp)
-            call bisection_mu(red_space_hess, grad_norm, red_space_basis, &
-                              red_space_hess_eigvals, red_space_hess_right_eigvecs, &
-                              red_space_hess_left_eigvecs, trust_radius, solution, &
+            call bisection_mu(red_space_hess, grad_norm, red_space_hess_eigvals, &
+                              red_space_hess_right_eigvecs, &
+                              red_space_hess_left_eigvecs, trust_radius, &
                               red_space_solution, mu, settings, error)
             if (error /= 0) then
                 write(stderr, *) "test_bisection_mu failed: Produced error for "// &
                     "hard case with "//trim(hard_case_names(i_case))//"."
-                test_bisection_mu = .false.
-            end if
-            if (.not. is_close(norm2(solution), trust_radius)) then
-                write(stderr, *) "test_bisection_mu failed: Hard case solution "// &
-                    "does not respect trust radius for "// &
-                    trim(hard_case_names(i_case))//"."
                 test_bisection_mu = .false.
             end if
             if (.not. is_close(mu, minval(red_space_hess_eigvals%re))) then
@@ -5450,15 +5297,8 @@ contains
             end if
             if (.not. all(is_close(red_space_solution, expected_red_space_solution))) &
                 then
-                write(stderr, *) "test_bisection_mu failed: Hard case reduced "// &
-                    "space solution not correct for "//trim(hard_case_names(i_case))// &
-                    "."
-                test_bisection_mu = .false.
-            end if
-            if (.not. all(is_close(solution, &
-                                   matmul(red_space_basis, red_space_solution)))) then
-                write(stderr, *) "test_bisection_mu failed: Hard case full space "// &
-                    "solution not correct for "//trim(hard_case_names(i_case))//"."
+                write(stderr, *) "test_bisection_mu failed: Hard case solution not "// &
+                    "correct for "//trim(hard_case_names(i_case))//"."
                 test_bisection_mu = .false.
             end if
         end do
@@ -5471,30 +5311,13 @@ contains
         ! with the level shift -5
         red_space_hess(1, 2) = 0.0_rp
         trust_radius = 0.1_rp
-        grad = 0.0_rp
-        grad(1) = grad_norm
         call diagonalize(.true.)
-        call bisection_mu(red_space_hess, grad_norm, red_space_basis, &
-                          red_space_hess_eigvals, red_space_hess_right_eigvecs, &
-                          red_space_hess_left_eigvecs, trust_radius, solution, &
-                          red_space_solution, mu, settings, error)
+        call bisection_mu(red_space_hess, grad_norm, red_space_hess_eigvals, &
+                          red_space_hess_right_eigvecs, red_space_hess_left_eigvecs, &
+                          trust_radius, red_space_solution, mu, settings, error)
         if (error /= 0) then
             write(stderr, *) "test_bisection_mu failed: Produced error for hard "// &
                 "case with step at lowest eigenvalue outside trust region."
-            test_bisection_mu = .false.
-        end if
-        if (.not. is_close(norm2(solution), trust_radius)) then
-            write(stderr, *) "test_bisection_mu failed: Hard case solution with "// &
-                "step at lowest eigenvalue outside trust region does not respect "// &
-                "trust radius."
-            test_bisection_mu = .false.
-        end if
-        if (.not. is_at_most( &
-            norm2(matmul(red_space_basis, matmul(red_space_hess, red_space_solution) - &
-                         mu * red_space_solution) + grad), tol)) then
-            write(stderr, *) "test_bisection_mu failed: Hard case solution with "// &
-                "step at lowest eigenvalue outside trust region does not satisfy "// &
-                "level-shifted Newton equation."
             test_bisection_mu = .false.
         end if
         if (.not. is_close(mu, -5.0_rp)) then
@@ -5524,16 +5347,15 @@ contains
         red_space_hess = matmul(matmul(rotation, red_space_hess), transpose(rotation))
         trust_radius = 0.6_rp
         call diagonalize(.true.)
-        call bisection_mu(red_space_hess, grad_norm, red_space_basis, &
-                          red_space_hess_eigvals, red_space_hess_right_eigvecs, &
-                          red_space_hess_left_eigvecs, trust_radius, solution, &
-                          red_space_solution, mu, settings, error)
+        call bisection_mu(red_space_hess, grad_norm, red_space_hess_eigvals, &
+                          red_space_hess_right_eigvecs, red_space_hess_left_eigvecs, &
+                          trust_radius, red_space_solution, mu, settings, error)
         if (error /= 0) then
             write(stderr, *) "test_bisection_mu failed: Produced error for lowest "// &
                 "eigenvector nearly orthogonal to gradient direction."
             test_bisection_mu = .false.
         end if
-        if (.not. is_close(norm2(solution), trust_radius)) then
+        if (.not. is_close(norm2(red_space_solution), trust_radius)) then
             write(stderr, *) "test_bisection_mu failed: Solution does not respect "// &
                 "trust radius for lowest eigenvector nearly orthogonal to gradient "// &
                 "direction."
@@ -5553,8 +5375,7 @@ contains
         end if
 
         ! set up hard case with degenerate lowest eigenvalues
-        call setup_hard_case([5.0_rp, -2.0_rp, -2.0_rp], red_space_basis, grad_norm, &
-                             red_space_hess)
+        call setup_hard_case([5.0_rp, -2.0_rp, -2.0_rp], grad_norm, red_space_hess)
         trust_radius = 0.5_rp
         call diagonalize(.true.)
 
@@ -5562,23 +5383,12 @@ contains
         ! the degenerate subspace used to fill the trust radius is not uniquely
         ! defined, so only invariant properties of the solution are checked rather than
         ! exact reduced space solution components
-        call bisection_mu(red_space_hess, grad_norm, red_space_basis, &
-                          red_space_hess_eigvals, red_space_hess_right_eigvecs, &
-                          red_space_hess_left_eigvecs, trust_radius, solution, &
-                          red_space_solution, mu, settings, error)
+        call bisection_mu(red_space_hess, grad_norm, red_space_hess_eigvals, &
+                          red_space_hess_right_eigvecs, red_space_hess_left_eigvecs, &
+                          trust_radius, red_space_solution, mu, settings, error)
         if (error /= 0) then
             write(stderr, *) "test_bisection_mu failed: Produced error for "// &
                 "degenerate hard case."
-            test_bisection_mu = .false.
-        end if
-        if (any(ieee_is_nan(solution)) .or. any(ieee_is_nan(red_space_solution))) then
-            write(stderr, *) "test_bisection_mu failed: Degenerate hard case "// &
-                "solution contains NaN."
-            test_bisection_mu = .false.
-        end if
-        if (.not. is_close(norm2(solution), trust_radius)) then
-            write(stderr, *) "test_bisection_mu failed: Degenerate hard case "// &
-                "solution does not respect trust radius."
             test_bisection_mu = .false.
         end if
         if (.not. is_close(mu, minval(red_space_hess_eigvals%re))) then
@@ -5599,12 +5409,6 @@ contains
                 "magnitude within degenerate eigenspace not correct."
             test_bisection_mu = .false.
         end if
-        if (.not. all(is_close(solution, &
-                               matmul(red_space_basis, red_space_solution)))) then
-            write(stderr, *) "test_bisection_mu failed: Degenerate hard case full "// &
-                "space solution not correct."
-            test_bisection_mu = .false.
-        end if
 
         ! let the Newton step of a positive-definite Hessian with a small lowest
         ! eigenvalue reach the trust radius exactly or exceed it by the smallest
@@ -5621,9 +5425,9 @@ contains
         do i_case = 1, 2
             trust_radius = grad_norm / red_space_hess(1, 1)
             if (i_case == 2) trust_radius = nearest(trust_radius, -1.0_rp)
-            call bisection_mu(red_space_hess, grad_norm, red_space_basis, &
-                              red_space_hess_eigvals, red_space_hess_right_eigvecs, &
-                              red_space_hess_left_eigvecs, trust_radius, solution, &
+            call bisection_mu(red_space_hess, grad_norm, red_space_hess_eigvals, &
+                              red_space_hess_right_eigvecs, &
+                              red_space_hess_left_eigvecs, trust_radius, &
                               red_space_solution, mu, settings, error)
             if (error /= 0) then
                 write(stderr, *) "test_bisection_mu failed: Produced error for "// &
@@ -5654,23 +5458,22 @@ contains
         red_space_hess(3, 3) = 3.0_rp
         trust_radius = 0.5_rp
         call diagonalize(.true.)
-        call bisection_mu(red_space_hess, grad_norm, red_space_basis, &
-                          red_space_hess_eigvals, red_space_hess_right_eigvecs, &
-                          red_space_hess_left_eigvecs, trust_radius, solution, &
-                          red_space_solution, mu, settings, error)
+        call bisection_mu(red_space_hess, grad_norm, red_space_hess_eigvals, &
+                          red_space_hess_right_eigvecs, red_space_hess_left_eigvecs, &
+                          trust_radius, red_space_solution, mu, settings, error)
         if (error /= 0) then
             write(stderr, *) "test_bisection_mu failed: Produced error for "// &
                 "vanishing lowest eigenvalue."
             test_bisection_mu = .false.
         end if
-        if (.not. is_close(norm2(solution), trust_radius)) then
+        if (.not. is_close(norm2(red_space_solution), trust_radius)) then
             write(stderr, *) "test_bisection_mu failed: Solution does not respect "// &
                 "trust radius for vanishing lowest eigenvalue."
             test_bisection_mu = .false.
         end if
         if (.not. is_at_most( &
-            norm2(matmul(red_space_basis, matmul(red_space_hess, red_space_solution) - &
-                         mu * red_space_solution) + grad), tol)) then
+            norm2(matmul(red_space_hess, red_space_solution) - &
+                  mu * red_space_solution + [grad_norm, 0.0_rp, 0.0_rp]), tol)) then
             write(stderr, *) "test_bisection_mu failed: Step does not satisfy "// &
                 "level-shifted Newton equation for vanishing lowest eigenvalue."
             test_bisection_mu = .false.
@@ -5692,10 +5495,9 @@ contains
         trust_radius = 0.6_rp
         call diagonalize(.false.)
         context%log_message = ""
-        call bisection_mu(red_space_hess, grad_norm, red_space_basis, &
-                          red_space_hess_eigvals, red_space_hess_right_eigvecs, &
-                          red_space_hess_left_eigvecs, trust_radius, solution, &
-                          red_space_solution, mu, settings, error)
+        call bisection_mu(red_space_hess, grad_norm, red_space_hess_eigvals, &
+                          red_space_hess_right_eigvecs, red_space_hess_left_eigvecs, &
+                          trust_radius, red_space_solution, mu, settings, error)
         if (error /= 0) then
             write(stderr, *) "test_bisection_mu failed: Produced error for complex "// &
                 "lowest eigenvalues."
@@ -5706,7 +5508,7 @@ contains
                 "part of complex lowest eigenvalues."
             test_bisection_mu = .false.
         end if
-        if (.not. is_below(norm2(solution), trust_radius - tol)) then
+        if (.not. is_below(norm2(red_space_solution), trust_radius - tol)) then
             write(stderr, *) "test_bisection_mu failed: Trust radius filled for "// &
                 "complex lowest eigenvalues."
             test_bisection_mu = .false.

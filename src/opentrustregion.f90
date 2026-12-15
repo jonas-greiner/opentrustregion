@@ -889,28 +889,24 @@ contains
 
     end subroutine saddle_point_step
 
-    subroutine newton_step(grad_norm, red_space_basis, red_space_hess_eigvals, &
+    subroutine newton_step(grad_norm, red_space_hess_eigvals, &
                            red_space_hess_right_eigvecs, red_space_hess_left_eigvecs, &
-                           solution, red_space_solution)
+                           red_space_solution)
         !
         ! this subroutine performs a Newton step by solving the Newton equations in
         ! reduced space without a level shift
         !
-        real(rp), intent(in) :: grad_norm, red_space_basis(:, :)
-        real(rp), intent(in) :: red_space_hess_eigvals(:), &
+        real(rp), intent(in) :: grad_norm, red_space_hess_eigvals(:), &
                                 red_space_hess_right_eigvecs(:, :), &
                                 red_space_hess_left_eigvecs(:, :)
-        real(rp), intent(out) :: solution(:), red_space_solution(:)
+        real(rp), intent(out) :: red_space_solution(:)
 
-        integer(ip) :: n_param, n_red
+        integer(ip) :: n_red
         real(rp), allocatable :: eigspace_solution(:)
         external :: dgemv
 
-        ! number of parameters
-        n_param = size(solution)
-
         ! reduced space size
-        n_red = size(red_space_basis, 2)
+        n_red = size(red_space_solution)
 
         ! construct Newton step in eigenvector basis, in which an eigenvector whose
         ! gradient component is indistinguishable from zero contributes nothing, also
@@ -925,47 +921,40 @@ contains
         call dgemv("N", n_red, n_red, 1.0_rp, red_space_hess_right_eigvecs, n_red, &
                    eigspace_solution, 1_ip, 0.0_rp, red_space_solution, 1_ip)
 
-        ! get solution in full space
-        call dgemv("N", n_param, n_red, 1.0_rp, red_space_basis, n_param, &
-                   red_space_solution, 1_ip, 0.0_rp, solution, 1_ip)
-
     end subroutine newton_step
 
-    subroutine bisection_ah(red_space_hess, grad_norm, red_space_basis, &
-                            red_space_hess_eigvals, red_space_hess_right_eigvecs, &
-                            red_space_hess_left_eigvecs, trust_radius, solution, &
-                            red_space_solution, mu, settings, error)
+    subroutine bisection_ah(red_space_hess, grad_norm, red_space_hess_eigvals, &
+                            red_space_hess_right_eigvecs, red_space_hess_left_eigvecs, &
+                            trust_radius, red_space_solution, mu, settings, error)
         !
         ! this subroutine performs bisection to find the parameter alpha that matches
-        ! the desired trust radius
+        ! the desired trust radius in the reduced space, whose basis is orthonormal, so
+        ! that a step has the same norm in the reduced and in the full space
         !
-        real(rp), intent(in) :: red_space_hess(:, :)
-        real(rp), intent(in) :: grad_norm, red_space_basis(:, :), &
+        real(rp), intent(in) :: red_space_hess(:, :), grad_norm, &
                                 red_space_hess_eigvals(:), &
                                 red_space_hess_right_eigvecs(:, :), &
                                 red_space_hess_left_eigvecs(:, :), trust_radius
         type(solver_settings_type), intent(in) :: settings
-        real(rp), intent(out) :: solution(:), red_space_solution(:), mu
+        real(rp), intent(out) :: red_space_solution(:), mu
         integer(ip), intent(out) :: error
 
         real(rp), allocatable :: aug_hess(:, :), eigspace_solution(:)
         real(rp) :: lower_alpha, middle_alpha, upper_alpha, lower_trust_dist, &
                     middle_trust_dist, upper_trust_dist, current_norm
         logical, allocatable :: non_degenerate_mask(:)
-        integer(ip) :: n_param, n_red, n_aug, iter, min_idx
+        integer(ip) :: n_red, n_aug, iter, min_idx
         real(rp), parameter :: &
             lower_alpha_bound = 1e-30_rp, upper_alpha_bound = 1e30_rp, &
             alpha_conv_factor = 1e-12_rp, orthogonality_thres = 1e-12_rp
         real(rp), external :: dnrm2
+        external :: dgemv
 
         ! initialize error flag
         error = 0
 
-        ! number of parameters
-        n_param = size(solution)
-
         ! reduced space size
-        n_red = size(red_space_basis, 2)
+        n_red = size(red_space_solution)
 
         ! augmented Hessian size
         n_aug = n_red + 1
@@ -1011,11 +1000,7 @@ contains
             call dgemv("N", n_red, n_red, 1.0_rp, red_space_hess_right_eigvecs, n_red, &
                        eigspace_solution, 1_ip, 0.0_rp, red_space_solution, 1_ip)
             deallocate(eigspace_solution, non_degenerate_mask)
-
-            ! get solution in full space
-            call dgemv("N", n_param, n_red, 1.0_rp, red_space_basis, n_param, &
-                       red_space_solution, 1_ip, 0.0_rp, solution, 1_ip)
-            current_norm = dnrm2(n_param, solution, 1_ip)
+            current_norm = dnrm2(n_red, red_space_solution, 1_ip)
             lower_trust_dist = current_norm - trust_radius
 
             ! check if step lies inside trust region at lower boundary
@@ -1025,10 +1010,6 @@ contains
                     red_space_solution + &
                     sqrt(max(0.0_rp, trust_radius**2 - current_norm**2)) * &
                     red_space_hess_right_eigvecs(:, min_idx)
-
-                ! construct full space solution
-                call dgemv("N", n_param, n_red, 1.0_rp, red_space_basis, n_param, &
-                           red_space_solution, 1_ip, 0.0_rp, solution, 1_ip)
 
                 ! set level shift
                 mu = red_space_hess_eigvals(min_idx)
@@ -1040,7 +1021,7 @@ contains
             middle_alpha = grad_norm / trust_radius
             call get_ah_lowest_eigenvec(middle_alpha)
             if (error /= 0) return
-            current_norm = dnrm2(n_param, solution, 1_ip)
+            current_norm = dnrm2(n_red, red_space_solution, 1_ip)
             middle_trust_dist = current_norm - trust_radius
             lower_alpha = middle_alpha
             lower_trust_dist = middle_trust_dist
@@ -1059,7 +1040,7 @@ contains
                 upper_alpha = upper_alpha * 10.0_rp
                 call get_ah_lowest_eigenvec(upper_alpha)
                 if (error /= 0) return
-                current_norm = dnrm2(n_param, solution, 1_ip)
+                current_norm = dnrm2(n_red, red_space_solution, 1_ip)
                 upper_trust_dist = current_norm - trust_radius
                 if (upper_alpha > upper_alpha_bound) then
                     call settings%log("Unable to find upper bound for alpha in "// &
@@ -1077,16 +1058,15 @@ contains
                 lower_alpha = lower_alpha / 10.0_rp
                 call get_ah_lowest_eigenvec(lower_alpha)
                 if (error /= 0) return
-                current_norm = dnrm2(n_param, solution, 1_ip)
+                current_norm = dnrm2(n_red, red_space_solution, 1_ip)
                 lower_trust_dist = current_norm - trust_radius
                 if (lower_alpha < lower_alpha_bound) then
                     ! the step norm plateaus below the trust radius as alpha approaches
                     ! zero, which means the unconstrained Newton step already lies
                     ! within the trust region
-                    call newton_step( &
-                        grad_norm, red_space_basis, red_space_hess_eigvals, &
-                        red_space_hess_right_eigvecs, red_space_hess_left_eigvecs, &
-                        solution, red_space_solution)
+                    call newton_step(grad_norm, red_space_hess_eigvals, &
+                                     red_space_hess_right_eigvecs, &
+                                     red_space_hess_left_eigvecs, red_space_solution)
                     mu = 0.0_rp
                     return
                 end if
@@ -1097,7 +1077,7 @@ contains
         middle_alpha = sqrt(upper_alpha * lower_alpha)
         call get_ah_lowest_eigenvec(middle_alpha)
         if (error /= 0) return
-        middle_trust_dist = dnrm2(n_param, solution, 1_ip) - trust_radius
+        middle_trust_dist = dnrm2(n_red, red_space_solution, 1_ip) - trust_radius
 
         ! perform bisection to find root, converge to relative threshold to avoid
         ! precision issues
@@ -1116,7 +1096,7 @@ contains
             middle_alpha = sqrt(upper_alpha * lower_alpha)
             call get_ah_lowest_eigenvec(middle_alpha)
             if (error /= 0) return
-            middle_trust_dist = dnrm2(n_param, solution, 1_ip) - trust_radius
+            middle_trust_dist = dnrm2(n_red, red_space_solution, 1_ip) - trust_radius
             ! check if maximum number of iterations is reached
             iter = iter + 1
             if (iter > 100) then
@@ -1140,7 +1120,6 @@ contains
             real(rp), intent(in) :: alpha
 
             real(rp), allocatable :: eigvec(:)
-            external :: dgemv
 
             ! finish construction of augmented Hessian
             aug_hess(1, 2) = alpha * grad_norm
@@ -1169,32 +1148,28 @@ contains
             red_space_solution = eigvec(2:) / eigvec(1) / alpha
             deallocate(eigvec)
 
-            ! get solution in full space
-            call dgemv("N", n_param, n_red, 1.0_rp, red_space_basis, n_param, &
-                       red_space_solution, 1_ip, 0.0_rp, solution, 1_ip)
-
         end subroutine get_ah_lowest_eigenvec
 
     end subroutine bisection_ah
 
-    subroutine bisection_mu(red_space_hess, grad_norm, red_space_basis, &
-                            red_space_hess_eigvals, red_space_hess_right_eigvecs, &
-                            red_space_hess_left_eigvecs, trust_radius, solution, &
-                            red_space_solution, final_mu, settings, error)
+    subroutine bisection_mu(red_space_hess, grad_norm, red_space_hess_eigvals, &
+                            red_space_hess_right_eigvecs, red_space_hess_left_eigvecs, &
+                            trust_radius, red_space_solution, final_mu, settings, error)
         !
         ! this subroutine performs bisection to find the level shift such that the step
-        ! matches the desired trust radius
+        ! matches the desired trust radius in the reduced space, whose basis is
+        ! orthonormal, so that a step has the same norm in the reduced and in the full
+        ! space
         !
-        real(rp), intent(in) :: red_space_hess(:, :)
-        real(rp), intent(in) :: grad_norm, red_space_basis(:, :), &
+        real(rp), intent(in) :: red_space_hess(:, :), grad_norm, &
                                 red_space_hess_right_eigvecs(:, :), &
                                 red_space_hess_left_eigvecs(:, :), trust_radius
         complex(rp), intent(in) :: red_space_hess_eigvals(:)
         type(solver_settings_type), intent(in) :: settings
-        real(rp), intent(out) :: solution(:), red_space_solution(:), final_mu
+        real(rp), intent(out) :: red_space_solution(:), final_mu
         integer(ip), intent(out) :: error
 
-        integer(ip) :: n_param, n_red, iter, min_idx
+        integer(ip) :: n_red, iter, min_idx
         real(rp) :: current_norm, upper_mu, lower_mu, middle_mu, sign_factor, &
                     eigvec_overlap
         logical :: singular_start
@@ -1202,17 +1177,13 @@ contains
         real(rp), parameter :: orthogonality_thres = 1e-12_rp, &
                                positive_definite_shift = 1e-8_rp, &
                                alpha_conv_factor = 1e-12_rp
-        external :: dgemv
         real(rp), external :: dnrm2, ddot
 
         ! initialize error flag
         error = 0
 
-        ! number of parameters
-        n_param = size(solution)
-
         ! reduced space size
-        n_red = size(red_space_basis, 2)
+        n_red = size(red_space_solution)
 
         ! initialize singularity flag
         singular_start = .false.
@@ -1277,10 +1248,6 @@ contains
                     red_space_solution = red_space_solution + sign_factor * ( &
                         sqrt(eigvec_overlap**2 + trust_radius**2 - current_norm**2) - &
                         eigvec_overlap) * red_space_hess_right_eigvecs(:, min_idx)
-
-                    ! construct full space solution
-                    call dgemv("N", n_param, n_red, 1.0_rp, red_space_basis, n_param, &
-                               red_space_solution, 1_ip, 0.0_rp, solution, 1_ip)
 
                 ! trust radius cannot be reached because imaginary part leads to no
                 ! pole in the solution norm
@@ -1424,12 +1391,8 @@ contains
                 end if
             end if
 
-            ! construct full space solution
-            call dgemv("N", n_param, n_red, 1.0_rp, red_space_basis, n_param, &
-                       red_space_solution, 1_ip, 0.0_rp, solution, 1_ip)
-
             ! calculate norm
-            current_norm = dnrm2(n_param, solution, 1_ip)
+            current_norm = dnrm2(n_red, red_space_solution, 1_ip)
 
         end subroutine get_level_shifted_step
 
@@ -3221,11 +3184,10 @@ contains
 
                 if (string_in("ls", settings%subsystem_solver)) then
                     ! perform bisection to find the level shift
-                    call bisection_mu(red_space_hess, perturbed_grad_norm, &
-                                      red_space_basis, red_space_hess_eigvals, &
-                                      red_space_hess_right_eigvecs, &
-                                      red_space_hess_left_eigvecs, state%trust_radius, &
-                                      solution, red_space_solution, mu, settings, error)
+                    call bisection_mu( &
+                        red_space_hess, perturbed_grad_norm, red_space_hess_eigvals, &
+                        red_space_hess_right_eigvecs, red_space_hess_left_eigvecs, &
+                        state%trust_radius, red_space_solution, mu, settings, error)
                     if (error /= 0) return
                 else
                     ! do a Newton step if the model is positive definite and the step
@@ -3235,20 +3197,20 @@ contains
                     min_idx = minloc(red_space_hess_eigvals%re, dim=1)
                     if (red_space_hess_eigvals(min_idx)%re > newton_eigval_thresh) then
                         call newton_step( &
-                            perturbed_grad_norm, red_space_basis, &
-                            red_space_hess_eigvals_re, red_space_hess_right_eigvecs, &
-                            red_space_hess_left_eigvecs, solution, red_space_solution)
+                            perturbed_grad_norm, red_space_hess_eigvals_re, &
+                            red_space_hess_right_eigvecs, red_space_hess_left_eigvecs, &
+                            red_space_solution)
                         mu = 0.0_rp
-                        if (dnrm2(n_param, solution, 1_ip) < state%trust_radius) &
-                            newton = .true.
+                        if (dnrm2(n_trial, red_space_solution, 1_ip) < &
+                            state%trust_radius) newton = .true.
                     end if
 
                     ! perform bisection on augmented Hessian to find the level shift
                     if (.not. newton) then
                         call bisection_ah( &
-                            red_space_hess, perturbed_grad_norm, red_space_basis, &
+                            red_space_hess, perturbed_grad_norm, &
                             red_space_hess_eigvals_re, red_space_hess_right_eigvecs, &
-                            red_space_hess_left_eigvecs, state%trust_radius, solution, &
+                            red_space_hess_left_eigvecs, state%trust_radius, &
                             red_space_solution, mu, settings, error)
                         if (error /= 0) return
                     end if
@@ -3258,7 +3220,9 @@ contains
                 deallocate(red_space_hess_right_eigvecs, red_space_hess_left_eigvecs, &
                            red_space_hess_eigvals)
 
-                ! calculate Hessian linear transformation of solution
+                ! construct full space solution and its Hessian linear transformation
+                call dgemv("N", n_param, n_trial, 1.0_rp, red_space_basis, n_param, &
+                           red_space_solution, 1_ip, 0.0_rp, solution, 1_ip)
                 call dgemv("N", n_param, n_trial, 1.0_rp, h_basis, n_param, &
                            red_space_solution, 1_ip, 0.0_rp, h_solution, 1_ip)
 
