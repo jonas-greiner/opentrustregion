@@ -96,6 +96,7 @@ fortran_tests = {
         "history_step_mask",
         "history_window",
         "inv_hess_x_density_qn",
+        "inv_pd_hess_x_density_qn",
         "invoke_density_qn_evaluate_dm_cs",
         "invoke_density_qn_evaluate_dm_os",
         "low_rank_columns",
@@ -127,6 +128,7 @@ fortran_tests = {
         "truncated_eigval_inv",
         "update_orbs_density_qn",
         "upper_to_triangle",
+        "weighted_dirs_overlap",
     ],
     "density_qn_c_interface_tests": [
         "assign_density_qn_c_f",

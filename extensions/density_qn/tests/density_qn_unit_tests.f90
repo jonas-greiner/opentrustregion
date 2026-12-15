@@ -49,18 +49,20 @@ module otr_density_qn_unit_tests
     end type
 
     ! density QN object in the MO basis which records the calls of the inverse of its
-    ! approximate Hessian, of the builders of its model and of its packing and returns
-    ! three times the vector or columns it receives, and whose differences of history
-    ! entries encode the entry and the quantity they are read for, with the error code
-    ! it is set to, for the tests of the routines which hand on to them
+    ! approximate Hessian and of its positive-definite counterpart, of the builders of
+    ! its model and of its packing and returns three times the vector or columns it
+    ! receives, and whose differences of history entries encode the entry and the
+    ! quantity they are read for, with the error code it is set to, for the tests of
+    ! the routines which hand on to them
     type, extends(density_qn_mo_type) :: recording_density_qn_type
         real(rp), allocatable :: received(:)
-        logical :: level_shift_received = .false.
+        logical :: level_shift_received = .false., pd_inverse_called = .false.
         real(rp) :: received_level_shift = 0.0_rp
         character(len=2) :: built_shell = ""
         integer(ip) :: error = 0
     contains
         procedure :: inv_hess_x => recording_inv_hess_x
+        procedure :: inv_pd_hess_x => recording_inv_pd_hess_x
         procedure :: build_hess_model_cs => recording_build_hess_model_cs
         procedure :: build_hess_model_os => recording_build_hess_model_os
         procedure :: pack_differences => recording_pack_differences
@@ -304,6 +306,24 @@ contains
         error = self%error
 
     end subroutine recording_inv_hess_x
+
+    subroutine recording_inv_pd_hess_x(self, x, inv_hess_x, error)
+        !
+        ! this subroutine records the call and the vector the inverse of the
+        ! positive-definite counterpart of the approximate Hessian of the recording
+        ! density QN object receives
+        !
+        class(recording_density_qn_type), intent(inout) :: self
+        real(rp), intent(in), target :: x(:)
+        real(rp), intent(out), target :: inv_hess_x(:)
+        integer(ip), intent(out) :: error
+
+        self%pd_inverse_called = .true.
+        self%received = x
+        inv_hess_x = 3.0_rp * x
+        error = self%error
+
+    end subroutine recording_inv_pd_hess_x
 
     subroutine recording_build_hess_model_cs(self, error)
         !
@@ -1563,6 +1583,50 @@ contains
         end function in_history_basis
 
     end function check_build_hess_model
+
+    function check_precond_delegation(received, residual, precond_residual, error, &
+                                      callee, test_name) result(passed)
+        !
+        ! this function checks whether a preconditioner handed the residual to the
+        ! recording routine it delegates to, which records what it received and returns
+        ! three times its input with the error code 1, and passed on both
+        !
+        real(rp), intent(in), allocatable :: received(:)
+        real(rp), intent(in) :: residual(:), precond_residual(:)
+        integer(ip), intent(in) :: error
+        character(len=*), intent(in) :: callee, test_name
+        logical :: passed
+
+        logical :: handed_on
+
+        ! assume check passes
+        passed = .true.
+
+        ! determine if the callee received the residual
+        handed_on = .false.
+        if (allocated(received)) then
+            if (size(received) == size(residual)) &
+                handed_on = is_at_most(norm2(received - residual), tol)
+        end if
+        if (.not. handed_on) then
+            write(stderr, *) test_name//" failed: Residual not handed to the "// &
+                callee//"."
+            passed = .false.
+        end if
+
+        ! determine if result and error of the callee are passed on
+        if (.not. is_at_most(norm2(precond_residual - 3.0_rp * residual), tol)) then
+            write(stderr, *) test_name//" failed: Result of the "//callee// &
+                " not passed on."
+            passed = .false.
+        end if
+        if (error /= 1) then
+            write(stderr, *) test_name//" failed: Error of the "//callee// &
+                " not passed on."
+            passed = .false.
+        end if
+
+    end function check_precond_delegation
 
     logical(c_bool) function test_density_qn_factory_cs() bind(C)
         !
@@ -3543,6 +3607,153 @@ contains
 
     end function test_inv_hess_x_density_qn
 
+    logical(c_bool) function test_inv_pd_hess_x_density_qn() bind(C)
+        !
+        ! this function tests the inverse of the positive-definite counterpart of the
+        ! approximate Hessian, whose low-rank part is indefinite and outweighs the
+        ! static part, cancels it along a single direction, is not symmetric and
+        ! therefore left out, or vanishes since a stale model is rebuilt
+        !
+        use opentrustregion_core, only: precond_floor, precond_rel_floor_factor
+        use otr_common_test_reference, only: n_ao, n_occ, n_particle
+        use otr_mo_test_reference, only: n_mo
+        use otr_mo_unit_tests, only: generate_random_ao_overlap, &
+                                     setup_random_mo_channels, &
+                                     ref_rotate_eigenbasis_mo, ref_hess_eigval_pairs_mo
+        use otr_density_qn, only: density_qn_type
+        use otr_mo, only: mo_type
+        use opentrustregion_unit_tests, only: test_context_type, ref_symm_mat_diag, &
+                                              identity_matrix
+
+        ! the coupling is large enough for the low-rank part to outweigh the static
+        ! part, so that the middle factor has negative eigenvalues
+        integer(ip), parameter :: n_dirs = 3
+        real(rp), parameter :: coupling_scale = 50.0_rp
+
+        type(test_context_type), target :: context
+        class(density_qn_type), allocatable, target :: density_qn
+        type(mo_type), allocatable, target :: mo
+        real(rp), target :: mo_coeff(n_ao, n_mo, n_particle), ao_overlap(n_ao, n_ao)
+        real(rp) :: coupling(n_dirs, n_dirs)
+        real(rp), allocatable :: divisors(:), dirs(:, :), scaled_dirs(:, :), x(:), &
+                                 identity(:, :)
+        integer(ip) :: n_param
+
+        ! assume tests pass
+        test_inv_pd_hess_x_density_qn = .true.
+
+        ! set up the density QN object in the MO basis with random Fock matrix blocks,
+        ! whose eigenvalue pairs take both signs
+        ao_overlap = generate_random_ao_overlap(n_ao)
+        mo_coeff = generate_random_shared_mo_coeff(ao_overlap, n_mo, n_particle)
+        call setup_density_qn_and_mo_objects(density_qn, mo, mo_coeff, ao_overlap, &
+                                             n_occ, context)
+        call setup_random_mo_channels(mo, n_occ, n_mo)
+        n_param = mo%n_param
+
+        ! floored magnitudes D of the eigenvalue pairs of the static part, random
+        ! directions E in its eigenbasis, the last of which vanishes, so that their
+        ! overlap is singular, the scaled directions D^-1/2 E and a random vector
+        divisors = abs(ref_hess_eigval_pairs_mo(mo%mo_channels))
+        divisors = max(divisors, precond_rel_floor_factor * maxval(divisors), &
+                       precond_floor)
+        allocate(dirs(n_param, n_dirs), x(n_param))
+        call random_number(dirs)
+        dirs = dirs - 0.5_rp
+        dirs(:, n_dirs) = 0.0_rp
+        scaled_dirs = dirs / spread(sqrt(divisors), 2, n_dirs)
+        call random_number(x)
+        identity = identity_matrix(n_param)
+
+        ! random symmetric coupling, indefinite between the first two directions, whose
+        ! block [-a, b; b, a] has a negative determinant
+        call random_number(coupling)
+        coupling = coupling_scale * (coupling + transpose(coupling))
+        coupling(1, 1) = -coupling(2, 2)
+        density_qn%expansion_dirs = dirs
+        density_qn%coupling_matrix = coupling
+        if (.not. check_inv_pd_hess_x_density_qn("indefinite", identity + matmul( &
+            scaled_dirs, matmul(coupling, transpose(scaled_dirs))))) &
+            test_inv_pd_hess_x_density_qn = .false.
+
+        ! a single direction with the coupling -1 / (E^T D^-1 E), which cancels the
+        ! static part along it, so that the vanishing eigenvalue of the middle factor
+        ! is floored
+        coupling(1, 1) = -1.0_rp / sum(scaled_dirs(:, 1)**2)
+        density_qn%expansion_dirs = dirs(:, :1)
+        density_qn%coupling_matrix = coupling(:1, :1)
+        if (.not. check_inv_pd_hess_x_density_qn("cancelling", identity + coupling( &
+            1, 1) * matmul(scaled_dirs(:, :1), transpose(scaled_dirs(:, :1))))) &
+            test_inv_pd_hess_x_density_qn = .false.
+
+        ! projection directions held apart from the expansion directions, as for
+        ! standard ARH, leave the static part alone
+        density_qn%projection_dirs = density_qn%expansion_dirs
+        if (.not. check_inv_pd_hess_x_density_qn("non-symmetric", identity)) &
+            test_inv_pd_hess_x_density_qn = .false.
+
+        ! mark the model stale on an empty history and determine if it is rebuilt
+        ! before it is inverted, which discards the low-rank part and leaves the static
+        ! part alone
+        call setup_empty_history(density_qn, n_particle)
+        density_qn%model_stale = .true.
+        if (.not. check_inv_pd_hess_x_density_qn("stale-model", identity)) &
+            test_inv_pd_hess_x_density_qn = .false.
+        if (density_qn%model_stale .or. allocated(density_qn%coupling_matrix)) then
+            write(stderr, *) "test_inv_pd_hess_x_density_qn failed: Stale Hessian "// &
+                "model not rebuilt before it is inverted."
+            test_inv_pd_hess_x_density_qn = .false.
+        end if
+
+        ! deallocate density QN and orbital objects
+        deallocate(density_qn, mo)
+
+    contains
+
+        function check_inv_pd_hess_x_density_qn(case_name, middle) result(passed)
+            !
+            ! this function checks the inverse for the given dense middle factor I +
+            ! D^-1/2 E C E^T D^-1/2 against D^-1/2 |middle|^-1 D^-1/2, where |middle|
+            ! has the floored magnitudes of its eigenvalues
+            !
+            character(len=*), intent(in) :: case_name
+            real(rp), intent(in) :: middle(:, :)
+            logical :: passed
+
+            real(rp) :: eigvals(n_param), eigvecs(n_param, n_param), actual(n_param)
+            real(rp), allocatable :: expected(:)
+            integer(ip) :: error
+
+            ! assume check passes
+            passed = .true.
+
+            ! apply the factors of the reference one after another in the eigenbasis of
+            ! the static part
+            call ref_symm_mat_diag(middle, eigvals, eigvecs)
+            expected = ref_rotate_eigenbasis_mo(x, mo%mo_channels, n_mo, .true.)
+            expected = matmul(transpose(eigvecs), expected / sqrt(divisors))
+            expected = expected / max(abs(eigvals), precond_rel_floor_factor)
+            expected = matmul(eigvecs, expected) / sqrt(divisors)
+            expected = ref_rotate_eigenbasis_mo(expected, mo%mo_channels, n_mo, .false.)
+
+            ! call routine and determine if it succeeds with the reference result
+            call density_qn%inv_pd_hess_x(x, actual, error)
+            if (error /= 0) then
+                write(stderr, *) "test_inv_pd_hess_x_density_qn failed: Produced "// &
+                    "error for the "//case_name//" case."
+                passed = .false.
+            end if
+            if (.not. is_at_most(norm2(actual - expected), &
+                                 tol * (1.0_rp + norm2(expected)))) then
+                write(stderr, *) "test_inv_pd_hess_x_density_qn failed: Incorrect "// &
+                    "result for the "//case_name//" case."
+                passed = .false.
+            end if
+
+        end function check_inv_pd_hess_x_density_qn
+
+    end function test_inv_pd_hess_x_density_qn
+
     logical(c_bool) function test_precond_density_qn() bind(C)
         !
         ! this function tests the subroutine which defines the level-shifted
@@ -3571,32 +3782,13 @@ contains
         density_qn%error = 1
         call density_qn%precond(residual, mu, precond_residual, error, &
                                 level_context(density_qn, 1_ip))
-        if (.not. allocated(density_qn%received)) then
-            write(stderr, *) "test_precond_density_qn failed: Inverse not called."
-            test_precond_density_qn = .false.
-        else if (any(shape(density_qn%received) /= [n_param])) then
-            write(stderr, *) "test_precond_density_qn failed: Residual not handed "// &
-                "to the inverse."
-            test_precond_density_qn = .false.
-        else if (.not. is_at_most(norm2(density_qn%received - residual), tol)) then
-            write(stderr, *) "test_precond_density_qn failed: Residual not handed "// &
-                "to the inverse."
-            test_precond_density_qn = .false.
-        end if
+        if (.not. check_precond_delegation( &
+            density_qn%received, residual, precond_residual, error, "inverse", &
+            "test_precond_density_qn")) test_precond_density_qn = .false.
         if (.not. density_qn%level_shift_received .or. &
             .not. is_close(density_qn%received_level_shift, mu)) then
             write(stderr, *) "test_precond_density_qn failed: Level shift not "// &
                 "handed to the inverse."
-            test_precond_density_qn = .false.
-        end if
-        if (.not. is_at_most(norm2(precond_residual - 3.0_rp * residual), tol)) then
-            write(stderr, *) "test_precond_density_qn failed: Result of the "// &
-                "inverse not passed on."
-            test_precond_density_qn = .false.
-        end if
-        if (error /= 1) then
-            write(stderr, *) "test_precond_density_qn failed: Error of the inverse "// &
-                "not passed on."
             test_precond_density_qn = .false.
         end if
 
@@ -3616,19 +3808,9 @@ contains
                 "without the response."
             test_precond_density_qn = .false.
         end if
-        if (.not. allocated(basis%received)) then
-            write(stderr, *) "test_precond_density_qn failed: Preconditioner of "// &
-                "the orbital basis not called without the response."
-            test_precond_density_qn = .false.
-        else if (any(shape(basis%received) /= [n_param])) then
-            write(stderr, *) "test_precond_density_qn failed: Residual not handed "// &
-                "to the orbital basis."
-            test_precond_density_qn = .false.
-        else if (.not. is_at_most(norm2(basis%received - residual), tol)) then
-            write(stderr, *) "test_precond_density_qn failed: Residual not handed "// &
-                "to the orbital basis."
-            test_precond_density_qn = .false.
-        end if
+        if (.not. check_precond_delegation( &
+            basis%received, residual, precond_residual, error, "orbital basis", &
+            "test_precond_density_qn")) test_precond_density_qn = .false.
         if (.not. is_close(basis%received_level_shift, mu)) then
             write(stderr, *) "test_precond_density_qn failed: Level shift not "// &
                 "handed to the orbital basis."
@@ -3639,16 +3821,6 @@ contains
                 "to the orbital basis."
             test_precond_density_qn = .false.
         end if
-        if (.not. is_at_most(norm2(precond_residual - 3.0_rp * residual), tol)) then
-            write(stderr, *) "test_precond_density_qn failed: Result of the "// &
-                "orbital basis not passed on."
-            test_precond_density_qn = .false.
-        end if
-        if (error /= 1) then
-            write(stderr, *) "test_precond_density_qn failed: Error of the orbital "// &
-                "basis not passed on."
-            test_precond_density_qn = .false.
-        end if
 
     end function test_precond_density_qn
 
@@ -3656,8 +3828,10 @@ contains
         !
         ! this function tests the subroutine which defines the positive-definite
         ! preconditioner of the density QN approximate Hessian, which hands the
-        ! residual and the context to the one of the orbital basis and passes on what
-        ! it returns
+        ! residual to the inverse of the positive-definite counterpart of the
+        ! approximate Hessian or, without the response in the preconditioner, together
+        ! with the context to the positive-definite preconditioner of the orbital basis
+        ! and passes on what it returns
         !
         use otr_common_unit_tests, only: level_context
         use otr_mo_test_reference, only: n_param
@@ -3671,42 +3845,43 @@ contains
         ! assume tests pass
         test_precond_pd_density_qn = .true.
 
-        ! point the density QN object at a recording orbital basis whose preconditioner
-        ! fails
+        ! call routine for an inverse which fails and determine if the residual is
+        ! handed to it and its result and error are passed on
+        call random_number(residual)
+        density_qn%error = 1
+        call density_qn%precond_pd(residual, precond_residual, error, &
+                                   level_context(density_qn, 1_ip))
+        if (.not. check_precond_delegation( &
+            density_qn%received, residual, precond_residual, error, "inverse", &
+            "test_precond_pd_density_qn")) test_precond_pd_density_qn = .false.
+        if (.not. density_qn%pd_inverse_called) then
+            write(stderr, *) "test_precond_pd_density_qn failed: Inverse called is "// &
+                "not that of the positive-definite counterpart."
+            test_precond_pd_density_qn = .false.
+        end if
+
+        ! call routine without the response in the preconditioner for a recording
+        ! orbital basis whose preconditioner fails and determine if the residual and
+        ! the context are handed to it instead of the inverse and its result and error
+        ! are passed on
+        if (allocated(density_qn%received)) deallocate(density_qn%received)
+        density_qn%settings%precond_response = .false.
         density_qn%orbitals => basis
         basis%error = 1
         context => level_context(density_qn, 1_ip)
-        call random_number(residual)
-
-        ! call routine and determine if the residual and the context are handed to the
-        ! orbital basis and its result and error are passed on
+        precond_residual = 0.0_rp
         call density_qn%precond_pd(residual, precond_residual, error, context)
-        if (.not. allocated(basis%received)) then
-            write(stderr, *) "test_precond_pd_density_qn failed: Preconditioner of "// &
-                "the orbital basis not called."
-            test_precond_pd_density_qn = .false.
-        else if (any(shape(basis%received) /= [n_param])) then
-            write(stderr, *) "test_precond_pd_density_qn failed: Residual not "// &
-                "handed to the orbital basis."
-            test_precond_pd_density_qn = .false.
-        else if (.not. is_at_most(norm2(basis%received - residual), tol)) then
-            write(stderr, *) "test_precond_pd_density_qn failed: Residual not "// &
-                "handed to the orbital basis."
+        if (allocated(density_qn%received)) then
+            write(stderr, *) "test_precond_pd_density_qn failed: Inverse called "// &
+                "without the response."
             test_precond_pd_density_qn = .false.
         end if
+        if (.not. check_precond_delegation( &
+            basis%received, residual, precond_residual, error, "orbital basis", &
+            "test_precond_pd_density_qn")) test_precond_pd_density_qn = .false.
         if (.not. associated(basis%received_context, context)) then
             write(stderr, *) "test_precond_pd_density_qn failed: Context not "// &
                 "handed to the orbital basis."
-            test_precond_pd_density_qn = .false.
-        end if
-        if (.not. is_at_most(norm2(precond_residual - 3.0_rp * residual), tol)) then
-            write(stderr, *) "test_precond_pd_density_qn failed: Result of the "// &
-                "orbital basis not passed on."
-            test_precond_pd_density_qn = .false.
-        end if
-        if (error /= 1) then
-            write(stderr, *) "test_precond_pd_density_qn failed: Error of the "// &
-                "orbital basis not passed on."
             test_precond_pd_density_qn = .false.
         end if
 
@@ -7172,6 +7347,47 @@ contains
         end if
 
     end function test_spectral_to_dense
+
+    logical(c_bool) function test_weighted_dirs_overlap() bind(C)
+        !
+        ! this function tests the function which returns the overlap of two sets of
+        ! directions weighted by the inverse of a diagonal, for a number of rows which
+        ! the blocks of the accumulation do not divide
+        !
+        use otr_density_qn, only: weighted_dirs_overlap
+
+        integer(ip), parameter :: n_rows = 7, n_left = 3, n_right = 2
+
+        real(rp) :: left_dirs(n_rows, n_left), right_dirs(n_rows, n_right), &
+                    divisors(n_rows), expected(n_left, n_right)
+        real(rp), allocatable :: overlap(:, :)
+
+        ! assume tests pass
+        test_weighted_dirs_overlap = .true.
+
+        ! initialize random directions and random divisors of both signs bounded away
+        ! from zero
+        call random_number(left_dirs)
+        call random_number(right_dirs)
+        call random_number(divisors)
+        divisors = sign(1.0_rp + divisors, divisors - 0.5_rp)
+
+        ! initialize the expected overlap with the left directions weighted row by row
+        expected = matmul(transpose(left_dirs / spread(divisors, 2, n_left)), &
+                          right_dirs)
+
+        ! call routine and determine if dimensions and values of the overlap match
+        overlap = weighted_dirs_overlap(left_dirs, right_dirs, divisors)
+        if (size(overlap, 1) /= n_left .or. size(overlap, 2) /= n_right) then
+            write(stderr, *) "test_weighted_dirs_overlap failed: Incorrect "// &
+                "dimensions of the overlap."
+            test_weighted_dirs_overlap = .false.
+        else if (.not. is_at_most(norm2(overlap - expected), tol)) then
+            write(stderr, *) "test_weighted_dirs_overlap failed: Incorrect overlap."
+            test_weighted_dirs_overlap = .false.
+        end if
+
+    end function test_weighted_dirs_overlap
 
     logical(c_bool) function test_find_trial() bind(C)
         !

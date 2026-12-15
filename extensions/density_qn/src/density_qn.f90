@@ -173,6 +173,7 @@ module otr_density_qn
         procedure :: precond_pd => precond_pd_density_qn
         procedure :: get_extra_trial_vectors => get_extra_trial_vectors_density_qn
         procedure :: inv_hess_x => inv_hess_x_density_qn
+        procedure :: inv_pd_hess_x => inv_pd_hess_x_density_qn
         procedure :: build_hess_model_cs
         procedure :: build_hess_model_os
         procedure :: rebuild_stale_hess_model
@@ -1687,10 +1688,9 @@ contains
             !
             real(rp), intent(in) :: eig_expansion_dirs(:, :), eig_projection_dirs(:, :)
 
-            integer(ip) :: j, first, n_rows, block_rows, info
+            integer(ip) :: j, info
             character(len=300) :: msg
-            real(rp), allocatable :: weighted_projection(:, :), expansion_rows(:, :), &
-                                     dirs_overlap(:, :), bracket_matrix(:, :), &
+            real(rp), allocatable :: dirs_overlap(:, :), bracket_matrix(:, :), &
                                      projected_x(:), bracket_rhs(:), bracket_solution(:)
             integer(ip), allocatable :: ipiv(:)
             external :: dgemv, dgemm, dgesv
@@ -1700,27 +1700,9 @@ contains
             call dgemv("T", n_param, n_dirs, 1.0_rp, eig_projection_dirs, n_param, &
                        scaled_x, 1_ip, 0.0_rp, projected_x, 1_ip)
 
-            ! dirs_overlap = P^T D^-1 E, accumulated over blocks of rows with as many
-            ! entries as a single direction, so that the projection directions weighted
-            ! by D^-1 are only formed block by block, while every direction is still
-            ! read once
-            block_rows = (n_param - 1) / max(n_dirs, 1_ip) + 1
-            allocate(weighted_projection(block_rows, n_dirs), &
-                     expansion_rows(block_rows, n_dirs), dirs_overlap(n_dirs, n_dirs))
-            dirs_overlap = 0.0_rp
-            do first = 1, n_param, block_rows
-                n_rows = min(block_rows, n_param - first + 1)
-                do j = 1, n_rows
-                    weighted_projection(j, :) = &
-                        eig_projection_dirs(first + j - 1, :) / divisors(first + j - 1)
-                end do
-                expansion_rows(:n_rows, :) = &
-                    eig_expansion_dirs(first:first + n_rows - 1, :)
-                call dgemm("T", "N", n_dirs, n_dirs, n_rows, 1.0_rp, &
-                           weighted_projection, block_rows, expansion_rows, &
-                           block_rows, 1.0_rp, dirs_overlap, n_dirs)
-            end do
-            deallocate(weighted_projection, expansion_rows)
+            ! dirs_overlap = P^T D^-1 E
+            dirs_overlap = &
+                weighted_dirs_overlap(eig_projection_dirs, eig_expansion_dirs, divisors)
 
             ! solve (I + C * P^T D^-1 E) bracket_solution = C * projected_x
             allocate(bracket_matrix(n_dirs, n_dirs))
@@ -1755,6 +1737,128 @@ contains
 
     end subroutine inv_hess_x_density_qn
 
+    subroutine inv_pd_hess_x_density_qn(self, x, inv_hess_x, error)
+        !
+        ! this subroutine applies the inverse of a positive-definite counterpart of the
+        ! approximate Hessian to a vector; with E the expansion directions, C the
+        ! coupling matrix and D the static part with its eigenvalues replaced by their
+        ! floored magnitudes, as in the positive-definite preconditioner of the orbital
+        ! basis, the approximate Hessian becomes
+        !
+        !     D + E C E^T = D^1/2 (I + Q V diag(lambda) V^T Q^T) D^1/2
+        !
+        ! with the symmetrically orthonormalized scaled directions
+        !
+        !     Q = D^-1/2 E dirs_overlap^-1/2,   dirs_overlap = E^T D^-1 E
+        !
+        ! and the eigenvalues lambda and eigenvectors V of the coupling matrix between
+        ! them, dirs_overlap^1/2 C dirs_overlap^1/2; the middle factor has the
+        ! eigenvalues 1 + lambda on the span of Q and is the identity elsewhere, and
+        ! replacing them by their floored magnitudes as well gives the
+        ! positive-definite counterpart, whose inverse is
+        !
+        !     D^-1 - D^-1 E weights E^T D^-1
+        !     weights = basis diag(1 - 1 / |1 + lambda|) basis^T
+        !     basis = dirs_overlap^-1/2 V
+        !
+        ! applied in the eigenbasis of the static part; it equals inv_hess_x without a
+        ! level shift if no eigenvalue is replaced, and like it needs the response in
+        ! the preconditioner; for standard ARH, whose low-rank part is not symmetric,
+        ! it is the inverse of D alone
+        !
+        use opentrustregion_core, only: symm_mat_diag, precond_rel_floor_factor
+        use otr_common, only: positive_definite_divisors
+
+        class(density_qn_type), intent(inout) :: self
+        real(rp), intent(in), target :: x(:)
+        real(rp), intent(out), target :: inv_hess_x(:)
+        integer(ip), intent(out) :: error
+
+        integer(ip) :: n_param, n_dirs
+        real(rp) :: eig_val_thresh
+        real(rp), allocatable :: &
+            divisors(:), scaled_x(:), dirs_overlap(:, :), eig_vals(:), eig_vecs(:, :), &
+            inv_sqrt_vals(:), sqrt_overlap(:, :), inv_sqrt_overlap(:, :), temp(:, :), &
+            orth_coupling(:, :), basis(:, :), weights(:, :), projected_x(:), &
+            weighted_x(:), correction(:)
+        external :: dgemm, dgemv
+
+        ! initialize error flag
+        error = 0
+
+        ! rebuild the approximate Hessian model if it is stale; every build refreshes
+        ! the eigendecomposition of the static part, which only changes together with
+        ! the model
+        call self%rebuild_stale_hess_model(error)
+        if (error /= 0) return
+
+        ! rotate x into the static-Hessian eigenbasis and apply D^-1
+        divisors = positive_definite_divisors(self%orbitals%get_hess_eigval_pairs())
+        scaled_x = self%orbitals%rotate_to_hess_eigenbasis(x) / divisors
+
+        ! fall back to the static part alone if there is no low-rank correction or if
+        ! it is not symmetric, its projection directions being held apart from the
+        ! expansion directions
+        if (.not. allocated(self%coupling_matrix) .or. &
+            allocated(self%projection_dirs)) then
+            inv_hess_x = self%orbitals%rotate_from_hess_eigenbasis(scaled_x)
+            return
+        end if
+
+        ! get parameters
+        n_param = size(x)
+        n_dirs = size(self%expansion_dirs, 2)
+
+        ! square root and inverse square root of dirs_overlap = E^T D^-1 E from its
+        ! eigendecomposition, both without the eigenvalues at the level of numerical
+        ! noise relative to the largest one, which belong to linearly dependent
+        ! directions
+        dirs_overlap = &
+            weighted_dirs_overlap(self%expansion_dirs, self%expansion_dirs, divisors)
+        allocate(eig_vals(n_dirs), eig_vecs(n_dirs, n_dirs))
+        call symm_mat_diag(dirs_overlap, eig_vals, eig_vecs, self%settings, error)
+        call add_error_origin(error, self%error_origin, self%settings)
+        if (error /= 0) return
+        eig_val_thresh = eig_val_noise_factor * maxval(abs(eig_vals)) * epsilon(1.0_rp)
+        allocate(inv_sqrt_vals(n_dirs), source=0.0_rp)
+        where (eig_vals > eig_val_thresh) inv_sqrt_vals = 1.0_rp / sqrt(eig_vals)
+        sqrt_overlap = spectral_to_dense(eig_vecs, eig_vals * inv_sqrt_vals)
+        inv_sqrt_overlap = spectral_to_dense(eig_vecs, inv_sqrt_vals)
+
+        ! eigenvalues lambda and eigenvectors V of the coupling matrix between the
+        ! orthonormalized directions, dirs_overlap^1/2 C dirs_overlap^1/2
+        allocate(temp(n_dirs, n_dirs), orth_coupling(n_dirs, n_dirs))
+        call dgemm("N", "N", n_dirs, n_dirs, n_dirs, 1.0_rp, self%coupling_matrix, &
+                   n_dirs, sqrt_overlap, n_dirs, 0.0_rp, temp, n_dirs)
+        call dgemm("N", "N", n_dirs, n_dirs, n_dirs, 1.0_rp, sqrt_overlap, n_dirs, &
+                   temp, n_dirs, 0.0_rp, orth_coupling, n_dirs)
+        call symm_mat_diag(orth_coupling, eig_vals, eig_vecs, self%settings, error)
+        call add_error_origin(error, self%error_origin, self%settings)
+        if (error /= 0) return
+
+        ! basis = dirs_overlap^-1/2 V and weights = basis diag(1 - 1 / |1 + lambda|)
+        ! basis^T with the magnitudes floored
+        allocate(basis(n_dirs, n_dirs))
+        call dgemm("N", "N", n_dirs, n_dirs, n_dirs, 1.0_rp, inv_sqrt_overlap, n_dirs, &
+                   eig_vecs, n_dirs, 0.0_rp, basis, n_dirs)
+        weights = spectral_to_dense(basis, 1.0_rp - 1.0_rp / max( &
+            abs(1.0_rp + eig_vals), precond_rel_floor_factor))
+
+        ! correction = D^-1 E weights E^T D^-1 x
+        allocate(projected_x(n_dirs), weighted_x(n_dirs), correction(n_param))
+        call dgemv("T", n_param, n_dirs, 1.0_rp, self%expansion_dirs, n_param, &
+                   scaled_x, 1_ip, 0.0_rp, projected_x, 1_ip)
+        call dgemv("N", n_dirs, n_dirs, 1.0_rp, weights, n_dirs, projected_x, 1_ip, &
+                   0.0_rp, weighted_x, 1_ip)
+        call dgemv("N", n_param, n_dirs, 1.0_rp, self%expansion_dirs, n_param, &
+                   weighted_x, 1_ip, 0.0_rp, correction, 1_ip)
+        correction = correction / divisors
+
+        ! result = D^-1 x - correction, rotated back out of the eigenbasis
+        inv_hess_x = self%orbitals%rotate_from_hess_eigenbasis(scaled_x - correction)
+
+    end subroutine inv_pd_hess_x_density_qn
+
     subroutine precond_density_qn(self, residual, mu, precond_residual, error, context)
         !
         ! this subroutine defines the preconditioner of the density QN approximate
@@ -1778,8 +1882,10 @@ contains
 
     subroutine precond_pd_density_qn(self, residual, precond_residual, error, context)
         !
-        ! this subroutine defines the positive-definite preconditioner based on the
-        ! exact eigendecomposition of the static part of the Hessian of the orbitals
+        ! this subroutine defines the positive-definite preconditioner of the density
+        ! QN approximate Hessian, the inverse of its positive-definite counterpart or,
+        ! without the response in the preconditioner, the positive-definite
+        ! preconditioner of the static part of the orbitals
         !
         class(density_qn_type), intent(inout) :: self
         real(rp), intent(in), target :: residual(:)
@@ -1787,7 +1893,11 @@ contains
         integer(ip), intent(out) :: error
         class(*), intent(in), pointer :: context
 
-        call self%orbitals%precond_pd(residual, precond_residual, error, context)
+        if (self%settings%precond_response) then
+            call self%inv_pd_hess_x(residual, precond_residual, error)
+        else
+            call self%orbitals%precond_pd(residual, precond_residual, error, context)
+        end if
 
     end subroutine precond_pd_density_qn
 
@@ -3419,12 +3529,13 @@ contains
 
     end subroutine apply_ms_sr1_skip
 
-    function spectral_to_dense(eigvecs, inv_eigvals) result(mat)
+    function spectral_to_dense(eigvecs, eigvals) result(mat)
         !
-        ! this function reconstructs the dense symmetric matrix V * diag(lambda) * V^T
-        ! from its eigenvectors and eigenvalues
+        ! this function returns the dense symmetric matrix V * diag(lambda) * V^T,
+        ! which for orthonormal columns of V is the one with these eigenvectors and
+        ! eigenvalues
         !
-        real(rp), intent(in) :: eigvecs(:, :), inv_eigvals(:)
+        real(rp), intent(in) :: eigvecs(:, :), eigvals(:)
         real(rp), allocatable :: mat(:, :)
 
         integer(ip) :: n, i
@@ -3435,12 +3546,49 @@ contains
         allocate(scaled(n, n), mat(n, n))
         scaled = eigvecs
         do i = 1, n
-            scaled(:, i) = scaled(:, i) * inv_eigvals(i)
+            scaled(:, i) = scaled(:, i) * eigvals(i)
         end do
         call dgemm("N", "T", n, n, n, 1.0_rp, scaled, n, eigvecs, n, 0.0_rp, mat, n)
         deallocate(scaled)
 
     end function spectral_to_dense
+
+    function weighted_dirs_overlap(left_dirs, right_dirs, divisors) result(overlap)
+        !
+        ! this function returns the overlap left_dirs^T D^-1 right_dirs of two sets of
+        ! directions weighted by the inverse of the diagonal D given by its divisors
+        !
+        real(rp), intent(in) :: left_dirs(:, :), right_dirs(:, :), divisors(:)
+        real(rp), allocatable :: overlap(:, :)
+
+        integer(ip) :: n_param, n_left, n_right, block_rows, first, n_rows, j
+        real(rp), allocatable :: weighted_left(:, :), right_rows(:, :)
+        external :: dgemm
+
+        ! get dimensions
+        n_param = size(divisors, kind=ip)
+        n_left = size(left_dirs, 2, kind=ip)
+        n_right = size(right_dirs, 2, kind=ip)
+
+        ! accumulate over blocks of rows with as many entries as a single direction, so
+        ! that the weighted directions are only formed block by block, while every
+        ! direction is still read once
+        block_rows = (n_param - 1) / max(n_left, 1_ip) + 1
+        allocate(weighted_left(block_rows, n_left), right_rows(block_rows, n_right), &
+                 overlap(n_left, n_right))
+        overlap = 0.0_rp
+        do first = 1, n_param, block_rows
+            n_rows = min(block_rows, n_param - first + 1)
+            do j = 1, n_rows
+                weighted_left(j, :) = left_dirs(first + j - 1, :) / &
+                                      divisors(first + j - 1)
+            end do
+            right_rows(:n_rows, :) = right_dirs(first:first + n_rows - 1, :)
+            call dgemm("T", "N", n_left, n_right, n_rows, 1.0_rp, weighted_left, &
+                       block_rows, right_rows, block_rows, 1.0_rp, overlap, n_left)
+        end do
+
+    end function weighted_dirs_overlap
 
     function find_trial(self, kappa) result(i_entry)
         !
