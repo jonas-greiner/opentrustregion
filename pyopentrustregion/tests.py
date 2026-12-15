@@ -191,6 +191,7 @@ fortran_tests = {
         "h2o_fb_solver_davidson_ah",
         "h2o_fb_solver_default",
         "h2o_fb_solver_gltr",
+        "h2o_fb_solver_gltr_two_pass",
         "h2o_fb_solver_hess_symm",
         "h2o_fb_solver_jacobi_davidson_ah",
         "h2o_fb_solver_jacobi_davidson_ls",

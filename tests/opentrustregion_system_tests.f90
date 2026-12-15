@@ -669,6 +669,17 @@ contains
 
     end function test_h2o_fb_solver_gltr
 
+    logical(c_bool) function test_h2o_fb_solver_gltr_two_pass() bind(C)
+        !
+        ! this function tests the solver for the Foster-Boys localization of the
+        ! occupied orbitals of water with the two-pass generalized Lanczos trust region
+        ! subsystem solver
+        !
+        test_h2o_fb_solver_gltr_two_pass = logical(check_h2o_fb_solver( &
+            "h2o_fb_solver_gltr_two_pass", "gltr_two_pass"), kind=c_bool)
+
+    end function test_h2o_fb_solver_gltr_two_pass
+
     logical(c_bool) function test_h2o_fb_solver_line_search() bind(C)
         !
         ! this function tests the solver for the Foster-Boys localization of the

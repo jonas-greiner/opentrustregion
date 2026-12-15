@@ -52,9 +52,9 @@ module opentrustregion_core
     ! define the options of the subsystem solver, of the trust region shape and of the
     ! diagonalization solver
     character(len=*), parameter :: &
-        subsystem_solver_options(6) = [character(len=18) :: "davidson_ls", &
-                                       "davidson_ah", "jacobi-davidson_ls", &
-                                       "jacobi-davidson_ah", "tcg", "gltr"], &
+        subsystem_solver_options(7) = [ &
+            character(len=18) :: "davidson_ls", "davidson_ah", "jacobi-davidson_ls", &
+            "jacobi-davidson_ah", "tcg", "gltr", "gltr_two_pass"], &
         trust_region_shape_options(2) = &
             [character(len=11) :: "spherical", "ellipsoidal"], &
         diag_solver_options(2) = [character(len=15) :: "davidson", "jacobi-davidson"]
@@ -156,17 +156,25 @@ module opentrustregion_core
         type(stability_state_type) :: stability_state = stability_state_type()
     end type
 
+    ! derived type for a vector which is allocated on its own, so that an array of them
+    ! only takes the memory of the vectors it holds
+    type :: vector_type
+        real(rp), allocatable :: elements(:)
+    end type
+
     ! derived type for the Lanczos process of the generalized Lanczos trust region
     ! method: the tridiagonal matrix of the reduced problem and its right hand side,
     ! the solution and the eigenvector of the lowest eigenvalue of the reduced problem
     ! with its size, whether it is interior, whether the hard case occurred, the hard
     ! case step size, the multiplier and the lowest eigenvalue, and the step sizes,
     ! residual dot products and preconditioned residuals of the Lanczos iterations,
-    ! from which the solution is assembled
+    ! from which the solution is assembled, the preconditioned residuals being
+    ! unallocated if a second pass recomputes them
     type :: gltr_lanczos_type
         real(rp), allocatable :: diag(:), off_diag(:), rhs(:), red_space_solution(:), &
                                  red_space_eigenvec(:), stepsize_list(:), &
-                                 residual_dot_list(:), precond_residuals(:, :)
+                                 residual_dot_list(:)
+        type(vector_type), allocatable :: precond_residuals(:)
         integer(ip) :: n_red_space = 0
         logical :: interior = .true., hard_case = .false.
         real(rp) :: hard_case_step_size = 0.0_rp, lambda = 0.0_rp, &
@@ -543,7 +551,7 @@ contains
                     unresolved_step, error)
                 call add_error_origin(error, error_solver, local_settings)
                 if (error /= 0) return
-            else if (local_settings%subsystem_solver == "gltr") then
+            else if (string_in("gltr", local_settings%subsystem_solver)) then
                 ! solve trust region subproblem with generalized Lanczos
                 call generalized_lanczos_trust_region( &
                     func, grad, h_diag, n_param, obj_func, hess_x_funptr, &
@@ -3638,7 +3646,9 @@ contains
         !
         ! this subroutine performs generalized Lanczos trust region to solve the trust
         ! region subproblem, this implementation is based on the implementation of GLTR
-        ! in the GALAHAD library (https://github.com/ralna/GALAHAD)
+        ! in the GALAHAD library (https://github.com/ralna/GALAHAD), but by default
+        ! stores the preconditioned residuals instead of recomputing them in a second
+        ! pass
         !
         real(rp), intent(in) :: func, grad(:), h_diag(:)
         integer(ip), intent(in) :: n_param
@@ -3651,7 +3661,7 @@ contains
         logical, intent(out) :: unresolved_step
         integer(ip), intent(out) :: error
 
-        real(rp), allocatable :: residual(:), perturbed_grad(:)
+        real(rp), allocatable :: perturbed_grad(:)
         real(rp) :: new_func, func_diff, pred_func, conv_tol, red_space_residual_norm
         logical :: restart_lanczos, accept_step, micro_converged
         type(gltr_lanczos_type) :: lanczos
@@ -3670,25 +3680,25 @@ contains
         ! set restart Lanczos boolean, there is no Lanczos factorization yet
         restart_lanczos = .false.
 
-        ! allocate space for residual
-        allocate(residual(n_param))
-
         ! allocate space for the Lanczos tridiagonal, the right hand side, solution and
         ! eigenvector of the reduced problem, and the step sizes, residual dot products
-        ! and preconditioned residuals of the Lanczos iterations, from which the
-        ! solution is assembled
+        ! and, unless a second pass recomputes them, preconditioned residuals of the
+        ! Lanczos iterations, from which the solution is assembled and each of which is
+        ! allocated once it is stored
         allocate(lanczos%diag(settings%n_micro + 1), &
                  lanczos%off_diag(settings%n_micro), &
                  lanczos%rhs(settings%n_micro + 1), &
                  lanczos%red_space_solution(settings%n_micro + 1), &
                  lanczos%red_space_eigenvec(settings%n_micro + 1), &
                  lanczos%stepsize_list(settings%n_micro), &
-                 lanczos%residual_dot_list(settings%n_micro), &
-                 lanczos%precond_residuals(n_param, settings%n_micro))
+                 lanczos%residual_dot_list(settings%n_micro))
+        if (settings%subsystem_solver /= "gltr_two_pass") &
+            allocate(lanczos%precond_residuals(settings%n_micro))
 
         ! perturb the gradient once for the whole subproblem, so that every Lanczos
         ! process started for it, after a rejected step or when a smaller trust radius
         ! cannot reuse the stored factorization, solves the same perturbed problem
+        allocate(perturbed_grad(n_param))
         perturbed_grad = grad
         if (settings%grad_noise) then
             call perturb_vector(perturbed_grad, noise_level(settings, local_region), &
@@ -3702,16 +3712,12 @@ contains
             ! reset micro iteration convergence flag
             micro_converged = .false.
 
-            ! reset problem
-            residual = perturbed_grad
-            solution = 0.0_rp
-
             ! run the Lanczos process, which assembles the solution itself, unless its
             ! stored factorization can be reused for the smaller trust radius after a
             ! rejected step
             if (.not. restart_lanczos .or. lanczos%n_red_space <= 0) then
                 call gltr_lanczos_process( &
-                    func, h_diag, hess_x_funptr, residual, solution, lanczos, &
+                    func, perturbed_grad, h_diag, hess_x_funptr, solution, lanczos, &
                     pred_func, solution_norm, micro_converged, &
                     noise_level(settings, local_region), settings, state, error)
             else
@@ -3751,8 +3757,9 @@ contains
                     solution_norm = &
                         dnrm2(lanczos%n_red_space, lanczos%red_space_solution, 1_ip)
                 end if
-                call gltr_assemble_solution(lanczos, hess_x_funptr, solution, &
-                                            settings, state%n_hess_x, error)
+                call gltr_assemble_solution(lanczos, perturbed_grad, h_diag, &
+                                            hess_x_funptr, solution, settings, &
+                                            state%n_hess_x, error)
                 micro_converged = .true.
             end if
             if (error /= 0) exit
@@ -3779,8 +3786,8 @@ contains
         ! return the multiplier of the trust region constraint
         lambda = lanczos%lambda
 
-        ! deallocate arrays
-        deallocate(residual, perturbed_grad)
+        ! deallocate perturbed gradient
+        deallocate(perturbed_grad)
 
     end subroutine generalized_lanczos_trust_region
 
@@ -4175,7 +4182,7 @@ contains
             (string_in("ah", settings%subsystem_solver) .or. &
              string_in("jacobi-davidson", settings%subsystem_solver) .or. &
              settings%subsystem_solver == "tcg" .or. &
-             settings%subsystem_solver == "gltr")) then
+             string_in("gltr", settings%subsystem_solver))) then
             call settings%log("Non-symmetric Hessian not supported with augmented "// &
                               "Hessian, Jacobi-Davidson, truncated conjugate "// &
                               "gradient, or generalized Lanczos trust region "// &
@@ -4571,20 +4578,21 @@ contains
 
     end function string_in
 
-    subroutine gltr_lanczos_process(func, h_diag, hess_x_funptr, residual, solution, &
+    subroutine gltr_lanczos_process(func, grad, h_diag, hess_x_funptr, solution, &
                                     lanczos, pred_func, solution_norm, &
                                     micro_converged, noise, settings, state, error)
         !
-        ! this subroutine runs the Lanczos process, which builds the tridiagonal matrix
-        ! and the right hand side of the reduced problem together with the step sizes,
-        ! the residual dot products and the preconditioned residuals of its
-        ! iterations, and solves the trust region subproblem, by conjugate gradient
-        ! while its solution is interior and on the reduced problem once it reaches
-        ! the trust region boundary, from where the solution is assembled
+        ! this subroutine runs the Lanczos process from the gradient, which builds the
+        ! tridiagonal matrix and the right hand side of the reduced problem together
+        ! with the step sizes, the residual dot products and, if they are stored, the
+        ! preconditioned residuals of its iterations, and solves the trust region
+        ! subproblem, by conjugate gradient while its solution is interior and on the
+        ! reduced problem once it reaches the trust region boundary, from where the
+        ! solution is assembled
         !
-        real(rp), intent(in) :: func, h_diag(:), noise
+        real(rp), intent(in) :: func, grad(:), h_diag(:), noise
         procedure(hess_x_type), intent(in), pointer :: hess_x_funptr
-        real(rp), intent(inout) :: residual(:), solution(:)
+        real(rp), intent(out) :: solution(:)
         type(gltr_lanczos_type), intent(inout) :: lanczos
         real(rp), intent(out) :: pred_func, solution_norm
         logical, intent(out) :: micro_converged
@@ -4592,8 +4600,7 @@ contains
         type(solver_state_type), intent(inout), target :: state
         integer(ip), intent(out) :: error
 
-        real(rp), allocatable :: vector(:), basis_vec(:), next_residual(:), &
-                                 next_precond_residual(:)
+        real(rp), allocatable :: residual(:), vector(:), basis_vec(:)
         integer(ip) :: n_param, imicro
         real(rp) :: step_size, alpha, trial_solution_dot, basis_vec_dot, solution_dot, &
                     solution_basis_vec_dot, residual_dot, residual_dot_old, beta, &
@@ -4607,7 +4614,11 @@ contains
         error = 0
 
         ! number of parameters
-        n_param = size(residual)
+        n_param = size(grad)
+
+        ! start from the vanishing solution, whose residual is the gradient
+        residual = grad
+        solution = 0.0_rp
 
         ! initialize micro iteration convergence flag
         micro_converged = .false.
@@ -4666,11 +4677,6 @@ contains
                                             settings, error)
             if (error /= 0) exit
             residual_norm = sqrt(residual_dot)
-
-            ! save preconditioned residual, from which the solution on the trust region
-            ! boundary is assembled
-            if (imicro < settings%n_micro) &
-                lanczos%precond_residuals(:, imicro + 1) = vector
 
             ! get coupling coefficient and Lanczos tridiagonal elements, storing the
             ! off-diagonal element right away, since a restart with a smaller trust
@@ -4735,12 +4741,8 @@ contains
                     ! subproblem the previous iteration solved
                     lanczos%n_red_space = imicro
 
-                    ! record the optimal objective function value and assemble the
-                    ! solution
+                    ! record the optimal objective function value
                     pred_func = func + min_func_diff
-                    call gltr_assemble_solution(lanczos, hess_x_funptr, solution, &
-                                                settings, state%n_hess_x, error)
-                    if (error /= 0) exit
                     micro_converged = .true.
                     exit
                 end if
@@ -4750,8 +4752,14 @@ contains
                 basis_vec_dot = residual_dot
                 lanczos%diag(1) = lanczos_diag_elem
             end if
-            lanczos%residual_dot_list(imicro + 1) = residual_dot
             residual_dot_old = residual_dot
+
+            ! store the residual dot product and, unless a second pass recomputes it,
+            ! the preconditioned residual, from which the solution on the trust region
+            ! boundary is assembled
+            lanczos%residual_dot_list(imicro + 1) = residual_dot
+            if (allocated(lanczos%precond_residuals)) &
+                lanczos%precond_residuals(imicro + 1)%elements = vector
 
             ! increment number of microiterations
             imicro = imicro + 1
@@ -4796,24 +4804,19 @@ contains
                                             solution, pred_func, alpha)
 
                 ! when the model has no curvature in the new basis vector direction
-                ! relative to its length in the trust region metric, find the
-                ! appropriate point and the gradient (residual) on the boundary and
-                ! stop, after storing the off-diagonal element coupling this Lanczos
-                ! vector to the next one, from the residual the conjugate gradient
-                ! step reaches, which a restart with a smaller trust radius reads to
-                ! reuse the Lanczos process
+                ! relative to its length in the trust region metric, stop at this
+                ! point, after storing the off-diagonal element coupling this Lanczos
+                ! vector to the next one, from the residual the conjugate gradient step
+                ! reaches, which a restart with a smaller trust radius reads to reuse
+                ! the Lanczos process
                 if (abs(curvature) < numerical_zero * basis_vec_dot) then
-                    next_residual = residual + step_size * vector
-                    allocate(next_precond_residual(n_param))
-                    call gltr_precondition_residual(next_residual, h_diag, &
-                                                    next_precond_residual, &
+                    residual = residual + step_size * vector
+                    call gltr_precondition_residual(residual, h_diag, vector, &
                                                     next_residual_dot, settings, error)
                     if (error /= 0) exit
                     lanczos%off_diag(imicro) = &
                         sqrt(next_residual_dot / residual_dot) / abs(step_size)
-                    step_size = alpha
                     lanczos%n_red_space = imicro
-                    residual = residual + step_size * vector
                     micro_converged = .true.
                     exit
                 ! if a more accurate solution is required, switch modes
@@ -4869,8 +4872,15 @@ contains
             residual = residual + step_size * vector
         end do
 
-        ! deallocate vectors
-        deallocate(vector, basis_vec)
+        ! deallocate vectors, before the solution is assembled, so that their memory is
+        ! available to a second pass
+        deallocate(residual, vector, basis_vec)
+        if (error /= 0) return
+
+        ! assemble the solution on the trust region boundary
+        if (.not. lanczos%interior) &
+            call gltr_assemble_solution(lanczos, grad, h_diag, hess_x_funptr, &
+                                        solution, settings, state%n_hess_x, error)
 
     end subroutine gltr_lanczos_process
 
@@ -4907,59 +4917,90 @@ contains
 
     end subroutine gltr_precondition_residual
 
-    subroutine gltr_assemble_solution(lanczos, hess_x_funptr, solution, settings, &
-                                      n_hess_x, error)
+    subroutine gltr_assemble_solution(lanczos, grad, h_diag, hess_x_funptr, solution, &
+                                      settings, n_hess_x, error)
         !
         ! this subroutine assembles the solution of the trust region subproblem from
         ! the solution of the reduced problem and the preconditioned residuals of the
-        ! Lanczos process, whose Lanczos vectors are these residuals normalized and
-        ! alternating in sign with the step sizes, and completes it in the hard case
-        ! along the eigenvector of the lowest eigenvalue assembled in the same way
+        ! Lanczos process, which are stored or recomputed from the gradient in a second
+        ! pass and whose Lanczos vectors are these residuals normalized and alternating
+        ! in sign with the step sizes, and completes it in the hard case along the
+        ! eigenvector of the lowest eigenvalue assembled in the same way
         !
         type(gltr_lanczos_type), intent(in) :: lanczos
+        real(rp), intent(in) :: grad(:), h_diag(:)
         procedure(hess_x_type), intent(in), pointer :: hess_x_funptr
         real(rp), intent(out) :: solution(:)
         type(solver_settings_type), intent(in) :: settings
         integer(ip), intent(inout), target :: n_hess_x
         integer(ip), intent(out) :: error
 
-        real(rp), allocatable :: solution_coeffs(:), eigenvec_coeffs(:), eigenvec(:), &
-                                 hess_eigenvec(:)
-        real(rp) :: tau, u_norm
-        integer(ip) :: i
+        real(rp), allocatable :: residual(:), vector(:), basis_vec(:), eigenvec(:)
+        real(rp) :: tau, coeff, residual_dot, beta, u_norm
+        integer(ip) :: n_param, i
+        logical :: second_pass
         real(rp), external :: ddot
 
         ! initialize error flag
         error = 0
 
-        ! coefficients of the preconditioned residuals
-        allocate(solution_coeffs(lanczos%n_red_space), &
-                 eigenvec_coeffs(lanczos%n_red_space))
+        ! number of parameters
+        n_param = size(grad)
+
+        ! initialize the solution and in the hard case the eigenvector
+        allocate(vector(n_param))
+        solution = 0.0_rp
+        if (lanczos%hard_case) allocate(eigenvec(n_param), source=0.0_rp)
+
+        ! a second pass repeats the conjugate gradient recurrence of the Lanczos
+        ! process from the gradient, the residual of the vanishing solution
+        second_pass = .not. allocated(lanczos%precond_residuals)
+        beta = 0.0_rp
+        if (second_pass) then
+            residual = grad
+            allocate(basis_vec(n_param), source=0.0_rp)
+        end if
+
+        ! sum over the Lanczos vectors, the first of which has the sign of its
+        ! preconditioned residual
         tau = 1.0_rp
         do i = 1, lanczos%n_red_space
-            solution_coeffs(i) = tau * (lanczos%red_space_solution(i) / &
-                                        sqrt(lanczos%residual_dot_list(i)))
+            ! obtain the preconditioned residual
+            if (second_pass) then
+                call gltr_precondition_residual(residual, h_diag, vector, &
+                                                residual_dot, settings, error)
+                if (error /= 0) return
+            else
+                vector = lanczos%precond_residuals(i)%elements
+            end if
+
+            ! add the contribution of its Lanczos vector
+            coeff = tau / sqrt(lanczos%residual_dot_list(i))
+            solution = solution + coeff * lanczos%red_space_solution(i) * vector
             if (lanczos%hard_case) &
-                eigenvec_coeffs(i) = tau * (lanczos%red_space_eigenvec(i) / &
-                                            sqrt(lanczos%residual_dot_list(i)))
+                eigenvec = eigenvec + coeff * lanczos%red_space_eigenvec(i) * vector
             tau = -sign(1.0_rp, lanczos%stepsize_list(i)) * tau
+
+            ! obtain the next residual from the Hessian linear transformation of the
+            ! search direction with the stored step size and residual dot products
+            if (second_pass .and. i < lanczos%n_red_space) then
+                if (i > 1) beta = lanczos%residual_dot_list(i) / &
+                                  lanczos%residual_dot_list(i - 1)
+                basis_vec = -vector + beta * basis_vec
+                call invoke_hess_x(hess_x_funptr, basis_vec, vector, settings, &
+                                   n_hess_x, error)
+                if (error /= 0) return
+                residual = residual + lanczos%stepsize_list(i) * vector
+            end if
         end do
 
-        ! assemble the solution
-        solution = matmul(lanczos%precond_residuals(:, :lanczos%n_red_space), &
-                          solution_coeffs)
-
-        ! in the hard case, assemble the eigenvector, scale it to unit norm and
-        ! complete the solution along it to the trust region boundary
+        ! in the hard case, scale the eigenvector to unit norm and complete the
+        ! solution along it to the trust region boundary
         if (lanczos%hard_case) then
-            eigenvec = matmul(lanczos%precond_residuals(:, :lanczos%n_red_space), &
-                              eigenvec_coeffs)
-            allocate(hess_eigenvec(size(eigenvec)))
-            call invoke_hess_x(hess_x_funptr, eigenvec, hess_eigenvec, settings, &
-                               n_hess_x, error)
+            call invoke_hess_x(hess_x_funptr, eigenvec, vector, settings, n_hess_x, &
+                               error)
             if (error /= 0) return
-            u_norm = sqrt(-ddot(size(eigenvec, kind=ip), hess_eigenvec, 1_ip, &
-                                eigenvec, 1_ip) / lanczos%lambda)
+            u_norm = sqrt(-ddot(n_param, vector, 1_ip, eigenvec, 1_ip) / lanczos%lambda)
             solution = solution + (lanczos%hard_case_step_size / u_norm) * eigenvec
         end if
 

@@ -2308,6 +2308,26 @@ contains
 
     end function identity_matrix
 
+    function coupled_matrix(n) result(matrix)
+        !
+        ! this function returns a positive-definite symmetric matrix with increasing
+        ! diagonal elements and off-diagonal elements decaying with the distance from
+        ! the diagonal, which its diagonal does not invert
+        !
+        integer(ip), intent(in) :: n
+        real(rp) :: matrix(n, n)
+
+        integer(ip) :: i, j
+
+        do j = 1, n
+            do i = 1, n
+                matrix(i, j) = 1.0_rp / real(1 + abs(i - j), kind=rp)
+            end do
+            matrix(j, j) = real(1 + j, kind=rp)
+        end do
+
+    end function coupled_matrix
+
     function tridiagonal_matrix(diag, off_diag) result(matrix)
         !
         ! this function returns the symmetric tridiagonal matrix of a diagonal and an
@@ -2558,24 +2578,24 @@ contains
 
     end subroutine setup_hard_case
 
-    subroutine setup_gltr_lanczos(lanczos, n_param, n_micro)
+    subroutine setup_gltr_lanczos(lanczos, n_micro)
         !
         ! this subroutine allocates the Lanczos factorization of generalized Lanczos
-        ! trust region for a number of parameters and micro iterations as the
-        ! subroutine does and fills it with a sentinel, which no Lanczos process leaves
-        ! in an off-diagonal element or a residual dot product, so that elements which
-        ! are read or left without having been set are detected
+        ! trust region for a number of micro iterations as the subroutine does, without
+        ! any preconditioned residual stored, and fills it with a sentinel, which no
+        ! Lanczos process leaves in an off-diagonal element or a residual dot product,
+        ! so that elements which are read or left without having been set are detected
         !
         use opentrustregion_core, only: gltr_lanczos_type
 
         type(gltr_lanczos_type), intent(out) :: lanczos
-        integer(ip), intent(in) :: n_param, n_micro
+        integer(ip), intent(in) :: n_micro
 
         allocate(lanczos%diag(n_micro + 1), lanczos%off_diag(n_micro), &
                  lanczos%rhs(n_micro + 1), lanczos%red_space_solution(n_micro + 1), &
                  lanczos%red_space_eigenvec(n_micro + 1), &
                  lanczos%stepsize_list(n_micro), lanczos%residual_dot_list(n_micro), &
-                 lanczos%precond_residuals(n_param, n_micro))
+                 lanczos%precond_residuals(n_micro))
         lanczos%diag = -1.0_rp
         lanczos%off_diag = -1.0_rp
         lanczos%rhs = -1.0_rp
@@ -2583,7 +2603,6 @@ contains
         lanczos%red_space_eigenvec = -1.0_rp
         lanczos%stepsize_list = -1.0_rp
         lanczos%residual_dot_list = -1.0_rp
-        lanczos%precond_residuals = -1.0_rp
 
     end subroutine setup_gltr_lanczos
 
@@ -10329,8 +10348,9 @@ contains
                     ref_pred_func_diff, noise, trust_radius, double_well_grad(2), &
                     double_well_h_diag(2), double_well_solution(2)
         real(rp), dimension(n_param) :: grad, h_diag, metric, solution, &
-                                        scaled_solution, accepted_solution, residual
-        integer(ip) :: i_case, i_region, i_restart, n_hess_x_ref, error
+                                        scaled_solution, accepted_solution, &
+                                        one_pass_solution, residual
+        integer(ip) :: i_case, i_region, i_restart, n_hess_x_ref, n_second_passes, error
         procedure(obj_func_type), pointer :: obj_func_funptr
         procedure(hess_x_type), pointer :: hess_x_funptr
         logical :: local_region, unresolved_step
@@ -10588,16 +10608,19 @@ contains
         ! start near the minimum with a trust radius far beyond the step, so that the
         ! step ends inside the trust region, with one half as long as this step, so
         ! that it ends on the boundary, and in a spherical trust region with a
-        ! vanishing Hessian, so that the step ends on the boundary after a basis
-        ! vector without curvature, and let the objective function accept this step
-        ! and reject it, so that the subproblem is solved again for the shrunk trust
-        ! radius from the stored Lanczos process, and check that this solution
-        ! performs no Hessian linear transformations, returns the same step inside the
-        ! trust region and a step on the boundary of the shrunk trust region
-        ! otherwise, with its norm in the trust region metric and the relative
-        ! residual of its level-shifted Newton step, and that the objective function is
-        ! evaluated once more, with a reduction factor the Lanczos process reaches
-        ! before the preconditioned residual vanishes numerically
+        ! vanishing Hessian, so that the step ends on the boundary after a basis vector
+        ! without curvature, and let the objective function accept this step and reject
+        ! it, so that the subproblem is solved again for the shrunk trust radius from
+        ! the stored Lanczos process, and check that this solution performs no Hessian
+        ! linear transformations, returns the same step inside the trust region and a
+        ! step on the boundary of the shrunk trust region otherwise, with its norm in
+        ! the trust region metric and the relative residual of its level-shifted Newton
+        ! step, and that the objective function is evaluated once more, with a
+        ! reduction factor the Lanczos process reaches before the preconditioned
+        ! residual vanishes numerically, then that the two-pass subsystem solver
+        ! returns the same step with the Hessian linear transformations of one second
+        ! pass for every step assembled, which is every step but that of a Lanczos
+        ! process which ends inside the trust region or without curvature
         fault_context%fault_callback = 0
         settings%local_red_factor = 1e-3_rp
         metric = ref_trust_region_metric(h_diag)
@@ -10609,12 +10632,14 @@ contains
                 metric = 1.0_rp
                 trust_radius = 0.01_rp
             end if
-            do i_case = 1, 2
+            do i_case = 1, 3
                 if (i_case == 1) then
                     obj_func_funptr => faulty_obj_func
                 else
                     obj_func_funptr => first_step_rejecting_obj_func
                 end if
+                settings%subsystem_solver = &
+                    merge("gltr_two_pass", "gltr         ", i_case == 3)
                 fault_context%n_callback_calls = 0
                 state%trust_radius = trust_radius
                 call generalized_lanczos_trust_region( &
@@ -10625,7 +10650,22 @@ contains
                     accepted_solution = solution
                     n_hess_x_ref = fault_context%n_callback_calls(fault_hess_x)
                     cycle
+                else if (i_case == 3) then
+                    n_second_passes = merge(2_ip, 1_ip, i_restart == 2)
+                    if (error /= 0 .or. &
+                        fault_context%n_callback_calls(fault_hess_x) /= n_hess_x_ref + &
+                        n_second_passes * (n_hess_x_ref - 1) .or. &
+                        .not. all(is_close(solution, one_pass_solution))) then
+                        write(stderr, *) "test_generalized_lanczos_trust_region "// &
+                            "failed: Two-pass subsystem solver does not return the "// &
+                            "same step with the Hessian linear transformations of "// &
+                            "the second passes after rejected step "// &
+                            trim(restart_case_names(i_restart))//"."
+                        test_generalized_lanczos_trust_region = .false.
+                    end if
+                    cycle
                 end if
+                one_pass_solution = solution
                 if (error /= 0 .or. &
                     fault_context%n_callback_calls(fault_obj_func) /= 2 .or. &
                     fault_context%n_callback_calls(fault_hess_x) /= n_hess_x_ref) then
@@ -12748,7 +12788,7 @@ contains
         real(rp), dimension(n_param) :: grad, h_diag, metric, residual, solution
         real(rp), allocatable :: lanczos_vecs(:, :), tridiag(:, :)
         integer(ip) :: i, j, n_interior, error
-        logical :: micro_converged
+        logical :: micro_converged, two_pass
         procedure(hess_x_type), pointer :: hess_x_funptr
         type(hartmann6d_fault_context_type), target :: fault_context
 
@@ -12759,14 +12799,15 @@ contains
         call setup_settings(settings, fault_context)
         hess_x_funptr => faulty_hess_x
         grad = fixed_grad
+        two_pass = .false.
 
         ! run the Lanczos process on the coupled Hessian within a trust region far
         ! beyond the Newton step and check that it converges inside the trust region
         ! with a vanishing multiplier, adds one micro iteration and one Hessian linear
-        ! transformation per Lanczos vector to the state, returns the residual of the
-        ! model at the solution, its norm in the trust region metric, the value the
-        ! model predicts and the relative residual in the inverse metric, below the
-        ! reduction factor
+        ! transformation per Lanczos vector to the state, returns the norm of the
+        ! solution in the trust region metric, the value the model predicts and the
+        ! relative residual of the model at the solution in the inverse metric, below
+        ! the reduction factor
         settings%local_red_factor = 1e-2_rp
         call set_coupled_hessian()
         call run_lanczos_process(10.0_rp, 0.0_rp)
@@ -12777,19 +12818,26 @@ contains
             test_gltr_lanczos_process = .false.
         end if
         call check_counters("inside the trust region")
-        if (.not. is_at_most( &
-            norm2(residual - (grad + matmul(fault_context%hess, solution))), tol)) then
-            write(stderr, *) "test_gltr_lanczos_process failed: Returned residual "// &
-                "is not that of the model at the solution inside the trust region."
-            test_gltr_lanczos_process = .false.
-        end if
         call check_solution("inside the trust region")
+        residual = grad + matmul(fault_context%hess, solution)
         if (.not. is_close(state%relative_residual, metric_norm( &
             residual, 1.0_rp / metric) / metric_norm(grad, 1.0_rp / metric)) .or. &
             .not. is_at_most(state%relative_residual, settings%local_red_factor)) then
             write(stderr, *) "test_gltr_lanczos_process failed: Relative residual "// &
                 "wrong inside the trust region."
             test_gltr_lanczos_process = .false.
+        end if
+
+        ! check that exactly the preconditioned residuals of the Lanczos vectors are
+        ! stored
+        n_interior = lanczos%n_red_space
+        if (any([( &
+            allocated(lanczos%precond_residuals(i)%elements) .neqv. i <= n_interior, &
+            i=1, settings%n_micro)])) then
+            write(stderr, *) "test_gltr_lanczos_process failed: Stored "// &
+                "preconditioned residuals are not those of the Lanczos vectors."
+            test_gltr_lanczos_process = .false.
+            return
         end if
 
         ! assemble the Lanczos vectors, the preconditioned residuals normalized by the
@@ -12799,16 +12847,14 @@ contains
         ! that they reduce the Hessian to the stored tridiagonal matrix and that the
         ! stored off-diagonal element coupling the last of them to the next one is the
         ! one the Hessian has
-        n_interior = lanczos%n_red_space
         allocate(lanczos_vecs(n_param, n_interior + 1), tridiag(n_interior, n_interior))
         do i = 1, n_interior + 1
             if (i <= n_interior) then
-                lanczos_vecs(:, i) = lanczos%precond_residuals(:, i) / &
+                lanczos_vecs(:, i) = lanczos%precond_residuals(i)%elements / &
                                      sqrt(lanczos%residual_dot_list(i))
             else
-                lanczos_vecs(:, i) = &
-                    lanczos%precond_residuals(:, i) / &
-                    sqrt(dot_product(residual, lanczos%precond_residuals(:, i)))
+                lanczos_vecs(:, i) = residual / metric / &
+                                     metric_norm(residual, 1.0_rp / metric)
             end if
             do j = 1, i - 1
                 lanczos_vecs(:, i) = -sign(1.0_rp, lanczos%stepsize_list(j)) * &
@@ -12856,8 +12902,8 @@ contains
 
         ! run the Lanczos process with a limit of micro iterations it cannot converge
         ! within and check that it stops unconverged inside the trust region at the
-        ! limit and returns the residual of the model at the solution and its norm in
-        ! the trust region metric
+        ! limit and returns the norm of the solution in the trust region metric and the
+        ! value the model predicts
         settings%n_micro = 2
         call run_lanczos_process(10.0_rp, 0.0_rp)
         if (error /= 0 .or. micro_converged .or. .not. lanczos%interior .or. &
@@ -12867,21 +12913,19 @@ contains
             test_gltr_lanczos_process = .false.
         end if
         call check_counters("at the micro iteration limit")
-        if (.not. is_at_most( &
-            norm2(residual - (grad + matmul(fault_context%hess, solution))), tol) .or. &
-            .not. is_close(solution_norm, metric_norm(solution, metric))) then
-            write(stderr, *) "test_gltr_lanczos_process failed: Returned residual "// &
-                "or solution norm wrong at the micro iteration limit."
-            test_gltr_lanczos_process = .false.
-        end if
+        call check_solution("at the micro iteration limit")
         call setup_settings(settings, fault_context)
         settings%local_red_factor = 1e-2_rp
 
         ! run the Lanczos process with a trust radius half as long as the solution
         ! inside the trust region, so that its step reaches the trust region boundary
         ! although the curvature is positive, and check that it converges on the trust
-        ! region boundary
+        ! region boundary, without stored preconditioned residuals after a second pass
         trust_radius = 0.5_rp * metric_norm(interior_solution, metric)
+        two_pass = .true.
+        call run_lanczos_process(trust_radius, 0.0_rp)
+        call check_boundary("on the boundary with a second pass", .false.)
+        two_pass = .false.
         call run_lanczos_process(trust_radius, 0.0_rp)
         call check_boundary("on the boundary at positive curvature", .false.)
 
@@ -12983,36 +13027,30 @@ contains
             ! this subroutine sets the coupled positive-definite Hessian, its diagonal
             ! and the trust region metric
             !
-            integer(ip) :: i_row, i_col
+            integer(ip) :: i_diag
 
-            do i_col = 1, n_param
-                do i_row = 1, n_param
-                    fault_context%hess(i_row, i_col) = &
-                        1.0_rp / real(1 + abs(i_row - i_col), kind=rp)
-                end do
-                fault_context%hess(i_col, i_col) = real(1 + i_col, kind=rp)
-            end do
-            h_diag = [(fault_context%hess(i_row, i_row), i_row=1, n_param)]
+            fault_context%hess = coupled_matrix(n_param)
+            h_diag = [(fault_context%hess(i_diag, i_diag), i_diag=1, n_param)]
             metric = ref_trust_region_metric(h_diag)
 
         end subroutine set_coupled_hessian
 
         subroutine run_lanczos_process(radius, noise)
             !
-            ! this subroutine runs the Lanczos process from the vanishing solution with
-            ! a trust radius and a gradient perturbation, with micro iterations left in
-            ! the state and its Hessian linear transformations counted from zero
+            ! this subroutine runs the Lanczos process with a trust radius and a
+            ! gradient perturbation, without storage for the preconditioned residuals
+            ! for a second pass, with micro iterations left in the state and its
+            ! Hessian linear transformations counted from zero
             !
             real(rp), intent(in) :: radius, noise
 
-            call setup_gltr_lanczos(lanczos, n_param, settings%n_micro)
-            residual = grad
-            solution = 0.0_rp
+            call setup_gltr_lanczos(lanczos, settings%n_micro)
+            if (two_pass) deallocate(lanczos%precond_residuals)
             state%trust_radius = radius
             state%micro_iteration = start_micro_iteration
             state%n_hess_x = 0
             fault_context%n_callback_calls = 0
-            call gltr_lanczos_process(func, h_diag, hess_x_funptr, residual, solution, &
+            call gltr_lanczos_process(func, grad, h_diag, hess_x_funptr, solution, &
                                       lanczos, pred_func, solution_norm, &
                                       micro_converged, noise, settings, state, error)
 
@@ -13022,12 +13060,14 @@ contains
             !
             ! this subroutine checks that the reported number of Hessian linear
             ! transformations agrees with the calls and that the micro iterations are
-            ! counted on with one per Hessian linear transformation
+            ! counted on with one per Hessian linear transformation except those of a
+            ! second pass, one per Lanczos vector but the last
             !
             character(len=*), intent(in) :: case_name
 
             if (state%n_hess_x /= fault_context%n_callback_calls(fault_hess_x) .or. &
-                state%micro_iteration /= start_micro_iteration + state%n_hess_x) then
+                state%micro_iteration /= start_micro_iteration + state%n_hess_x - &
+                merge(lanczos%n_red_space - 1, 0_ip, two_pass)) then
                 write(stderr, *) "test_gltr_lanczos_process failed: Reported "// &
                     "numbers of Hessian linear transformations or micro iterations "// &
                     "wrong "//case_name//"."
@@ -13165,22 +13205,28 @@ contains
         !
         ! this function tests the subroutine which assembles the solution of the trust
         ! region subproblem of generalized Lanczos trust region from the solution of
-        ! the reduced problem and the preconditioned residuals of the Lanczos process
+        ! the reduced problem and the stored or recomputed preconditioned residuals of
+        ! the Lanczos process
         !
         use opentrustregion_core, only: hess_x_type, solver_settings_type, &
                                         gltr_lanczos_type, gltr_assemble_solution, &
                                         error_hess_x
 
-        ! size of the reduced space, which leaves the last stored preconditioned
-        ! residual unused, the step sizes of the Lanczos iterations, of both signs, and
-        ! the multiplier and step size of the hard case
-        integer(ip), parameter :: n_red_space = 3, n_micro = 4
-        real(rp), parameter :: step_sizes(n_red_space) = [0.5_rp, -0.3_rp, 0.7_rp], &
-                               lambda = 2.0_rp, hard_case_step_size = 0.3_rp
+        ! size of the reduced space, which leaves the last micro iteration unused, the
+        ! step size of the hard case and the norm of the unnormalized eigenvector
+        integer(ip), parameter :: n_red_space = 4, n_micro = 5
+        real(rp), parameter :: hard_case_step_size = 0.3_rp, eigenvec_norm = 1.7_rp
         type(solver_settings_type) :: settings
         type(gltr_lanczos_type) :: lanczos
-        real(rp) :: lanczos_vecs(n_param, n_red_space), solution(n_param), sign_factor
-        integer(ip) :: n_hess_x, i, j, i_case, error
+        real(rp) :: lanczos_vecs(n_param, n_red_space), solution(n_param), &
+                    grad(n_param), h_diag(n_param), metric(n_param), &
+                    hess_vec(n_param), pivot, off_diag_elem, sign_factor, &
+                    red_space_hess_eigvals(n_red_space)
+        real(rp), dimension(n_red_space, n_red_space) :: red_space_hess, &
+                                                         red_space_hess_eigvecs
+        integer(ip) :: n_hess_x, n_second_pass, n_calls_ref, i_storage, i_case, i, j, &
+                       error
+        character(len=20) :: storage_name
         procedure(hess_x_type), pointer :: hess_x_funptr
         type(hartmann6d_fault_context_type), target :: fault_context
 
@@ -13190,101 +13236,144 @@ contains
         ! setup settings object
         call setup_settings(settings, fault_context)
 
-        ! generate random orthonormal Lanczos vectors, the residual dot products, the
-        ! solution and the unnormalized eigenvector of the reduced problem and store
-        ! the preconditioned residuals, the Lanczos vectors scaled by the square roots
-        ! of the residual dot products and alternating in sign with the step sizes
-        call setup_gltr_lanczos(lanczos, n_param, n_micro)
-        call random_number(lanczos_vecs)
-        do i = 1, n_red_space
-            do j = 1, i - 1
-                lanczos_vecs(:, i) = lanczos_vecs(:, i) - dot_product( &
-                    lanczos_vecs(:, j), lanczos_vecs(:, i)) * lanczos_vecs(:, j)
-            end do
-            lanczos_vecs(:, i) = lanczos_vecs(:, i) / norm2(lanczos_vecs(:, i))
-        end do
+        ! generate a random gradient and an indefinite Hessian, with which the step
+        ! sizes have both signs
+        fault_context%hess = coupled_matrix(n_param)
+        fault_context%hess(1, 1) = -3.0_rp
+        hess_x_funptr => faulty_hess_x
+        h_diag = [(fault_context%hess(i, i), i=1, n_param)]
+        metric = ref_trust_region_metric(h_diag)
+        call random_number(grad)
+        grad = grad + 0.5_rp
+
+        ! set up what the Lanczos process leaves without its recurrence: the Lanczos
+        ! vectors are the Krylov vectors of the preconditioned Hessian orthonormalized
+        ! in the trust region metric, the step sizes the inverse pivots of the Hessian
+        ! within them, the residual dot products follow from the off-diagonal elements
+        ! of this Hessian, and the preconditioned residuals are the Lanczos vectors
+        ! scaled by the square roots of the residual dot products and alternating in
+        ! sign with the step sizes
+        call setup_gltr_lanczos(lanczos, n_micro)
         lanczos%n_red_space = n_red_space
-        lanczos%stepsize_list(:n_red_space) = step_sizes
-        call random_number(lanczos%residual_dot_list(:n_red_space))
-        lanczos%residual_dot_list(:n_red_space) = &
-            lanczos%residual_dot_list(:n_red_space) + 0.5_rp
-        call random_number(lanczos%red_space_solution(:n_red_space))
-        call random_number(lanczos%red_space_eigenvec(:n_red_space))
-        lanczos%red_space_eigenvec(:n_red_space) = &
-            2.0_rp * lanczos%red_space_eigenvec(:n_red_space) + 0.5_rp
+        lanczos%residual_dot_list(1) = dot_product(grad, grad / metric)
+        lanczos_vecs(:, 1) = grad / metric
+        pivot = 0.0_rp
         sign_factor = 1.0_rp
         do i = 1, n_red_space
-            lanczos%precond_residuals(:, i) = &
+            ! orthonormalize the Krylov vector to the previous Lanczos vectors
+            do j = 1, i - 1
+                lanczos_vecs(:, i) = &
+                    lanczos_vecs(:, i) - lanczos_vecs(:, j) * &
+                    dot_product(lanczos_vecs(:, j), metric * lanczos_vecs(:, i))
+            end do
+            lanczos_vecs(:, i) = lanczos_vecs(:, i) / &
+                                 metric_norm(lanczos_vecs(:, i), metric)
+
+            ! residual dot product and pivot of the Hessian within the Lanczos vectors
+            if (i > 1) then
+                off_diag_elem = dot_product(lanczos_vecs(:, i), hess_vec)
+                lanczos%residual_dot_list(i) = lanczos%residual_dot_list(i - 1) * &
+                                               (off_diag_elem / pivot)**2
+                pivot = -off_diag_elem**2 / pivot
+            end if
+            hess_vec = matmul(fault_context%hess, lanczos_vecs(:, i))
+            pivot = pivot + dot_product(lanczos_vecs(:, i), hess_vec)
+            lanczos%stepsize_list(i) = 1.0_rp / pivot
+
+            ! preconditioned residual and next Krylov vector
+            lanczos%precond_residuals(i)%elements = &
                 sign_factor * sqrt(lanczos%residual_dot_list(i)) * lanczos_vecs(:, i)
-            sign_factor = -sign(1.0_rp, step_sizes(i)) * sign_factor
+            sign_factor = -sign(1.0_rp, pivot) * sign_factor
+            if (i < n_red_space) lanczos_vecs(:, i + 1) = hess_vec / metric
         end do
-        call random_number(lanczos%precond_residuals(:, n_micro))
-        lanczos%lambda = lambda
+
+        ! set a random solution of the reduced problem and as the hard case the lowest
+        ! eigenvalue of the Hessian within the Lanczos vectors, the negative
+        ! multiplier, with its unnormalized eigenvector
+        call random_number(lanczos%red_space_solution(:n_red_space))
+        red_space_hess = matmul(transpose(lanczos_vecs), &
+                                matmul(fault_context%hess, lanczos_vecs))
+        call ref_symm_mat_diag(red_space_hess, red_space_hess_eigvals, &
+                               red_space_hess_eigvecs)
+        lanczos%red_space_eigenvec(:n_red_space) = eigenvec_norm * &
+                                                   red_space_hess_eigvecs(:, 1)
+        lanczos%lambda = -red_space_hess_eigvals(1)
         lanczos%hard_case_step_size = hard_case_step_size
 
-        ! the Hessian has the eigenvalue of the hard case, the negative multiplier,
-        ! along every direction
-        fault_context%hess = -lambda * identity_matrix(n_param)
-        hess_x_funptr => faulty_hess_x
-
-        ! assemble the solution and check that it is the solution of the reduced
-        ! problem in the Lanczos vectors and that no Hessian linear transformation is
-        ! performed, then in the hard case that it is completed along the eigenvector
-        ! of the reduced problem in the Lanczos vectors, scaled to unit norm, by the
-        ! step size of the hard case and that one Hessian linear transformation is
-        ! performed and counted, that the error of a failing one is reported with its
-        ! origin and that one returning a value that is not a number is reported as an
-        ! error
-        do i_case = 1, 4
-            lanczos%hard_case = i_case > 1
-            fault_context%n_callback_calls = 0
-            fault_context%fault_callback = merge(fault_hess_x, 0_ip, i_case >= 3)
-            fault_context%fault_kind = merge(nan_fault, error_fault, i_case == 4)
-            fault_context%fault_call = 1
-            n_hess_x = 7
-            call gltr_assemble_solution(lanczos, hess_x_funptr, solution, settings, &
-                                        n_hess_x, error)
-            if (n_hess_x /= 7 + fault_context%n_callback_calls(fault_hess_x) .or. &
-                fault_context%n_callback_calls(fault_hess_x) /= &
-                merge(0_ip, 1_ip, i_case == 1)) then
-                write(stderr, *) "test_gltr_assemble_solution failed: Hessian "// &
-                    "linear transformations not performed or counted correctly "// &
-                    trim(merge("outside", "in     ", i_case == 1))//" the hard case."
-                test_gltr_assemble_solution = .false.
+        ! assemble the solution from the stored preconditioned residuals and without
+        ! them from those of a second pass, which performs one Hessian linear
+        ! transformation per Lanczos vector but the last, and check that it is the
+        ! solution of the reduced problem in the Lanczos vectors and that no further
+        ! Hessian linear transformation is performed, then in the hard case that it is
+        ! completed along the eigenvector of the reduced problem in the Lanczos
+        ! vectors, scaled to unit norm, by the step size of the hard case and that one
+        ! further Hessian linear transformation is performed and counted, that the
+        ! error of a failing one is reported with its origin, with a second pass that
+        ! of its last one, after which none is performed, and that the further one
+        ! returning a value that is not a number is reported as an error
+        do i_storage = 1, 2
+            if (i_storage == 1) then
+                storage_name = " with stored vectors"
+                n_second_pass = 0
+            else
+                storage_name = " with a second pass"
+                n_second_pass = n_red_space - 1
+                deallocate(lanczos%precond_residuals)
             end if
-            select case (i_case)
-            case (1)
-                if (error /= 0 .or. .not. is_at_most(norm2(solution - matmul( &
-                    lanczos_vecs, lanczos%red_space_solution(:n_red_space))), tol)) then
-                    write(stderr, *) "test_gltr_assemble_solution failed: Solution "// &
-                        "is not the solution of the reduced problem in the Lanczos "// &
-                        "vectors."
-                    test_gltr_assemble_solution = .false.
-                end if
-            case (2)
-                if (error /= 0 .or. .not. is_at_most(norm2(solution - matmul( &
-                    lanczos_vecs, lanczos%red_space_solution(:n_red_space) + &
-                    hard_case_step_size * lanczos%red_space_eigenvec(:n_red_space) / &
-                    norm2(lanczos%red_space_eigenvec(:n_red_space)))), tol)) then
-                    write(stderr, *) "test_gltr_assemble_solution failed: Solution "// &
-                        "not completed along the normalized eigenvector in the "// &
-                        "hard case."
-                    test_gltr_assemble_solution = .false.
-                end if
-            case (3)
-                if (error /= error_hess_x + 1) then
-                    write(stderr, *) "test_gltr_assemble_solution failed: Error of "// &
-                        "failing Hessian linear transformation not reported with "// &
-                        "its origin."
-                    test_gltr_assemble_solution = .false.
-                end if
-            case (4)
-                if (error /= 1) then
+            do i_case = 1, 4
+                lanczos%hard_case = i_case > 1
+                fault_context%n_callback_calls = 0
+                fault_context%fault_callback = merge(fault_hess_x, 0_ip, i_case >= 3)
+                fault_context%fault_kind = merge(nan_fault, error_fault, i_case == 4)
+                n_calls_ref = n_second_pass + merge(1_ip, 0_ip, lanczos%hard_case)
+                if (i_case == 3) n_calls_ref = max(n_second_pass, 1_ip)
+                fault_context%fault_call = n_calls_ref
+                n_hess_x = 7
+                call gltr_assemble_solution(lanczos, grad, h_diag, hess_x_funptr, &
+                                            solution, settings, n_hess_x, error)
+                if (n_hess_x /= 7 + fault_context%n_callback_calls(fault_hess_x) .or. &
+                    fault_context%n_callback_calls(fault_hess_x) /= n_calls_ref) then
                     write(stderr, *) "test_gltr_assemble_solution failed: Hessian "// &
-                        "linear transformation returning a NaN not reported."
+                        "linear transformations not performed or counted correctly "// &
+                        trim(merge("outside", "in     ", i_case == 1))// &
+                        " the hard case"//trim(storage_name)//"."
                     test_gltr_assemble_solution = .false.
                 end if
-            end select
+                select case (i_case)
+                case (1)
+                    if (error /= 0 .or. .not. is_at_most(norm2(solution - matmul( &
+                        lanczos_vecs, lanczos%red_space_solution(:n_red_space))), &
+                                                         tol)) then
+                        write(stderr, *) "test_gltr_assemble_solution failed: "// &
+                            "Solution is not the solution of the reduced problem "// &
+                            "in the Lanczos vectors"//trim(storage_name)//"."
+                        test_gltr_assemble_solution = .false.
+                    end if
+                case (2)
+                    if (error /= 0 .or. .not. is_at_most(norm2(solution - matmul( &
+                        lanczos_vecs, lanczos%red_space_solution(:n_red_space) + &
+                        hard_case_step_size * red_space_hess_eigvecs(:, 1))), tol)) then
+                        write(stderr, *) "test_gltr_assemble_solution failed: "// &
+                            "Solution not completed along the normalized "// &
+                            "eigenvector in the hard case"//trim(storage_name)//"."
+                        test_gltr_assemble_solution = .false.
+                    end if
+                case (3)
+                    if (error /= error_hess_x + 1) then
+                        write(stderr, *) "test_gltr_assemble_solution failed: "// &
+                            "Error of failing Hessian linear transformation not "// &
+                            "reported with its origin"//trim(storage_name)//"."
+                        test_gltr_assemble_solution = .false.
+                    end if
+                case (4)
+                    if (error /= 1) then
+                        write(stderr, *) "test_gltr_assemble_solution failed: "// &
+                            "Hessian linear transformation returning a NaN not "// &
+                            "reported"//trim(storage_name)//"."
+                        test_gltr_assemble_solution = .false.
+                    end if
+                end select
+            end do
         end do
 
     end function test_gltr_assemble_solution
@@ -13310,7 +13399,7 @@ contains
         ! store a random positive-definite leading tridiagonal matrix and right hand
         ! side, leaving the rest of the Lanczos factorization filled with the sentinel
         ! of the fixture, whose use would make the matrix indefinite
-        call setup_gltr_lanczos(lanczos, n_param, n_micro)
+        call setup_gltr_lanczos(lanczos, n_micro)
         call random_number(lanczos%diag(:n_red_space))
         lanczos%diag(:n_red_space) = lanczos%diag(:n_red_space) + 3.0_rp
         call random_number(lanczos%off_diag(:n_red_space - 1))
