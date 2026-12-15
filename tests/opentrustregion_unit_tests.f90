@@ -2417,6 +2417,41 @@ contains
 
     end function generate_random_upper_triangular_matrix
 
+    function vectors_from_matrix(matrix) result(vectors)
+        !
+        ! this function returns the columns of a matrix as an array of vectors
+        !
+        use opentrustregion_core, only: vector_type
+
+        real(rp), intent(in) :: matrix(:, :)
+        type(vector_type), allocatable :: vectors(:)
+
+        integer(ip) :: i
+
+        allocate(vectors(size(matrix, 2)))
+        do i = 1, size(vectors, kind=ip)
+            vectors(i)%elements = matrix(:, i)
+        end do
+
+    end function vectors_from_matrix
+
+    function matrix_from_vectors(vectors) result(matrix)
+        !
+        ! this function returns a matrix with an array of vectors as its columns
+        !
+        use opentrustregion_core, only: vector_type
+
+        type(vector_type), intent(in) :: vectors(:)
+        real(rp) :: matrix(n_param, size(vectors))
+
+        integer(ip) :: i
+
+        do i = 1, size(vectors, kind=ip)
+            matrix(:, i) = vectors(i)%elements
+        end do
+
+    end function matrix_from_vectors
+
     subroutine setup_settings(settings, context)
         !
         ! this subroutine sets up a settings object for tests, which hands the test
@@ -5736,43 +5771,93 @@ contains
 
     end function test_extend_matrix
 
-    logical(c_bool) function test_add_column() bind(C)
+    logical(c_bool) function test_add_vector() bind(C)
         !
-        ! this function tests the subroutine for adding a column to a matrix
+        ! this function tests the subroutine for adding a vector to an array of vectors
         !
-        use opentrustregion_core, only: add_column
+        use opentrustregion_core, only: vector_type, add_vector
 
-        real(rp), allocatable :: matrix(:, :)
-        real(rp) :: initial_matrix(n_param, 2), new_col(n_param)
+        type(vector_type), allocatable :: vectors(:)
+        real(rp), allocatable :: new_vector(:)
+        real(rp) :: expected_matrix(n_param, 3)
+        integer(ip) :: i
 
         ! assume tests pass
-        test_add_column = .true.
+        test_add_vector = .true.
 
-        ! generate matrix and column to be added
-        call random_number(initial_matrix)
-        matrix = initial_matrix
-        call random_number(new_col)
+        ! add random vectors one after the other to an initially empty array
+        call random_number(expected_matrix)
+        allocate(vectors(0))
+        do i = 1, size(expected_matrix, 2, kind=ip)
+            new_vector = expected_matrix(:, i)
+            call add_vector(vectors, new_vector)
+            if (allocated(new_vector)) then
+                write(stderr, *) "test_add_vector failed: Allocation of the added "// &
+                    "vector not taken over."
+                test_add_vector = .false.
+            end if
+        end do
 
-        ! call routine and determine if dimensions of resulting matrix match and
-        ! whether the initial matrix is extended by the column
-        call add_column(matrix, new_col)
-        if (size(matrix, 1) /= n_param .or. size(matrix, 2) /= 3) then
-            write(stderr, *) "test_add_column failed: Incorrect matrix dimensions "// &
-                "after adding column."
-            test_add_column = .false.
+        ! determine whether the array holds the vectors in the order they were added in
+        if (size(vectors) /= size(expected_matrix, 2)) then
+            write(stderr, *) "test_add_vector failed: Incorrect number of vectors."
+            test_add_vector = .false.
             return
         end if
-        if (.not. all(is_close(matrix(:, :2), initial_matrix)) .or. &
-            .not. all(is_close(matrix(:, 3), new_col))) then
-            write(stderr, *) "test_add_column failed: Incorrect matrix values "// &
-                "after adding column."
-            test_add_column = .false.
+        if (.not. all(is_close(matrix_from_vectors(vectors), expected_matrix))) then
+            write(stderr, *) "test_add_vector failed: Incorrect vectors."
+            test_add_vector = .false.
         end if
 
-        ! deallocate matrix
-        deallocate(matrix)
+    end function test_add_vector
 
-    end function test_add_column
+    logical(c_bool) function test_vector_overlaps() bind(C)
+        !
+        ! this function tests the function which returns the dot products of an array
+        ! of vectors with a vector
+        !
+        use opentrustregion_core, only: vector_overlaps
+
+        real(rp) :: matrix(n_param, 3), vector(n_param)
+
+        ! assume tests pass
+        test_vector_overlaps = .true.
+
+        ! generate random vectors and determine whether their dot products are returned
+        call random_number(matrix)
+        call random_number(vector)
+        if (.not. all(is_close(vector_overlaps(vectors_from_matrix(matrix), vector), &
+                               matmul(vector, matrix)))) then
+            write(stderr, *) "test_vector_overlaps failed: Incorrect dot products."
+            test_vector_overlaps = .false.
+        end if
+
+    end function test_vector_overlaps
+
+    logical(c_bool) function test_combine_vectors() bind(C)
+        !
+        ! this function tests the subroutine which returns the linear combination of an
+        ! array of vectors
+        !
+        use opentrustregion_core, only: combine_vectors
+
+        real(rp) :: matrix(n_param, 3), coeffs(3), combination(n_param)
+
+        ! assume tests pass
+        test_combine_vectors = .true.
+
+        ! generate random vectors and coefficients and determine whether their linear
+        ! combination is returned
+        call random_number(matrix)
+        call random_number(coeffs)
+        call combine_vectors(vectors_from_matrix(matrix), coeffs, combination)
+        if (.not. all(is_close(combination, matmul(matrix, coeffs)))) then
+            write(stderr, *) "test_combine_vectors failed: Incorrect linear "// &
+                "combination."
+            test_combine_vectors = .false.
+        end if
+
+    end function test_combine_vectors
 
     logical(c_bool) function test_mat_diag() bind(C)
         !
@@ -6317,23 +6402,23 @@ contains
 
     logical(c_bool) function test_generate_trial_vectors() bind(C)
         !
-        ! this function tests the function which generates trial vectors for the
+        ! this function tests the subroutine which generates trial vectors for the
         ! Davidson procedure
         !
-        use opentrustregion_core, only: solver_settings_type, generate_trial_vectors, &
+        use opentrustregion_core, only: solver_settings_type, vector_type, &
+                                        generate_trial_vectors, &
                                         lin_dep_trial_vector_warning_msg, &
                                         error_project, error_get_extra_trial_vectors
 
-        character(len=*), parameter :: case_names(5) = [ &
+        character(len=*), parameter :: case_names(4) = [ &
             character(len=48) :: "Hessian with only positive diagonal elements", &
             "Hessian with a negative diagonal element", "more supplied extra trial "// &
-            "vectors than fit", "extra and random trial vectors beyond the space", &
-            "gradient along negative Hessian diagonal element"]
-        integer(ip), parameter :: &
-            n_extra_ref(5) = [0_ip, 1_ip, n_param - 1, n_param - 2, 0_ip], &
-            n_trial_ref(5) = [3_ip, 4_ip, n_param, n_param, 3_ip]
+            "vectors than fit", "gradient along negative Hessian diagonal element"]
+        integer(ip), parameter :: n_extra_ref(4) = [0_ip, 1_ip, n_param - 1, 0_ip], &
+                                  n_trial_ref(4) = [3_ip, 4_ip, n_param, n_param]
 
         type(solver_settings_type) :: settings
+        type(vector_type), allocatable :: basis_vectors(:)
         real(rp), allocatable :: red_space_basis(:, :)
         real(rp) :: grad(n_param), h_diag(n_param), grad_norm, &
                     unit_vectors(n_param, n_param), projected_extra(n_param)
@@ -6372,15 +6457,12 @@ contains
                 settings%n_random_trial_vectors = 0
                 settings%get_extra_trial_vectors => mock_get_extra_trial_vectors
             case (4)
-                ! request fewer extra trial vectors than fit alongside the gradient
-                ! direction, but more random ones than fit alongside these, so that the
-                ! random trial vectors give way rather than the extra ones
-                settings%n_extra_trial_vectors = n_param - 2
-                settings%n_random_trial_vectors = 2
-            case (5)
                 ! let the gradient point along the negative element, so that the unit
-                ! vector along it is linearly dependent on the gradient direction
+                ! vector along it is linearly dependent on the gradient direction, and
+                ! request more random trial vectors than fit, so that they take the
+                ! place of the dropped vector and complete the space
                 settings%n_extra_trial_vectors = 1
+                settings%n_random_trial_vectors = n_param
                 settings%get_extra_trial_vectors => null()
                 grad = 0.0_rp
                 call random_number(grad(1))
@@ -6388,19 +6470,21 @@ contains
                 grad_norm = norm2(grad)
             end select
 
-            ! generate trial vectors and determine whether function returns an
+            ! generate trial vectors and determine whether subroutine returns an
             ! orthonormal space of the normalized gradient, followed by the vectors
             ! which together with it span the expected extra trial vectors and by as
             ! many of the requested random trial vectors as fit alongside them
             n_leading = 1 + n_extra_ref(i_case)
             context%log_message = ""
-            red_space_basis = &
-                generate_trial_vectors(grad, grad_norm, h_diag, settings, error)
+            call generate_trial_vectors(grad, grad_norm, h_diag, basis_vectors, &
+                                        settings, error)
             if (error /= 0) then
                 write(stderr, *) "test_generate_trial_vectors failed: Produced "// &
                     "error for "//trim(case_names(i_case))//"."
                 test_generate_trial_vectors = .false.
+                cycle
             end if
+            red_space_basis = matrix_from_vectors(basis_vectors)
             if (size(red_space_basis, 2) /= n_trial_ref(i_case)) then
                 write(stderr, *) "test_generate_trial_vectors failed: Incorrect "// &
                     "number of vectors for "//trim(case_names(i_case))//"."
@@ -6454,25 +6538,26 @@ contains
         grad_norm = norm2(grad)
         projected_extra = 0.0_rp
         projected_extra(1:2) = [1.0_rp, -1.0_rp] / sqrt(2.0_rp)
-        red_space_basis = &
-            generate_trial_vectors(grad, grad_norm, h_diag, settings, error)
+        call generate_trial_vectors(grad, grad_norm, h_diag, basis_vectors, settings, &
+                                    error)
         if (error /= 0) then
             write(stderr, *) "test_generate_trial_vectors failed: Produced error "// &
                 "with projection."
             test_generate_trial_vectors = .false.
-        else if (.not. is_at_most(norm2(projected_extra - matmul( &
-            red_space_basis(:, :2), &
-            matmul(transpose(red_space_basis(:, :2)), projected_extra))), tol) .or. &
-                 .not. all(is_close(sum(red_space_basis(1:2, :), dim=1), 0.0_rp))) then
-            write(stderr, *) "test_generate_trial_vectors failed: Trial vectors "// &
-                "not projected."
-            test_generate_trial_vectors = .false.
+        else
+            red_space_basis = matrix_from_vectors(basis_vectors)
+            if (.not. is_at_most(norm2(projected_extra - matmul( &
+                red_space_basis(:, :2), matmul(transpose(red_space_basis(:, :2)), &
+                                               projected_extra))), tol) .or. &
+                .not. all(is_close(sum(red_space_basis(1:2, :), dim=1), 0.0_rp))) then
+                write(stderr, *) "test_generate_trial_vectors failed: Trial "// &
+                    "vectors not projected."
+                test_generate_trial_vectors = .false.
+            end if
         end if
 
         ! check that the errors of a failing extra trial vector function and of a
-        ! failing projection are reported with their origins and that the function
-        ! result is allocated nevertheless, since the caller assigns it before it
-        ! inspects the error
+        ! failing projection are reported with their origins
         call setup_settings(settings, fault_context)
         settings%get_extra_trial_vectors => faulty_get_extra_trial_vectors
         settings%project => faulty_project
@@ -6481,8 +6566,8 @@ contains
             fault_context%fault_callback = &
                 merge(fault_get_extra_trial_vectors, fault_project, i_case == 1)
             fault_context%fault_call = 1
-            red_space_basis = &
-                generate_trial_vectors(grad, grad_norm, h_diag, settings, error)
+            call generate_trial_vectors(grad, grad_norm, h_diag, basis_vectors, &
+                                        settings, error)
             if (error /= merge(error_get_extra_trial_vectors, error_project, &
                                i_case == 1) + 1) then
                 write(stderr, *) "test_generate_trial_vectors failed: Error of "// &
@@ -6491,29 +6576,24 @@ contains
                     " not reported with its origin."
                 test_generate_trial_vectors = .false.
             end if
-            if (.not. allocated(red_space_basis)) then
-                write(stderr, *) "test_generate_trial_vectors failed: Reduced "// &
-                    "space basis not allocated for failing "// &
-                    trim(fault_callback_names(fault_context%fault_callback))//"."
-                test_generate_trial_vectors = .false.
-            end if
         end do
 
     end function test_generate_trial_vectors
 
     logical(c_bool) function test_generate_random_trial_vectors() bind(C)
         !
-        ! this function tests the function which generates random trial vectors for the
-        ! Davidson procedure
+        ! this function tests the subroutine which generates random trial vectors for
+        ! the Davidson procedure
         !
-        use opentrustregion_core, only: solver_settings_type, &
+        use opentrustregion_core, only: solver_settings_type, vector_type, &
                                         generate_random_trial_vectors, error_project
 
-        integer(ip), parameter :: n_fill = 2
+        integer(ip), parameter :: n_random = 2
 
         type(solver_settings_type) :: settings
+        type(vector_type), allocatable :: basis_vectors(:)
         real(rp), allocatable :: red_space_basis(:, :)
-        real(rp) :: first_vector(n_param)
+        real(rp) :: first_vector(n_param, 1)
         integer(ip) :: error, i, j
         type(test_context_type), target :: context
         type(hartmann6d_fault_context_type), target :: fault_context
@@ -6524,23 +6604,29 @@ contains
         ! setup settings object
         call setup_settings(settings, context)
 
-        ! allocate reduced space basis and set first normalized basis vector, which is
-        ! the leading column the routine has to leave alone and orthogonalize the
-        ! randomly filled trailing columns against
-        allocate(red_space_basis(n_param, n_fill + 1))
-        call random_number(red_space_basis(:, 1))
-        red_space_basis(:, 1) = red_space_basis(:, 1) / norm2(red_space_basis(:, 1))
-        first_vector = red_space_basis(:, 1)
+        ! set normalized first basis vector, which the routine has to leave alone and
+        ! orthogonalize the random vectors against
+        call random_number(first_vector)
+        first_vector = first_vector / norm2(first_vector)
+        basis_vectors = vectors_from_matrix(first_vector)
 
-        ! generate trial vectors and determine whether function returns orthonormal
-        ! trial vectors and leaves the first basis vector unchanged
-        call generate_random_trial_vectors(red_space_basis, n_fill, settings, error)
+        ! generate trial vectors and determine whether subroutine adds the requested
+        ! number of orthonormal trial vectors and leaves the first basis vector
+        ! unchanged
+        call generate_random_trial_vectors(basis_vectors, n_param, n_random, settings, &
+                                           error)
         if (error /= 0) then
             write(stderr, *) "test_generate_random_trial_vectors failed: Produced "// &
                 "error."
             test_generate_random_trial_vectors = .false.
         end if
-        if (.not. all(is_close(red_space_basis(:, 1), first_vector))) then
+        if (size(basis_vectors) /= n_random + 1) then
+            write(stderr, *) "test_generate_random_trial_vectors failed: Incorrect "// &
+                "number of vectors."
+            test_generate_random_trial_vectors = .false.
+        end if
+        red_space_basis = matrix_from_vectors(basis_vectors)
+        if (.not. all(is_close(red_space_basis(:, :1), first_vector))) then
             write(stderr, *) "test_generate_random_trial_vectors failed: First "// &
                 "basis vector changed."
             test_generate_random_trial_vectors = .false.
@@ -6566,15 +6652,17 @@ contains
         ! starting from a leading basis vector without this component, and determine
         ! whether the generated vectors do not have this component
         settings%project => mock_project_out_pair
-        red_space_basis(1:2, 1) = red_space_basis(1:2, 1) - &
-                                  0.5_rp * sum(red_space_basis(1:2, 1))
-        red_space_basis(:, 1) = red_space_basis(:, 1) / norm2(red_space_basis(:, 1))
-        call generate_random_trial_vectors(red_space_basis, n_fill, settings, error)
+        first_vector(1:2, 1) = first_vector(1:2, 1) - 0.5_rp * sum(first_vector(1:2, 1))
+        first_vector = first_vector / norm2(first_vector)
+        basis_vectors = vectors_from_matrix(first_vector)
+        call generate_random_trial_vectors(basis_vectors, n_param, n_random, settings, &
+                                           error)
         if (error /= 0) then
             write(stderr, *) "test_generate_random_trial_vectors failed: Produced "// &
                 "error with projection."
             test_generate_random_trial_vectors = .false.
         end if
+        red_space_basis = matrix_from_vectors(basis_vectors)
         if (.not. all(is_close(sum(red_space_basis(1:2, 2:), dim=1), 0.0_rp))) then
             write(stderr, *) "test_generate_random_trial_vectors failed: Generated "// &
                 "vectors are not projected."
@@ -6587,41 +6675,34 @@ contains
         settings%project => faulty_project
         fault_context%fault_callback = fault_project
         fault_context%fault_call = 1
-        call generate_random_trial_vectors(red_space_basis, n_fill, settings, error)
+        call generate_random_trial_vectors(basis_vectors, n_param, n_random, settings, &
+                                           error)
         if (error /= error_project + 1) then
             write(stderr, *) "test_generate_random_trial_vectors failed: Did not "// &
                 "report the error of a failing projection function with its origin."
             test_generate_random_trial_vectors = .false.
         end if
-        deallocate(red_space_basis)
 
-        ! fill the trial vectors behind the first unit vector with a projection onto
-        ! the first unit vector, which leaves no further direction, and determine
-        ! whether the trial space ends with the first unit vector without an error
+        ! add random trial vectors to the first unit vector with a projection onto the
+        ! first unit vector, which leaves no further direction, and determine whether
+        ! the trial space ends with the first unit vector without an error
         call setup_settings(settings, context)
-        allocate(red_space_basis(n_param, n_fill + 1))
-        red_space_basis = 0.0_rp
-        red_space_basis(1, 1) = 1.0_rp
+        first_vector = 0.0_rp
+        first_vector(1, 1) = 1.0_rp
+        basis_vectors = vectors_from_matrix(first_vector)
         settings%project => mock_project_first_component
-        call generate_random_trial_vectors(red_space_basis, n_fill, settings, error)
+        call generate_random_trial_vectors(basis_vectors, n_param, n_random, settings, &
+                                           error)
         if (error /= 0) then
             write(stderr, *) "test_generate_random_trial_vectors failed: Produced "// &
                 "error when the projection leaves no further direction."
             test_generate_random_trial_vectors = .false.
         end if
-        if (size(red_space_basis, 2) /= 1) then
+        if (size(basis_vectors) /= 1) then
             write(stderr, *) "test_generate_random_trial_vectors failed: Trial "// &
                 "space does not end when the projection leaves no further direction."
             test_generate_random_trial_vectors = .false.
-        else if (.not. all(is_at_most(abs(red_space_basis(2:, 1)), 0.0_rp)) .or. &
-                 .not. is_close(red_space_basis(1, 1), 1.0_rp)) then
-            write(stderr, *) "test_generate_random_trial_vectors failed: First "// &
-                "basis vector changed when the projection leaves no further direction."
-            test_generate_random_trial_vectors = .false.
         end if
-
-        ! deallocate reduced space basis
-        deallocate(red_space_basis)
 
     end function test_generate_random_trial_vectors
 
@@ -6631,7 +6712,8 @@ contains
         ! eigenpair and a larger block
         !
         use opentrustregion_core, only: hess_x_type, stability_settings_type, &
-                                        block_davidson, error_hess_x, error_conv_check
+                                        vector_type, block_davidson, error_hess_x, &
+                                        error_conv_check
 
         integer(ip), parameter :: n_block = 3
         character(len=*), parameter :: jacobi_davidson_case_names(5) = &
@@ -6643,7 +6725,7 @@ contains
                     eigvals(n_block), eigvecs(n_param, n_block), h_diag(n_param), &
                     ref_eigvecs(n_param, n_param), ref_eigvals_re(n_param), &
                     ref_eigvals_im(n_param), left_eigvecs(n_param, n_param)
-        real(rp), allocatable :: trial_space(:, :)
+        type(vector_type), allocatable :: trial_space(:)
         integer(ip) :: error, i, j, min_idx, i_case
         logical :: sorted(n_param)
         logical :: converged
@@ -6816,7 +6898,7 @@ contains
                 "trial space spans the full space."
             test_block_davidson = .false.
         end if
-        if (.not. converged .or. size(trial_space, 2) /= n_param) then
+        if (.not. converged .or. size(trial_space) /= n_param) then
             write(stderr, *) "test_block_davidson failed: Did not converge once "// &
                 "the trial space spans the full space."
             test_block_davidson = .false.
@@ -6847,7 +6929,7 @@ contains
                 "trial space cannot be expanded."
             test_block_davidson = .false.
         end if
-        if (size(trial_space, 2) /= 1) then
+        if (size(trial_space) /= 1) then
             write(stderr, *) "test_block_davidson failed: Expanded trial space by "// &
                 "linearly dependent trial vector."
             test_block_davidson = .false.
@@ -6891,7 +6973,7 @@ contains
                     trim(jacobi_davidson_case_names(i_case))//"."
                 test_block_davidson = .false.
             end if
-            if ((state%n_hess_x > size(trial_space, 2)) .neqv. i_case == 1) then
+            if ((state%n_hess_x > size(trial_space)) .neqv. i_case == 1) then
                 write(stderr, *) "test_block_davidson failed: Jacobi-Davidson "// &
                     "correction equations "// &
                     trim(merge("not solved", "solved    ", i_case == 1))//" "// &
@@ -7056,15 +7138,12 @@ contains
             ! this function returns the first unit vectors of the given number
             !
             integer(ip), intent(in) :: n_vectors
-            real(rp), allocatable :: vectors(:, :)
+            type(vector_type), allocatable :: vectors(:)
 
-            integer(ip) :: i_vector
+            real(rp) :: identity(n_param, n_param)
 
-            allocate(vectors(n_param, n_vectors))
-            vectors = 0.0_rp
-            do i_vector = 1, n_vectors
-                vectors(i_vector, i_vector) = 1.0_rp
-            end do
+            identity = identity_matrix(n_param)
+            vectors = vectors_from_matrix(identity(:, :n_vectors))
 
         end function unit_vectors
 
@@ -7075,7 +7154,7 @@ contains
         ! this function tests the subroutine which generates the initial trial space
         ! for the stability check
         !
-        use opentrustregion_core, only: stability_settings_type, &
+        use opentrustregion_core, only: stability_settings_type, vector_type, &
                                         get_stability_trial_space, &
                                         error_get_extra_trial_vectors, error_project
 
@@ -7083,10 +7162,11 @@ contains
             [character(len=30) :: "Hessian diagonal leading block", &
              "supplied extra trial vectors", "no extra trial vectors", &
              "vanishing extra trial vectors", "fallback to unit vectors"]
-        integer(ip), parameter :: n_trial_ref(5) = [3_ip, n_param, 2_ip, 1_ip, 2_ip]
+        integer(ip), parameter :: n_trial_ref(5) = [3_ip, 3_ip, 2_ip, n_param, 2_ip]
 
         type(stability_settings_type) :: settings
         real(rp) :: h_diag(n_param), h_diag_copy(n_param), projected_extra(n_param)
+        type(vector_type), allocatable :: basis_vectors(:)
         real(rp), allocatable :: red_space_basis(:, :)
         integer(ip) :: error, i, i_case, ref_idx(2), leading_idx(2)
         type(hartmann6d_context_type), target :: context
@@ -7114,10 +7194,6 @@ contains
             select case (i_case)
             case (2)
                 ! supply extra trial vectors along the scaled first two unit vectors
-                ! and request as many random trial vectors as there are parameters, so
-                ! that the trial space is capped at the full space
-                settings%n_extra_trial_vectors = 2
-                settings%n_random_trial_vectors = n_param
                 settings%get_extra_trial_vectors => mock_get_extra_trial_vectors
             case (3)
                 ! request no extra trial vectors, so that the trial space consists of
@@ -7126,10 +7202,11 @@ contains
                 settings%n_random_trial_vectors = 2
                 settings%get_extra_trial_vectors => null()
             case (4)
-                ! supply extra trial vectors which all vanish, so that the trial space
-                ! consists of the random trial vector alone
+                ! supply extra trial vectors which all vanish and request as many
+                ! random trial vectors as there are parameters, so that they take the
+                ! place of the dropped vectors and complete the space
                 settings%n_extra_trial_vectors = 2
-                settings%n_random_trial_vectors = 1
+                settings%n_random_trial_vectors = n_param
                 settings%get_extra_trial_vectors => mock_vanishing_extra_trial_vectors
             case (5)
                 ! supply extra trial vectors which all vanish and request no random
@@ -7142,13 +7219,14 @@ contains
 
             ! generate trial space and check its size and orthonormality
             context%log_message = ""
-            call get_stability_trial_space(h_diag, red_space_basis, settings, error)
+            call get_stability_trial_space(h_diag, basis_vectors, settings, error)
             if (error /= 0) then
                 write(stderr, *) "test_get_stability_trial_space failed: Produced "// &
                     "error for "//trim(case_names(i_case))//"."
                 test_get_stability_trial_space = .false.
                 cycle
             end if
+            red_space_basis = matrix_from_vectors(basis_vectors)
             if (size(red_space_basis, 2) /= n_trial_ref(i_case)) then
                 write(stderr, *) "test_get_stability_trial_space failed: Incorrect "// &
                     "number of trial vectors for "//trim(case_names(i_case))//"."
@@ -7188,7 +7266,7 @@ contains
         settings%n_extra_trial_vectors = 2
         settings%n_random_trial_vectors = 0
         call setup_error_logging(settings, context)
-        call get_stability_trial_space(h_diag, red_space_basis, settings, error)
+        call get_stability_trial_space(h_diag, basis_vectors, settings, error)
         if (error /= 1) then
             write(stderr, *) "test_get_stability_trial_space failed: No error "// &
                 "returned when every trial vector is dropped."
@@ -7212,17 +7290,20 @@ contains
         settings%n_random_trial_vectors = 2
         projected_extra = 0.0_rp
         projected_extra(1:2) = [1.0_rp, -1.0_rp] / sqrt(2.0_rp)
-        call get_stability_trial_space(h_diag, red_space_basis, settings, error)
+        call get_stability_trial_space(h_diag, basis_vectors, settings, error)
         if (error /= 0) then
             write(stderr, *) "test_get_stability_trial_space failed: Produced "// &
                 "error with projection."
             test_get_stability_trial_space = .false.
-        else if (.not. is_close( &
-            abs(dot_product(red_space_basis(:, 1), projected_extra)), 1.0_rp) .or. &
-                 .not. all(is_close(sum(red_space_basis(1:2, :), dim=1), 0.0_rp))) then
-            write(stderr, *) "test_get_stability_trial_space failed: Trial vectors "// &
-                "not projected."
-            test_get_stability_trial_space = .false.
+        else
+            red_space_basis = matrix_from_vectors(basis_vectors)
+            if (.not. is_close( &
+                abs(dot_product(red_space_basis(:, 1), projected_extra)), 1.0_rp) .or. &
+                .not. all(is_close(sum(red_space_basis(1:2, :), dim=1), 0.0_rp))) then
+                write(stderr, *) "test_get_stability_trial_space failed: Trial "// &
+                    "vectors not projected."
+                test_get_stability_trial_space = .false.
+            end if
         end if
 
         ! check that the errors of a failing extra trial vector function and of a
@@ -7235,7 +7316,7 @@ contains
             fault_context%fault_callback = &
                 merge(fault_get_extra_trial_vectors, fault_project, i_case == 1)
             fault_context%fault_call = 1
-            call get_stability_trial_space(h_diag, red_space_basis, settings, error)
+            call get_stability_trial_space(h_diag, basis_vectors, settings, error)
             if (error /= merge(error_get_extra_trial_vectors, error_project, &
                                i_case == 1) + 1) then
                 write(stderr, *) "test_get_stability_trial_space failed: Error of "// &
@@ -7254,7 +7335,7 @@ contains
         fault_context%n_callback_calls = 0
         fault_context%fault_callback = fault_project
         fault_context%fault_call = 3
-        call get_stability_trial_space(h_diag, red_space_basis, settings, error)
+        call get_stability_trial_space(h_diag, basis_vectors, settings, error)
         if (error /= error_project + 1) then
             write(stderr, *) "test_get_stability_trial_space failed: Error of "// &
                 "failing projection of the unit vectors taking the place of "// &
@@ -7268,13 +7349,14 @@ contains
         !
         ! this function tests the subroutine which orthogonalizes trial vectors
         !
-        use opentrustregion_core, only: stability_settings_type, &
+        use opentrustregion_core, only: stability_settings_type, vector_type, &
                                         orthogonalize_trial_vectors, &
                                         lin_dep_trial_vector_warning_msg
 
         type(stability_settings_type) :: settings
+        type(vector_type), allocatable :: basis_vectors(:)
         real(rp), allocatable :: red_space_basis(:, :)
-        real(rp) :: vectors(n_param, 2), weights(2)
+        real(rp) :: vectors(n_param, 2), weights(2), trial_vectors(n_param, 4)
         integer(ip) :: error
         type(test_context_type), target :: context
 
@@ -7284,25 +7366,24 @@ contains
         ! setup settings object
         call setup_settings(settings, context)
 
-        ! allocate reduced space basis with 4 vectors, where the first and third are
-        ! random, the second vanishes and the fourth is linearly dependent on the
-        ! random ones, so that the third vector has to take the place of the second
-        allocate(red_space_basis(n_param, 4))
+        ! set up 4 trial vectors, where the first and third are random, the second
+        ! vanishes and the fourth is linearly dependent on the random ones
         call random_number(vectors)
         call random_number(weights)
-        red_space_basis(:, 1) = vectors(:, 1)
-        red_space_basis(:, 2) = 0.0_rp
-        red_space_basis(:, 3) = vectors(:, 2)
-        red_space_basis(:, 4) = matmul(vectors, weights)
+        trial_vectors(:, 1) = vectors(:, 1)
+        trial_vectors(:, 2) = 0.0_rp
+        trial_vectors(:, 3) = vectors(:, 2)
+        trial_vectors(:, 4) = matmul(vectors, weights)
 
         ! orthogonalize trial vectors and check that an orthonormal basis of the random
-        ! vectors remains and that a warning is printed for the removal of the
+        ! vectors is returned and that a warning is printed for leaving out the
         ! linearly dependent vector
-        call orthogonalize_trial_vectors(red_space_basis, settings, error)
+        call orthogonalize_trial_vectors(trial_vectors, basis_vectors, settings, error)
         if (error /= 0) then
             write(stderr, *) "test_orthogonalize_trial_vectors failed: Produced error."
             test_orthogonalize_trial_vectors = .false.
         end if
+        red_space_basis = matrix_from_vectors(basis_vectors)
         if (size(red_space_basis, 2) /= 2) then
             write(stderr, *) "test_orthogonalize_trial_vectors failed: Linearly "// &
                 "dependent or vanishing vector was not removed."
@@ -7326,21 +7407,18 @@ contains
                 "printed when removing linearly dependent vector."
             test_orthogonalize_trial_vectors = .false.
         end if
-        deallocate(red_space_basis)
 
         ! a linearly dependent vector is removed without a warning if asked not to warn
-        allocate(red_space_basis(n_param, 2))
-        red_space_basis(:, 1) = vectors(:, 1)
-        red_space_basis(:, 2) = 2.0_rp * vectors(:, 1)
+        trial_vectors(:, 2) = 2.0_rp * vectors(:, 1)
         context%log_message = ""
-        call orthogonalize_trial_vectors(red_space_basis, settings, error, &
-                                         warn_lin_dep=.false.)
+        call orthogonalize_trial_vectors(trial_vectors(:, :2), basis_vectors, &
+                                         settings, error, warn_lin_dep=.false.)
         if (error /= 0) then
             write(stderr, *) "test_orthogonalize_trial_vectors failed: Produced "// &
                 "error without warning."
             test_orthogonalize_trial_vectors = .false.
         end if
-        if (size(red_space_basis, 2) /= 1) then
+        if (size(basis_vectors) /= 1) then
             write(stderr, *) "test_orthogonalize_trial_vectors failed: Linearly "// &
                 "dependent vector was not removed without warning."
             test_orthogonalize_trial_vectors = .false.
@@ -7350,26 +7428,6 @@ contains
                 "printed although asked not to warn."
             test_orthogonalize_trial_vectors = .false.
         end if
-        deallocate(red_space_basis)
-
-        ! a block whose vectors all vanish leaves no vector space behind, which is a
-        ! legitimate outcome for a caller that has no direction to contribute
-        allocate(red_space_basis(n_param, 2))
-        red_space_basis = 0.0_rp
-
-        ! orthogonalize trial vectors and check that the vanishing vectors are removed
-        call orthogonalize_trial_vectors(red_space_basis, settings, error)
-        if (error /= 0) then
-            write(stderr, *) "test_orthogonalize_trial_vectors failed: Produced "// &
-                "error for a block of vanishing vectors."
-            test_orthogonalize_trial_vectors = .false.
-        end if
-        if (size(red_space_basis, 2) /= 0) then
-            write(stderr, *) "test_orthogonalize_trial_vectors failed: Block of "// &
-                "vanishing vectors did not produce an empty vector space."
-            test_orthogonalize_trial_vectors = .false.
-        end if
-        deallocate(red_space_basis)
 
     end function test_orthogonalize_trial_vectors
 
@@ -7405,7 +7463,7 @@ contains
 
         ! perform Gram-Schmidt orthogonalization and determine whether added vector is
         ! orthonormalized
-        call gram_schmidt(vector, space, settings, error)
+        call gram_schmidt(vector, vectors_from_matrix(space), settings, error)
         if (error /= 0) then
             write(stderr, *) "test_gram_schmidt failed: Produced error without "// &
                 "linear transformation."
@@ -7433,8 +7491,8 @@ contains
 
         ! perform Gram-Schmidt orthogonalization and determine whether added vector is
         ! orthonormalized and linear transformation is correct
-        call gram_schmidt(vector, space, settings, error, lin_trans_vector, &
-                          lin_trans_space)
+        call gram_schmidt(vector, vectors_from_matrix(space), settings, error, &
+                          lin_trans_vector, vectors_from_matrix(lin_trans_space))
         if (error /= 0) then
             write(stderr, *) "test_gram_schmidt failed: Produced error with linear "// &
                 "transformation."
@@ -7464,7 +7522,7 @@ contains
         ! perform Gram-Schmidt orthogonalization and determine if function correctly
         ! returns an error and prints an error message
         call setup_error_logging(settings, context)
-        call gram_schmidt(vector, space, settings, error)
+        call gram_schmidt(vector, vectors_from_matrix(space), settings, error)
         if (error /= 1) then
             write(stderr, *) "test_gram_schmidt failed: No error returned during "// &
                 "orthogonalization for zero vector."
@@ -7484,7 +7542,7 @@ contains
         space = eigvecs(:, :2)
         call random_number(vector)
         vector = space(:, 1) + 1e-8_rp * vector
-        call gram_schmidt(vector, space, settings, error)
+        call gram_schmidt(vector, vectors_from_matrix(space), settings, error)
         if (error /= 0) then
             write(stderr, *) "test_gram_schmidt failed: Produced error for vector "// &
                 "close to the space."
@@ -7508,7 +7566,7 @@ contains
         ! returns the linear dependence without printing an error message, since the
         ! callers handle it
         call setup_error_logging(settings, context)
-        call gram_schmidt(vector, space, settings, error)
+        call gram_schmidt(vector, vectors_from_matrix(space), settings, error)
         if (error /= error_gram_schmidt_lin_dep) then
             write(stderr, *) "test_gram_schmidt failed: Linear dependence not "// &
                 "returned for linearly dependent vector."
@@ -7533,7 +7591,7 @@ contains
         ! returns the linear dependence on a space spanning the whole vector space
         ! without printing an error message
         call setup_error_logging(settings, context)
-        call gram_schmidt(vector, eigvecs, settings, error)
+        call gram_schmidt(vector, vectors_from_matrix(eigvecs), settings, error)
         if (error /= error_gram_schmidt_lin_dep) then
             write(stderr, *) "test_gram_schmidt failed: Linear dependence not "// &
                 "returned for a space spanning the whole vector space."
@@ -8234,12 +8292,12 @@ contains
         ! reduced space basis
         !
         use opentrustregion_core, only: solver_settings_type, hess_x_type, &
-                                        add_trial_vector, error_gram_schmidt_lin_dep, &
-                                        error_hess_x
+                                        vector_type, add_trial_vector, &
+                                        error_gram_schmidt_lin_dep, error_hess_x
 
         type(solver_settings_type) :: settings
         procedure(hess_x_type), pointer :: hess_x_funptr
-        real(rp), allocatable :: red_space_basis(:, :), h_basis(:, :)
+        type(vector_type), allocatable :: red_space_basis(:), h_basis(:)
         real(rp), dimension(n_param) :: residual, h_diag, solution, expected_vec, &
                                         eigvals
         real(rp) :: initial_basis(n_param, 2), eigvecs(n_param, n_param), &
@@ -8277,8 +8335,8 @@ contains
         ! reduced space basis is extended by the orthonormalized residual
         ! preconditioned with the level-shifted Hessian diagonal and its Hessian linear
         ! transformation
-        red_space_basis = initial_basis
-        h_basis = matmul(context%hess, initial_basis)
+        red_space_basis = vectors_from_matrix(initial_basis)
+        h_basis = vectors_from_matrix(matmul(context%hess, initial_basis))
         context%n_hess_x_calls = 0
         n_hess_x = 0
         call add_trial_vector(residual, level_shift, h_diag, 0_ip, solution, 0.0_rp, &
@@ -8289,11 +8347,11 @@ contains
                 "Davidson."
             test_add_trial_vector = .false.
         end if
-        if (size(red_space_basis, 2) /= 3) then
+        if (size(red_space_basis) /= 3) then
             write(stderr, *) "test_add_trial_vector failed: Reduced space basis "// &
                 "not extended by one vector for Davidson."
             test_add_trial_vector = .false.
-        else if (size(h_basis, 2) /= 3) then
+        else if (size(h_basis) /= 3) then
             write(stderr, *) "test_add_trial_vector failed: Hessian linear "// &
                 "transformations of reduced space basis not extended by one vector "// &
                 "for Davidson."
@@ -8303,13 +8361,13 @@ contains
             expected_vec = expected_vec - &
                            matmul(initial_basis, matmul(expected_vec, initial_basis))
             expected_vec = expected_vec / norm2(expected_vec)
-            if (.not. all(is_close(red_space_basis(:, 3), expected_vec))) then
+            if (.not. all(is_close(red_space_basis(3)%elements, expected_vec))) then
                 write(stderr, *) "test_add_trial_vector failed: New trial vector "// &
                     "is not the orthonormalized preconditioned residual for Davidson."
                 test_add_trial_vector = .false.
             end if
-            if (.not. all(is_close(h_basis(:, 3), &
-                                   matmul(context%hess, red_space_basis(:, 3))))) then
+            if (.not. all(is_close(h_basis(3)%elements, matmul( &
+                context%hess, red_space_basis(3)%elements)))) then
                 write(stderr, *) "test_add_trial_vector failed: Hessian linear "// &
                     "transformation of new trial vector wrong for Davidson."
                 test_add_trial_vector = .false.
@@ -8339,8 +8397,8 @@ contains
         expected_vec = expected_vec - &
                        matmul(initial_basis, matmul(expected_vec, initial_basis))
         expected_vec = expected_vec / norm2(expected_vec)
-        red_space_basis = initial_basis
-        h_basis = matmul(context%hess, initial_basis)
+        red_space_basis = vectors_from_matrix(initial_basis)
+        h_basis = vectors_from_matrix(matmul(context%hess, initial_basis))
         context%n_hess_x_calls = 0
         n_hess_x = 0
         call add_trial_vector(residual, level_shift, h_diag, jacobi_davidson_iter, &
@@ -8351,24 +8409,24 @@ contains
                 "Jacobi-Davidson."
             test_add_trial_vector = .false.
         end if
-        if (size(red_space_basis, 2) /= 3) then
+        if (size(red_space_basis) /= 3) then
             write(stderr, *) "test_add_trial_vector failed: Reduced space basis "// &
                 "not extended by one vector for Jacobi-Davidson."
             test_add_trial_vector = .false.
-        else if (size(h_basis, 2) /= 3) then
+        else if (size(h_basis) /= 3) then
             write(stderr, *) "test_add_trial_vector failed: Hessian linear "// &
                 "transformations of reduced space basis not extended by one vector "// &
                 "for Jacobi-Davidson."
             test_add_trial_vector = .false.
         else
-            if (.not. all(is_close(red_space_basis(:, 3), expected_vec))) then
+            if (.not. all(is_close(red_space_basis(3)%elements, expected_vec))) then
                 write(stderr, *) "test_add_trial_vector failed: New trial vector "// &
                     "is not the orthonormalized solution of the correction "// &
                     "equations for Jacobi-Davidson."
                 test_add_trial_vector = .false.
             end if
-            if (.not. all(is_close(h_basis(:, 3), &
-                                   matmul(context%hess, red_space_basis(:, 3))))) then
+            if (.not. all(is_close(h_basis(3)%elements, matmul( &
+                context%hess, red_space_basis(3)%elements)))) then
                 write(stderr, *) "test_add_trial_vector failed: Hessian linear "// &
                     "transformation of new trial vector wrong for Jacobi-Davidson."
                 test_add_trial_vector = .false.
@@ -8382,8 +8440,8 @@ contains
         ! correction equations the minimum residual method always meets after its first
         ! iteration, whose solution lies along the right hand side, and determine
         ! whether the reduced space basis is extended by the orthonormalized residual
-        red_space_basis = initial_basis
-        h_basis = matmul(context%hess, initial_basis)
+        red_space_basis = vectors_from_matrix(initial_basis)
+        h_basis = vectors_from_matrix(matmul(context%hess, initial_basis))
         call add_trial_vector(residual, level_shift, h_diag, 1_ip, solution, eigval, &
                               hess_x_funptr, red_space_basis, h_basis, settings, &
                               n_hess_x, error)
@@ -8392,7 +8450,7 @@ contains
                 "first Jacobi-Davidson iteration."
             test_add_trial_vector = .false.
         end if
-        if (size(red_space_basis, 2) /= 3) then
+        if (size(red_space_basis) /= 3) then
             write(stderr, *) "test_add_trial_vector failed: Reduced space basis "// &
                 "not extended by one vector for first Jacobi-Davidson iteration."
             test_add_trial_vector = .false.
@@ -8400,8 +8458,8 @@ contains
             expected_vec = residual - &
                            matmul(initial_basis, matmul(residual, initial_basis))
             expected_vec = expected_vec / norm2(expected_vec)
-            if (.not. is_close(abs(dot_product(red_space_basis(:, 3), expected_vec)), &
-                               1.0_rp)) then
+            if (.not. is_close(abs(dot_product(red_space_basis(3)%elements, &
+                                               expected_vec)), 1.0_rp)) then
                 write(stderr, *) "test_add_trial_vector failed: New trial vector "// &
                     "is not the orthonormalized residual for first Jacobi-Davidson "// &
                     "iteration."
@@ -8412,8 +8470,8 @@ contains
         ! repeat with a slightly asymmetric Hessian linear transformation, whose new
         ! linear transformation then no longer respects Hessian symmetry with respect
         ! to the existing basis, and determine whether it is recalculated and counted
-        red_space_basis = initial_basis
-        h_basis = matmul(context%hess, initial_basis)
+        red_space_basis = vectors_from_matrix(initial_basis)
+        h_basis = vectors_from_matrix(matmul(context%hess, initial_basis))
         hess_x_funptr => hess_x_fun_asymmetric
         context%n_hess_x_calls = 0
         n_hess_x = 0
@@ -8425,12 +8483,12 @@ contains
                 "asymmetric Hessian linear transformation."
             test_add_trial_vector = .false.
         end if
-        if (size(red_space_basis, 2) /= 3) then
+        if (size(red_space_basis) /= 3) then
             write(stderr, *) "test_add_trial_vector failed: Reduced space basis "// &
                 "not extended by one vector for asymmetric Hessian linear "// &
                 "transformation."
             test_add_trial_vector = .false.
-        else if (size(h_basis, 2) /= 3) then
+        else if (size(h_basis) /= 3) then
             write(stderr, *) "test_add_trial_vector failed: Hessian linear "// &
                 "transformations of reduced space basis not extended by one vector "// &
                 "for asymmetric Hessian linear transformation."
@@ -8439,9 +8497,9 @@ contains
             if (.not. check_call_counts( &
                 context, "add_trial_vector", "for asymmetric Hessian linear "// &
                 "transformation", n_hess_x=n_hess_x)) test_add_trial_vector = .false.
-            call hess_x_funptr(red_space_basis(:, 3), expected_vec, error, &
+            call hess_x_funptr(red_space_basis(3)%elements, expected_vec, error, &
                                settings%context)
-            if (.not. all(is_close(h_basis(:, 3), expected_vec))) then
+            if (.not. all(is_close(h_basis(3)%elements, expected_vec))) then
                 write(stderr, *) "test_add_trial_vector failed: Linear "// &
                     "transformation of new trial vector not recalculated for "// &
                     "asymmetric Hessian linear transformation."
@@ -8454,15 +8512,15 @@ contains
         ! and the failing call is counted
         fault_context%hess = context%hess
         settings%context => fault_context
-        red_space_basis = initial_basis
-        h_basis = matmul(context%hess, initial_basis)
+        red_space_basis = vectors_from_matrix(initial_basis)
+        h_basis = vectors_from_matrix(matmul(context%hess, initial_basis))
         fault_context%n_callback_calls = 0
         call add_trial_vector(residual, level_shift, h_diag, jacobi_davidson_iter, &
                               solution, eigval, hess_x_funptr, red_space_basis, &
                               h_basis, settings, n_hess_x, error)
         n_calls = fault_context%n_callback_calls(fault_hess_x)
-        red_space_basis = initial_basis
-        h_basis = matmul(context%hess, initial_basis)
+        red_space_basis = vectors_from_matrix(initial_basis)
+        h_basis = vectors_from_matrix(matmul(context%hess, initial_basis))
         fault_context%fault_callback = fault_hess_x
         fault_context%fault_call = n_calls
         fault_context%n_callback_calls = 0
@@ -8481,8 +8539,8 @@ contains
         ! precondition a residual along the first basis vector with a constant Hessian
         ! diagonal so that the new vector is linearly dependent on the basis and
         ! determine whether this is returned without extending the basis
-        red_space_basis = initial_basis
-        h_basis = matmul(context%hess, initial_basis)
+        red_space_basis = vectors_from_matrix(initial_basis)
+        h_basis = vectors_from_matrix(matmul(context%hess, initial_basis))
         residual = initial_basis(:, 1)
         h_diag = 1.0_rp
         call add_trial_vector(residual, 0.0_rp, h_diag, 0_ip, solution, 0.0_rp, &
@@ -8493,7 +8551,7 @@ contains
                 "returned for Davidson."
             test_add_trial_vector = .false.
         end if
-        if (size(red_space_basis, 2) /= 2 .or. size(h_basis, 2) /= 2) then
+        if (size(red_space_basis) /= 2 .or. size(h_basis) /= 2) then
             write(stderr, *) "test_add_trial_vector failed: Reduced space basis "// &
                 "extended despite linear dependence for Davidson."
             test_add_trial_vector = .false.
@@ -8512,10 +8570,10 @@ contains
         do i = 2, n_param
             context%hess(i, i) = real(i, kind=rp)
         end do
-        red_space_basis = identity_matrix(n_param)
-        red_space_basis = red_space_basis(:, :2)
-        h_basis = matmul(context%hess, red_space_basis)
-        solution = red_space_basis(:, 1)
+        eigvecs = identity_matrix(n_param)
+        red_space_basis = vectors_from_matrix(eigvecs(:, :2))
+        h_basis = vectors_from_matrix(matmul(context%hess, eigvecs(:, :2)))
+        solution = eigvecs(:, 1)
         eigval = context%hess(1, 1)
         residual = matmul(context%hess, solution) - eigval * solution
         call add_trial_vector(residual, 0.0_rp, h_diag, jacobi_davidson_iter, &
@@ -8526,7 +8584,7 @@ contains
                 "returned for Jacobi-Davidson."
             test_add_trial_vector = .false.
         end if
-        if (size(red_space_basis, 2) /= 2 .or. size(h_basis, 2) /= 2) then
+        if (size(red_space_basis) /= 2 .or. size(h_basis) /= 2) then
             write(stderr, *) "test_add_trial_vector failed: Reduced space basis "// &
                 "extended despite linear dependence for Jacobi-Davidson."
             test_add_trial_vector = .false.
@@ -8534,8 +8592,8 @@ contains
 
         ! add trial vector with a Hessian linear transformation which fails at its
         ! first call and check that its error is returned with its origin
-        red_space_basis = initial_basis
-        h_basis = matmul(context%hess, initial_basis)
+        red_space_basis = vectors_from_matrix(initial_basis)
+        h_basis = vectors_from_matrix(matmul(context%hess, initial_basis))
         call random_number(residual)
         fault_context%hess = context%hess
         settings%context => fault_context

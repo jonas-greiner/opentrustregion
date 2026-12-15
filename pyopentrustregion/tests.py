@@ -83,15 +83,16 @@ def print_separator(string: str):
 fortran_tests = {
     "opentrustregion_unit_tests": [
         "accept_trust_region_step",
-        "add_column",
         "add_error_origin",
         "add_trial_vector",
+        "add_vector",
         "backward_substitution",
         "bisection_ah",
         "bisection_mu",
         "block_davidson",
         "bracket",
         "check_stationary_point",
+        "combine_vectors",
         "extend_matrix",
         "find_point_on_boundary",
         "forward_substitution",
@@ -153,6 +154,7 @@ fortran_tests = {
         "string_to_lowercase",
         "symm_mat_diag",
         "truncated_conjugate_gradient",
+        "vector_overlaps",
         "warn_uninitialized_settings",
     ],
     "c_interface_unit_tests": [

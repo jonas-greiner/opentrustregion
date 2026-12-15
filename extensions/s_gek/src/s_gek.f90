@@ -849,7 +849,7 @@ contains
         ! it, and the energy change the unperturbed GEK predicts
         !
         use opentrustregion_core, only: add_error_origin, verbosity_error, &
-                                        orthogonalize_trial_vectors
+                                        orthogonalize_trial_vectors, vector_type
         use otr_common, only: invoke_init_hess
 
         type(s_gek_settings_type), intent(in) :: settings
@@ -860,10 +860,11 @@ contains
         logical, intent(out) :: restricted, converged
         integer(ip), intent(out) :: error
 
-        real(rp), allocatable :: basis(:, :), sub_kappa_list(:, :), &
+        real(rp), allocatable :: vectors(:, :), basis(:, :), sub_kappa_list(:, :), &
                                  sub_grad_list(:, :), prior(:, :), direction(:), &
                                  stretch(:, :), sub_kappa(:), column(:), image(:), &
                                  sub_perturbation(:)
+        type(vector_type), allocatable :: basis_vectors(:)
         type(gek_type), target :: gek
         integer(ip) :: n_points, n_sub, k, j
         real(rp), external :: dnrm2
@@ -875,20 +876,29 @@ contains
         ! the proposal and the perturbation, a vanishing one of which drops out, which
         ! are routinely linearly dependent
         n_points = size(func_list, kind=ip)
-        allocate(basis(size(kappa_list, 1), 2 * n_points + 1))
+        allocate(vectors(size(kappa_list, 1), 2 * n_points + 1))
         do k = 1, n_points - 1
-            basis(:, 2 * k - 1) = grad_list(:, k + 1) - grad_list(:, k)
-            basis(:, 2 * k) = kappa_list(:, k + 1) - kappa_list(:, k)
+            vectors(:, 2 * k - 1) = grad_list(:, k + 1) - grad_list(:, k)
+            vectors(:, 2 * k) = kappa_list(:, k + 1) - kappa_list(:, k)
         end do
-        basis(:, 2 * n_points - 1) = grad_list(:, n_points)
-        basis(:, 2 * n_points) = proposal
-        basis(:, 2 * n_points + 1) = perturbation
-        call orthogonalize_trial_vectors(basis, settings, error, warn_lin_dep=.false.)
+        vectors(:, 2 * n_points - 1) = grad_list(:, n_points)
+        vectors(:, 2 * n_points) = proposal
+        vectors(:, 2 * n_points + 1) = perturbation
+        call orthogonalize_trial_vectors(vectors, basis_vectors, settings, error, &
+                                         warn_lin_dep=.false.)
         if (error /= 0) then
             call add_error_origin(error, error_s_gek, settings)
             return
         end if
-        n_sub = size(basis, 2, kind=ip)
+        deallocate(vectors)
+
+        ! collect the basis vectors in a matrix
+        n_sub = size(basis_vectors, kind=ip)
+        allocate(basis(size(kappa_list, 1), n_sub))
+        do j = 1, n_sub
+            basis(:, j) = basis_vectors(j)%elements
+        end do
+        deallocate(basis_vectors)
 
         ! projected positions relative to the current point and projected gradients
         sub_kappa_list = matmul( &

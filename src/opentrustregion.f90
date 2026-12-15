@@ -631,7 +631,8 @@ contains
         real(rp), intent(out), optional :: kappa(:)
 
         integer(ip) :: n_param
-        real(rp), allocatable :: red_space_basis(:, :), eigvals(:), eigvecs(:, :)
+        type(vector_type), allocatable :: red_space_basis(:)
+        real(rp), allocatable :: eigvals(:), eigvecs(:, :)
         real(rp) :: eigval
         character(len=300) :: msg
         logical :: stability_converged
@@ -1573,30 +1574,67 @@ contains
 
     end subroutine extend_matrix
 
-    subroutine add_column(matrix, new_col)
+    subroutine add_vector(vectors, new_vector)
         !
-        ! this subroutine adds a new column to an array
+        ! this subroutine adds a vector to an array of vectors, which takes over its
+        ! allocation, so that neither this vector nor the existing ones are copied
         !
-        real(rp), allocatable, intent(inout) :: matrix(:, :)
-        real(rp), intent(in) :: new_col(:)
+        type(vector_type), allocatable, intent(inout) :: vectors(:)
+        real(rp), allocatable, intent(inout) :: new_vector(:)
 
-        real(rp), allocatable :: new_matrix(:, :)
-        integer(ip) :: nrows, ncols
+        type(vector_type), allocatable :: new_vectors(:)
+        integer(ip) :: n_vectors, i
 
-        nrows = size(matrix, 1, kind=ip)
-        ncols = size(matrix, 2, kind=ip)
+        n_vectors = size(vectors, kind=ip)
 
-        ! allocate the wider matrix and copy existing contents only once
-        allocate(new_matrix(nrows, ncols + 1))
-        new_matrix(:, :ncols) = matrix
+        ! move the existing vectors and the new one into the longer array
+        allocate(new_vectors(n_vectors + 1))
+        do i = 1, n_vectors
+            call move_alloc(vectors(i)%elements, new_vectors(i)%elements)
+        end do
+        call move_alloc(new_vector, new_vectors(n_vectors + 1)%elements)
 
-        ! add new column
-        new_matrix(:, ncols + 1) = new_col
+        ! transfer allocation back into array; old storage is freed by move_alloc
+        call move_alloc(new_vectors, vectors)
 
-        ! transfer allocation back into matrix; old storage is freed by move_alloc
-        call move_alloc(new_matrix, matrix)
+    end subroutine add_vector
 
-    end subroutine add_column
+    function vector_overlaps(vectors, vector) result(overlaps)
+        !
+        ! this function returns the dot products of an array of vectors with a vector
+        !
+        type(vector_type), intent(in) :: vectors(:)
+        real(rp), intent(in) :: vector(:)
+        real(rp) :: overlaps(size(vectors))
+
+        integer(ip) :: i
+        real(rp), external :: ddot
+
+        do i = 1, size(vectors, kind=ip)
+            overlaps(i) = ddot(size(vector, kind=ip), vectors(i)%elements, 1_ip, &
+                               vector, 1_ip)
+        end do
+
+    end function vector_overlaps
+
+    subroutine combine_vectors(vectors, coeffs, combination)
+        !
+        ! this subroutine returns the linear combination of an array of vectors
+        !
+        type(vector_type), intent(in) :: vectors(:)
+        real(rp), intent(in) :: coeffs(:)
+        real(rp), intent(out) :: combination(:)
+
+        integer(ip) :: i
+        external :: daxpy
+
+        combination = 0.0_rp
+        do i = 1, size(vectors, kind=ip)
+            call daxpy(size(combination, kind=ip), coeffs(i), vectors(i)%elements, &
+                       1_ip, combination, 1_ip)
+        end do
+
+    end subroutine combine_vectors
 
     subroutine mat_diag(matrix, symm_matrix, eigvals, right_eigvecs, left_eigvecs, &
                         settings, error)
@@ -1908,19 +1946,18 @@ contains
 
     end subroutine lowest_h_diag_unit_vectors
 
-    function generate_trial_vectors(grad, grad_norm, h_diag, settings, error) &
-        result(red_space_basis)
+    subroutine generate_trial_vectors(grad, grad_norm, h_diag, red_space_basis, &
+                                      settings, error)
         !
-        ! this function generates trial vectors
+        ! this subroutine generates trial vectors
         !
         real(rp), intent(in) :: grad(:), grad_norm, h_diag(:)
+        type(vector_type), allocatable, intent(out) :: red_space_basis(:)
         type(solver_settings_type), intent(in) :: settings
         integer(ip), intent(out) :: error
 
-        real(rp), allocatable :: red_space_basis(:, :)
-
         real(rp), allocatable :: leading_block(:, :)
-        integer(ip) :: n_param, n_extra, n_leading, n_total, i
+        integer(ip) :: n_param, n_extra, n_random, i
 
         ! initialize error flag
         error = 0
@@ -1941,6 +1978,7 @@ contains
                 ! extra trial vectors supplied by the caller
                 call invoke_get_extra_trial_vectors(leading_block(:, 2:), settings, &
                                                     error)
+                if (error /= 0) return
             else
                 ! unit vectors along the lowest Hessian diagonal elements
                 call lowest_h_diag_unit_vectors(h_diag, .true., leading_block(:, 2:))
@@ -1948,53 +1986,44 @@ contains
 
             ! project the extra trial vectors, which the caller does not have to
             ! project, while the gradient direction is already projected
-            if (error == 0 .and. associated(settings%project)) then
+            if (associated(settings%project)) then
                 do i = 2, size(leading_block, 2)
                     call invoke_project(leading_block(:, i), settings, error)
-                    if (error /= 0) exit
+                    if (error /= 0) return
                 end do
             end if
         end if
 
         ! orthonormalize the leading block, dropping vanishing vectors and vectors that
         ! are linearly dependent on the gradient direction
-        if (error == 0) call orthogonalize_trial_vectors(leading_block, settings, error)
-
-        ! the caller assigns the function result before it inspects the error flag, so
-        ! the result has to be allocated on every path out of here
-        if (error /= 0) then
-            allocate(red_space_basis(n_param, 0))
-            deallocate(leading_block)
-            return
-        end if
-
-        ! the trial space holds the leading vectors that survived plus the requested
-        ! random ones, as many as fit alongside them
-        n_leading = size(leading_block, 2)
-        n_total = min(n_leading + settings%n_random_trial_vectors, n_param)
-
-        ! fill the trailing columns with random vectors
-        allocate(red_space_basis(n_param, n_total))
-        red_space_basis(:, :n_leading) = leading_block
+        call orthogonalize_trial_vectors(leading_block, red_space_basis, settings, &
+                                         error)
+        if (error /= 0) return
         deallocate(leading_block)
-        call generate_random_trial_vectors(red_space_basis, n_total - n_leading, &
+
+        ! add the requested random vectors, as many as fit alongside the leading
+        ! vectors that survived
+        n_random = min(settings%n_random_trial_vectors, &
+                       n_param - size(red_space_basis, kind=ip))
+        call generate_random_trial_vectors(red_space_basis, n_param, n_random, &
                                            settings, error)
 
-    end function generate_trial_vectors
+    end subroutine generate_trial_vectors
 
-    subroutine generate_random_trial_vectors(red_space_basis, n_fill, settings, error)
+    subroutine generate_random_trial_vectors(red_space_basis, n_param, n_random, &
+                                             settings, error)
         !
-        ! this subroutine generates random trial vectors, filling the trailing columns
-        ! of the provided space, projecting them and orthogonalizing them against the
-        ! leading ones, and drops the columns that are left once the projection leaves
-        ! no further direction
+        ! this subroutine adds random trial vectors to the provided space, projecting
+        ! them and orthogonalizing them against the vectors before them, fewer than
+        ! requested once the projection leaves no further direction
         !
-        real(rp), allocatable, intent(inout) :: red_space_basis(:, :)
-        integer(ip), intent(in) :: n_fill
+        type(vector_type), allocatable, intent(inout) :: red_space_basis(:)
+        integer(ip), intent(in) :: n_param, n_random
         class(optimizer_settings_type), intent(in) :: settings
         integer(ip), intent(out) :: error
 
-        integer(ip) :: n_param, n_trial, i, n_attempts
+        real(rp), allocatable :: vector(:)
+        integer(ip) :: i, n_attempts
         integer(ip), parameter :: max_rnd_trial_attempts = 100
         real(rp), parameter :: rnd_vector_min_norm = 1e-3_rp
         real(rp), external :: dnrm2
@@ -2002,41 +2031,34 @@ contains
         ! initialize error flag
         error = 0
 
-        ! number of parameters
-        n_param = size(red_space_basis, 1)
-
-        ! number of trial vectors
-        n_trial = size(red_space_basis, 2)
-
-        do i = n_trial - n_fill + 1, n_trial
+        do i = 1, n_random
+            allocate(vector(n_param))
             error = error_gram_schmidt_lin_dep
             n_attempts = 0
             do while (error == error_gram_schmidt_lin_dep)
                 n_attempts = n_attempts + 1
 
-                ! a random vector which stays linearly dependent on the columns before
-                ! it can only come from a projection whose directions these columns
+                ! a random vector which stays linearly dependent on the vectors before
+                ! it can only come from a projection whose directions these vectors
                 ! already span, so the trial space ends there
                 if (n_attempts > max_rnd_trial_attempts) then
-                    red_space_basis = red_space_basis(:, :i - 1)
                     error = 0
                     return
                 end if
-                call random_number(red_space_basis(:, i))
-                red_space_basis(:, i) = 2 * red_space_basis(:, i) - 1
-                do while ( &
-                    dnrm2(n_param, red_space_basis(:, i), 1_ip) < rnd_vector_min_norm)
-                    call random_number(red_space_basis(:, i))
-                    red_space_basis(:, i) = 2 * red_space_basis(:, i) - 1
+                call random_number(vector)
+                vector = 2 * vector - 1
+                do while (dnrm2(n_param, vector, 1_ip) < rnd_vector_min_norm)
+                    call random_number(vector)
+                    vector = 2 * vector - 1
                 end do
                 if (associated(settings%project)) then
-                    call invoke_project(red_space_basis(:, i), settings, error)
+                    call invoke_project(vector, settings, error)
                     if (error /= 0) return
                 end if
-                call gram_schmidt(red_space_basis(:, i), red_space_basis(:, :i - 1), &
-                                  settings, error)
+                call gram_schmidt(vector, red_space_basis, settings, error)
             end do
             if (error /= 0) return
+            call add_vector(red_space_basis, vector)
         end do
 
     end subroutine generate_random_trial_vectors
@@ -2050,7 +2072,7 @@ contains
         !
         procedure(hess_x_type), intent(in), pointer :: hess_x_funptr
         real(rp), intent(in) :: h_diag(:)
-        real(rp), allocatable, intent(inout) :: red_space_basis(:, :)
+        type(vector_type), allocatable, intent(inout) :: red_space_basis(:)
         logical, intent(in) :: symm
         integer(ip), intent(in) :: n_block, max_iter
         real(rp), intent(out) :: eigvals(:), eigvecs(:, :)
@@ -2062,26 +2084,29 @@ contains
 
         integer(ip) :: n_param, n_trial, n_target, n_added, n_unconverged, iter, i, &
                        jacobi_davidson_iter
-        real(rp), allocatable :: h_basis(:, :), red_space_hess(:, :), red_eigvals(:), &
+        type(vector_type), allocatable :: h_basis(:)
+        real(rp), allocatable :: red_space_hess(:, :), red_eigvals(:), &
                                  red_eigvecs(:, :), solution(:, :), h_solution(:, :), &
-                                 residual(:, :)
+                                 residual(:, :), column_vec(:), row_vec(:)
         logical :: pair_converged
         real(rp), external :: dnrm2
-        external :: dgemm
 
         ! initialize error flag
         error = 0
 
         ! number of parameters and trial vectors
         n_param = size(h_diag)
-        n_trial = size(red_space_basis, 2)
+        n_trial = size(red_space_basis)
 
-        ! calculate linear transformations of basis vectors
-        allocate(h_basis(n_param, n_trial))
+        ! calculate linear transformations of basis vectors and construct reduced space
+        ! Hessian
+        allocate(h_basis(n_trial), red_space_hess(n_trial, n_trial))
         do i = 1, n_trial
-            call invoke_hess_x(hess_x_funptr, red_space_basis(:, i), h_basis(:, i), &
-                               settings, state%n_hess_x, error)
+            allocate(h_basis(i)%elements(n_param))
+            call invoke_hess_x(hess_x_funptr, red_space_basis(i)%elements, &
+                               h_basis(i)%elements, settings, state%n_hess_x, error)
             if (error /= 0) return
+            red_space_hess(:, i) = vector_overlaps(red_space_basis, h_basis(i)%elements)
         end do
 
         ! loop over iterations
@@ -2090,11 +2115,6 @@ contains
             ! count the iteration
             state%iteration = iter
 
-            ! construct reduced space Hessian
-            allocate(red_space_hess(n_trial, n_trial))
-            call dgemm("T", "N", n_trial, n_trial, n_param, 1.0_rp, red_space_basis, &
-                       n_param, h_basis, n_param, 0.0_rp, red_space_hess, n_trial)
-
             ! solve reduced space problem for the lowest (real) eigenpairs
             n_target = min(n_block, n_trial)
             allocate(red_eigvals(n_target), red_eigvecs(n_trial, n_target))
@@ -2102,16 +2122,13 @@ contains
                                      settings, error)
             call add_error_origin(error, error_stability_check, settings)
             if (error /= 0) return
-            deallocate(red_space_hess)
 
             ! get full space solutions, their linear transformations and residuals
             allocate(solution(n_param, n_target), h_solution(n_param, n_target), &
                      residual(n_param, n_target))
-            call dgemm("N", "N", n_param, n_target, n_trial, 1.0_rp, red_space_basis, &
-                       n_param, red_eigvecs, n_trial, 0.0_rp, solution, n_param)
-            call dgemm("N", "N", n_param, n_target, n_trial, 1.0_rp, h_basis, n_param, &
-                       red_eigvecs, n_trial, 0.0_rp, h_solution, n_param)
             do i = 1, n_target
+                call combine_vectors(red_space_basis, red_eigvecs(:, i), solution(:, i))
+                call combine_vectors(h_basis, red_eigvecs(:, i), h_solution(:, i))
                 residual(:, i) = h_solution(:, i) - red_eigvals(i) * solution(:, i)
             end do
 
@@ -2201,6 +2218,13 @@ contains
                 if (error /= 0) return
                 n_trial = n_trial + 1
                 n_added = n_added + 1
+
+                ! extend reduced space Hessian
+                column_vec = vector_overlaps(red_space_basis, h_basis(n_trial)%elements)
+                row_vec = column_vec
+                if (.not. symm) row_vec = &
+                    vector_overlaps(h_basis, red_space_basis(n_trial)%elements)
+                call extend_matrix(red_space_hess, column_vec, row_vec)
             end do
             deallocate(red_eigvals, red_eigvecs, solution, h_solution, residual)
 
@@ -2212,7 +2236,7 @@ contains
             end if
         end do
 
-        deallocate(h_basis)
+        deallocate(h_basis, red_space_hess)
 
     end subroutine block_davidson
 
@@ -2221,11 +2245,11 @@ contains
         ! this subroutine generates the initial trial space for the stability check
         !
         real(rp), intent(in) :: h_diag(:)
-        real(rp), allocatable, intent(out) :: red_space_basis(:, :)
+        type(vector_type), allocatable, intent(out) :: red_space_basis(:)
         type(stability_settings_type), intent(in) :: settings
         integer(ip), intent(out) :: error
 
-        integer(ip) :: n_param, n_total, n_requested, n_extra
+        integer(ip) :: n_param, n_requested, n_random
         real(rp), allocatable :: leading_block(:, :)
 
         ! initialize error flag
@@ -2237,8 +2261,11 @@ contains
         ! number of extra trial vectors requested
         n_requested = max(min(settings%n_extra_trial_vectors, n_param), 0_ip)
 
-        allocate(leading_block(n_param, n_requested))
-        if (n_requested > 0) then
+        if (n_requested == 0) then
+            allocate(red_space_basis(0))
+        else
+            allocate(leading_block(n_param, n_requested))
+
             ! check if extra trial vectors are supplied
             if (associated(settings%get_extra_trial_vectors)) then
                 ! extra trial vectors supplied by the caller take precedence
@@ -2258,25 +2285,24 @@ contains
             ! requested, as for a single parameter, for which their number is reduced
             ! to none, the unit vectors along the lowest Hessian diagonal elements take
             ! the place of the supplied ones
-            if (size(leading_block, 2) == 0 .and. &
+            if (size(red_space_basis) == 0 .and. &
                 settings%n_random_trial_vectors == 0 .and. &
                 associated(settings%get_extra_trial_vectors)) then
-                deallocate(leading_block)
-                allocate(leading_block(n_param, n_requested))
                 call lowest_h_diag_unit_vectors(h_diag, .false., leading_block)
                 call project_and_orthogonalize()
                 if (error /= 0) return
             end if
+            deallocate(leading_block)
         end if
-        n_extra = size(leading_block, 2)
 
-        ! the trial space holds the leading vectors that survived plus the requested
-        ! random ones
-        n_total = min(n_extra + settings%n_random_trial_vectors, n_param)
+        ! number of random vectors, as many of the requested ones as fit alongside the
+        ! leading vectors that survived
+        n_random = min(settings%n_random_trial_vectors, &
+                       n_param - size(red_space_basis, kind=ip))
 
         ! the projection can still drop every leading vector, which leaves the Davidson
         ! iterations nothing to start from without random trial vectors
-        if (n_total == 0) then
+        if (size(red_space_basis) == 0 .and. n_random == 0) then
             call settings%log("All extra trial vectors were dropped and no random "// &
                               "trial vectors are requested, leaving no trial space "// &
                               "for the stability check.", verbosity_error, .true.)
@@ -2284,12 +2310,8 @@ contains
             return
         end if
 
-        ! fill the trailing columns with random vectors and remove any linear
-        ! dependencies within the resulting space
-        allocate(red_space_basis(n_param, n_total))
-        red_space_basis(:, :n_extra) = leading_block
-        deallocate(leading_block)
-        call generate_random_trial_vectors(red_space_basis, n_total - n_extra, &
+        ! add the random vectors
+        call generate_random_trial_vectors(red_space_basis, n_param, n_random, &
                                            settings, error)
         call add_error_origin(error, error_stability_check, settings)
 
@@ -2298,8 +2320,8 @@ contains
         subroutine project_and_orthogonalize()
             !
             ! this subroutine projects the leading block, which the caller does not
-            ! have to project, and orthonormalizes it, dropping vanishing and linearly
-            ! dependent vectors
+            ! have to project, and starts the trial space with its orthonormalized
+            ! vectors, dropping vanishing and linearly dependent ones
             !
             integer(ip) :: i_vector
 
@@ -2312,28 +2334,31 @@ contains
             end if
 
             ! orthonormalize the whole leading block
-            call orthogonalize_trial_vectors(leading_block, settings, error)
+            call orthogonalize_trial_vectors(leading_block, red_space_basis, settings, &
+                                             error)
             call add_error_origin(error, error_stability_check, settings)
 
         end subroutine project_and_orthogonalize
 
     end subroutine get_stability_trial_space
 
-    subroutine orthogonalize_trial_vectors(red_space_basis, settings, error, &
-                                           warn_lin_dep)
+    subroutine orthogonalize_trial_vectors(trial_vectors, red_space_basis, settings, &
+                                           error, warn_lin_dep)
         !
-        ! this subroutine orthogonalizes the trial vectors using Gram-Schmidt and
-        ! removes linearly dependent and vanishing vectors, with a warning for every
-        ! linearly dependent one unless warn_lin_dep is false, for callers whose
-        ! vectors are routinely linearly dependent
+        ! this subroutine returns the orthonormal basis Gram-Schmidt constructs from
+        ! the trial vectors, the columns of a matrix, leaving out linearly dependent
+        ! and vanishing vectors, with a warning for every linearly dependent one unless
+        ! warn_lin_dep is false, for callers whose vectors are routinely linearly
+        ! dependent
         !
-        real(rp), intent(inout), allocatable :: red_space_basis(:, :)
+        real(rp), intent(in) :: trial_vectors(:, :)
+        type(vector_type), allocatable, intent(out) :: red_space_basis(:)
         class(settings_type), intent(in) :: settings
         integer(ip), intent(out) :: error
         logical, intent(in), optional :: warn_lin_dep
 
-        integer(ip) :: n_param, i, num_valid
-        real(rp), allocatable :: tmp_red_space_basis(:, :)
+        integer(ip) :: n_param, i
+        real(rp), allocatable :: vector(:)
         logical :: warn
         real(rp), external :: dnrm2
 
@@ -2345,17 +2370,18 @@ contains
         if (present(warn_lin_dep)) warn = warn_lin_dep
 
         ! number of parameters
-        n_param = size(red_space_basis, 1)
+        n_param = size(trial_vectors, 1)
 
-        ! orthonormalize vectors while removing linearly dependent and vanishing vectors
-        num_valid = 0
-        do i = 1, size(red_space_basis, 2)
+        ! orthonormalize vectors while leaving out linearly dependent and vanishing
+        ! vectors
+        allocate(red_space_basis(0))
+        do i = 1, size(trial_vectors, 2)
             ! a vanishing vector carries no direction and is how a caller signals that
             ! it has nothing to contribute for this slot, so it is dropped before
             ! Gram-Schmidt, whose own zero-vector guard is an unconditional error
-            if (dnrm2(n_param, red_space_basis(:, i), 1_ip) < numerical_zero) cycle
-            call gram_schmidt(red_space_basis(:, i), red_space_basis(:, :num_valid), &
-                              settings, error)
+            if (dnrm2(n_param, trial_vectors(:, i), 1_ip) < numerical_zero) cycle
+            vector = trial_vectors(:, i)
+            call gram_schmidt(vector, red_space_basis, settings, error)
             if (error == error_gram_schmidt_lin_dep) then
                 if (warn) call settings%log(lin_dep_trial_vector_warning_msg, &
                                             verbosity_warning)
@@ -2363,15 +2389,8 @@ contains
                 cycle
             end if
             if (error /= 0) return
-            num_valid = num_valid + 1
-            if (num_valid /= i) then
-                red_space_basis(:, num_valid) = red_space_basis(:, i)
-            end if
+            call add_vector(red_space_basis, vector)
         end do
-        if (num_valid < size(red_space_basis, 2)) then
-            tmp_red_space_basis = red_space_basis(:, :num_valid)
-            call move_alloc(tmp_red_space_basis, red_space_basis)
-        end if
 
     end subroutine orthogonalize_trial_vectors
 
@@ -2387,18 +2406,16 @@ contains
         ! the vector and the vector space are provided
         !
         real(rp), intent(inout) :: vector(:)
-        real(rp), intent(in) :: space(:, :)
+        type(vector_type), intent(in) :: space(:)
         class(settings_type), intent(in) :: settings
         integer(ip), intent(out) :: error
         real(rp), intent(inout), optional :: lin_trans_vector(:)
-        real(rp), intent(in), optional :: lin_trans_space(:, :)
+        type(vector_type), intent(in), optional :: lin_trans_space(:)
 
-        real(rp), allocatable :: orth(:)
         real(rp) :: norm
         integer(ip) :: n_param, n_vectors, iter, i
         real(rp), parameter :: orth_thres = 1e-14_rp
         real(rp), external :: ddot, dnrm2
-        external :: dgemv
 
         ! initialize error flag
         error = 0
@@ -2407,7 +2424,7 @@ contains
         n_param = size(vector)
 
         ! number of vectors
-        n_vectors = size(space, 2)
+        n_vectors = size(space)
 
         norm = dnrm2(n_param, vector, 1_ip)
         if (norm < tiny(1.0_rp)) then
@@ -2432,18 +2449,15 @@ contains
         vector = vector / norm
         if (present(lin_trans_vector)) lin_trans_vector = lin_trans_vector / norm
 
-        ! allocate array for orthogonalities
-        allocate(orth(size(space, 2)))
-
         iter = 0
         do while (.true.)
             do i = 1, n_vectors
                 if (present(lin_trans_vector) .and. present(lin_trans_space)) then
                     lin_trans_vector = lin_trans_vector - &
-                                       ddot(n_param, vector, 1_ip, space(:, i), &
-                                            1_ip) * lin_trans_space(:, i)
+                                       ddot(n_param, vector, 1_ip, space(i)%elements, &
+                                            1_ip) * lin_trans_space(i)%elements
                 end if
-                vector = orthogonal_projection(vector, space(:, i))
+                vector = orthogonal_projection(vector, space(i)%elements)
             end do
             norm = dnrm2(n_param, vector, 1_ip)
             ! a linearly dependent vector is in all cases handled as a regular outcome
@@ -2455,9 +2469,8 @@ contains
             if (present(lin_trans_vector) .and. present(lin_trans_space)) &
                 lin_trans_vector = lin_trans_vector / norm
 
-            call dgemv("T", n_param, n_vectors, 1.0_rp, space, n_param, vector, 1_ip, &
-                       0.0_rp, orth, 1_ip)
-            if (maxval(abs(orth)) < orth_thres) exit
+            ! orthogonalize again until no overlap with the space remains
+            if (maxval(abs(vector_overlaps(space, vector))) < orth_thres) exit
             iter = iter + 1
             if (iter > 100) then
                 call settings%log("Maximum number of Gram-Schmidt iterations "// &
@@ -2466,9 +2479,6 @@ contains
                 return
             end if
         end do
-
-        ! deallocate arrays
-        deallocate(orth)
 
     end subroutine gram_schmidt
 
@@ -2842,7 +2852,7 @@ contains
         real(rp), intent(in) :: residual(:), level_shift, h_diag(:), solution(:), eigval
         integer(ip), intent(in) :: jacobi_davidson_iter
         procedure(hess_x_type), intent(in), pointer :: hess_x_funptr
-        real(rp), allocatable, intent(inout) :: red_space_basis(:, :), h_basis(:, :)
+        type(vector_type), allocatable, intent(inout) :: red_space_basis(:), h_basis(:)
         class(optimizer_settings_type), intent(in) :: settings
         integer(ip), intent(inout), target :: n_hess_x
         integer(ip), intent(out) :: error
@@ -2855,8 +2865,8 @@ contains
         error = 0
 
         ! number of parameters and trial vectors
-        n_param = size(red_space_basis, 1)
-        n_trial = size(red_space_basis, 2)
+        n_param = size(residual)
+        n_trial = size(red_space_basis)
 
         ! allocate new basis vector and its Hessian linear transformation
         allocate(basis_vec(n_param), h_basis_vec(n_param))
@@ -2891,9 +2901,10 @@ contains
 
             ! check if resulting linear transformation still respects Hessian symmetry
             ! which can happen due to numerical noise accumulation
-            if (abs(ddot(n_param, red_space_basis(:, n_trial), 1_ip, h_basis_vec, &
-                         1_ip) - ddot(n_param, basis_vec, 1_ip, h_basis(:, n_trial), &
-                                      1_ip)) > hess_symm_thres) then
+            if (abs(ddot(n_param, red_space_basis(n_trial)%elements, 1_ip, &
+                         h_basis_vec, 1_ip) - &
+                    ddot(n_param, basis_vec, 1_ip, h_basis(n_trial)%elements, 1_ip)) > &
+                hess_symm_thres) then
                 call invoke_hess_x(hess_x_funptr, basis_vec, h_basis_vec, settings, &
                                    n_hess_x, error)
                 if (error /= 0) return
@@ -2901,11 +2912,8 @@ contains
         end if
 
         ! add new trial vector and its linear transformation to reduced space basis
-        call add_column(red_space_basis, basis_vec)
-        call add_column(h_basis, h_basis_vec)
-
-        ! deallocate new basis vector and its Hessian linear transformation
-        deallocate(basis_vec, h_basis_vec)
+        call add_vector(red_space_basis, basis_vec)
+        call add_vector(h_basis, h_basis_vec)
 
     end subroutine add_trial_vector
 
@@ -3091,12 +3099,13 @@ contains
         logical, intent(out) :: unresolved_step
         integer(ip), intent(out) :: error
 
+        type(vector_type), allocatable :: red_space_basis(:), h_basis(:)
         real(rp), allocatable :: &
-            perturbed_grad(:), red_space_basis(:, :), h_basis(:, :), &
-            red_space_hess(:, :), red_space_solution(:), h_solution(:), residual(:), &
-            solution_normalized(:), last_solution_normalized(:), column_vec(:), &
-            row_vec(:), red_space_hess_right_eigvecs(:, :), &
-            red_space_hess_left_eigvecs(:, :), red_space_hess_eigvals_re(:)
+            perturbed_grad(:), red_space_hess(:, :), red_space_solution(:), &
+            h_solution(:), residual(:), solution_normalized(:), &
+            last_solution_normalized(:), column_vec(:), row_vec(:), &
+            red_space_hess_right_eigvecs(:, :), red_space_hess_left_eigvecs(:, :), &
+            red_space_hess_eigvals_re(:)
         complex(rp), allocatable :: red_space_hess_eigvals(:)
         integer(ip) :: n_trial, i, imicro, initial_imicro, min_idx, jacobi_davidson_iter
         logical :: accept_step, micro_converged, newton
@@ -3104,7 +3113,6 @@ contains
         real(rp), parameter :: solution_overlap_thresh = 0.5_rp, &
                                residual_norm_max_red_factor = 0.8_rp
         real(rp), external :: dnrm2, ddot
-        external :: dgemm, dgemv
 
         ! initialize error flag
         error = 0
@@ -3130,25 +3138,23 @@ contains
         end if
 
         ! generate trial vectors
-        red_space_basis = generate_trial_vectors(perturbed_grad, perturbed_grad_norm, &
-                                                 h_diag, settings, error)
+        call generate_trial_vectors(perturbed_grad, perturbed_grad_norm, h_diag, &
+                                    red_space_basis, settings, error)
         if (error /= 0) return
 
         ! number of trial vectors
-        n_trial = size(red_space_basis, 2)
+        n_trial = size(red_space_basis)
 
-        ! calculate linear transformations of basis vectors
-        allocate(h_basis(n_param, n_trial))
+        ! calculate linear transformations of basis vectors and construct reduced space
+        ! Hessian
+        allocate(h_basis(n_trial), red_space_hess(n_trial, n_trial))
         do i = 1, n_trial
-            call invoke_hess_x(hess_x_funptr, red_space_basis(:, i), h_basis(:, i), &
-                               settings, state%n_hess_x, error)
+            allocate(h_basis(i)%elements(n_param))
+            call invoke_hess_x(hess_x_funptr, red_space_basis(i)%elements, &
+                               h_basis(i)%elements, settings, state%n_hess_x, error)
             if (error /= 0) return
+            red_space_hess(:, i) = vector_overlaps(red_space_basis, h_basis(i)%elements)
         end do
-
-        ! construct reduced space Hessian
-        allocate(red_space_hess(n_trial, n_trial))
-        call dgemm("T", "N", n_trial, n_trial, n_param, 1.0_rp, red_space_basis, &
-                   n_param, h_basis, n_param, 0.0_rp, red_space_hess, n_trial)
 
         ! allocate space for reduced space solution, Hessian linear transformation of
         ! solution, residual and the (last) normalized solution
@@ -3221,10 +3227,8 @@ contains
                            red_space_hess_eigvals)
 
                 ! construct full space solution and its Hessian linear transformation
-                call dgemv("N", n_param, n_trial, 1.0_rp, red_space_basis, n_param, &
-                           red_space_solution, 1_ip, 0.0_rp, solution, 1_ip)
-                call dgemv("N", n_param, n_trial, 1.0_rp, h_basis, n_param, &
-                           red_space_solution, 1_ip, 0.0_rp, h_solution, 1_ip)
+                call combine_vectors(red_space_basis, red_space_solution, solution)
+                call combine_vectors(h_basis, red_space_solution, h_solution)
 
                 ! calculate residual
                 residual = perturbed_grad + h_solution - mu * solution
@@ -3305,16 +3309,11 @@ contains
                 n_trial = n_trial + 1
 
                 ! extend reduced space Hessian
-                allocate(column_vec(n_trial))
-                call dgemv("T", n_param, n_trial, 1.0_rp, red_space_basis, n_param, &
-                           h_basis(:, n_trial), 1_ip, 0.0_rp, column_vec, 1_ip)
+                column_vec = vector_overlaps(red_space_basis, h_basis(n_trial)%elements)
                 row_vec = column_vec
-                if (.not. settings%hess_symm) then
-                    call dgemv("T", n_param, n_trial, 1.0_rp, h_basis, n_param, &
-                               red_space_basis(:, n_trial), 1_ip, 0.0_rp, row_vec, 1_ip)
-                end if
+                if (.not. settings%hess_symm) row_vec = &
+                    vector_overlaps(h_basis, red_space_basis(n_trial)%elements)
                 call extend_matrix(red_space_hess, column_vec, row_vec)
-                deallocate(column_vec, row_vec)
 
                 ! reallocate reduced space solution
                 deallocate(red_space_solution)
@@ -3340,16 +3339,16 @@ contains
 
             ! the Hessian linear transformation may have changed with the objective
             ! function evaluation at the rejected point, so rebuild the linear
-            ! transformations of the whole reduced space
+            ! transformations of the whole reduced space and its Hessian
             if (.not. accept_step .and. settings%refresh_hess) then
                 do i = 1, n_trial
-                    call invoke_hess_x(hess_x_funptr, red_space_basis(:, i), &
-                                       h_basis(:, i), settings, state%n_hess_x, error)
+                    call invoke_hess_x(hess_x_funptr, red_space_basis(i)%elements, &
+                                       h_basis(i)%elements, settings, state%n_hess_x, &
+                                       error)
                     if (error /= 0) return
+                    red_space_hess(:, i) = vector_overlaps(red_space_basis, &
+                                                           h_basis(i)%elements)
                 end do
-                call dgemm("T", "N", n_trial, n_trial, n_param, 1.0_rp, &
-                           red_space_basis, n_param, h_basis, n_param, 0.0_rp, &
-                           red_space_hess, n_trial)
             end if
         end do
 
