@@ -114,6 +114,12 @@ module otr_common
     ! or density QN object may contain
     real(rp), parameter :: max_orbital_rotation = atan(1.0_rp)
 
+    ! smallest orbital energy difference, in Hartree, that the positive-definite
+    ! preconditioners of the orbital bases and density QN divide by; it is absolute
+    ! since small orbital energy differences are similar for all molecules, while the
+    ! largest ones are those of the core orbitals and grow with the nuclear charge
+    real(rp), parameter :: min_orbital_energy_diff = 0.1_rp
+
     ! relative threshold below which the SR1 updates of rotation QN and S-GEK skip a
     ! pair, of the denominator s^T (y - B s) relative to |s| |y - B s| (Nocedal &
     ! Wright, Numerical Optimization, Eq. 6.26)
@@ -1447,7 +1453,8 @@ contains
         eigval_pairs = self%get_hess_eigval_pairs()
 
         ! apply positive-definite diagonal scaling in the eigenbasis
-        rotated_residual = rotated_residual / positive_definite_divisors(eigval_pairs)
+        rotated_residual = rotated_residual / &
+                           positive_definite_divisors(eigval_pairs, self%n_particle)
 
         ! rotate back to the original basis
         precond_residual = self%rotate_from_hess_eigenbasis(rotated_residual)
@@ -1707,27 +1714,25 @@ contains
 
     end function matrix_exponential
 
-    function positive_definite_divisors(eigval_pairs) result(divisors)
+    function positive_definite_divisors(eigval_pairs, n_particle) result(divisors)
         !
         ! this function returns the divisors of a positive-definite preconditioner
         ! acting in the eigenbasis of the static part of the Hessian: the magnitudes of
-        ! its eigenvalues, floored relative to the largest of them while guarding
-        ! against vanishing eigenvalues
+        ! its eigenvalues, floored at the eigenvalue of the smallest orbital energy
+        ! difference
         !
-        use opentrustregion_core, only: precond_floor, precond_rel_floor_factor
-
         real(rp), intent(in) :: eigval_pairs(:)
+        integer(ip), intent(in) :: n_particle
         real(rp) :: divisors(size(eigval_pairs))
 
-        real(rp) :: floor_val
+        real(rp) :: shell_scale
 
-        ! floor relative to the largest eigenvalue pair magnitude
-        floor_val = max(precond_rel_floor_factor * maxval(abs(eigval_pairs)), &
-                        precond_floor)
+        ! scaling factor between orbital energy differences and eigenvalues for closed-
+        ! and open-shell systems
+        shell_scale = merge(4.0_rp, 2.0_rp, n_particle == 1)
 
         ! take magnitudes and floor small divisors
-        divisors = abs(eigval_pairs)
-        where (divisors < floor_val) divisors = floor_val
+        divisors = max(abs(eigval_pairs), shell_scale * min_orbital_energy_diff)
 
     end function positive_definite_divisors
 

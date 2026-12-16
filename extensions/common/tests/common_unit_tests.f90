@@ -3677,30 +3677,32 @@ contains
         ! preconditioner based on the eigendecomposition of the static part of the
         ! Hessian of an orbital basis
         !
-        use opentrustregion_core, only: precond_floor, precond_rel_floor_factor
+        use otr_common, only: min_orbital_energy_diff
+        use otr_common_test_reference, only: n_particle
         use opentrustregion_unit_tests, only: test_context_type, setup_settings
         use test_reference, only: n_param
 
         type(test_context_type), target :: context
         type(mock_orbital_basis_type), target :: basis
         real(rp) :: residual(n_param), precond_residual(n_param), divisors(n_param), &
-                    expected(n_param), floor_val
+                    expected(n_param)
         integer(ip) :: error
 
         ! assume tests pass
         test_precond_pd_orbital_basis = .true.
 
-        ! set up the mock orbital basis with a stale eigendecomposition and settings,
-        ! and a random residual
+        ! set up the open-shell mock orbital basis with a stale eigendecomposition and
+        ! settings, a vanishing eigenvalue pair of the current static part, whose
+        ! divisor is floored, and a random residual
         call setup_mock_orbital_basis(basis, n_param)
+        basis%n_particle = n_particle
+        basis%static_eigval_pairs(1) = 0.0_rp
         call setup_settings(basis%settings, context)
         call random_number(residual)
 
         ! construct the expected preconditioned residual from the eigenvalue pairs of
         ! the current static part
-        divisors = abs(basis%static_eigval_pairs)
-        floor_val = max(precond_rel_floor_factor * maxval(divisors), precond_floor)
-        where (divisors < floor_val) divisors = floor_val
+        divisors = max(abs(basis%static_eigval_pairs), 2.0_rp * min_orbital_energy_diff)
         expected = matmul(basis%eigvecs, &
                           matmul(transpose(basis%eigvecs), residual) / divisors)
 
@@ -4008,47 +4010,38 @@ contains
         ! this function tests the function which returns the divisors of the
         ! positive-definite preconditioner
         !
-        use otr_common, only: positive_definite_divisors
-        use opentrustregion_core, only: precond_floor, precond_rel_floor_factor
+        use otr_common, only: positive_definite_divisors, min_orbital_energy_diff
+        use otr_common_test_reference, only: shell_names
 
-        real(rp), parameter :: largest = 4.0_rp
-
-        real(rp) :: eigval_pairs(5), expected(5), rel_floor
+        real(rp) :: eigval_pairs(5), expected(5), floor_val
+        integer(ip) :: i_shell
 
         ! assume tests pass
         test_positive_definite_divisors = .true.
 
-        ! floor relative to the largest eigenvalue pair magnitude
-        rel_floor = precond_rel_floor_factor * largest
+        do i_shell = 1, 2
+            ! eigenvalue of the smallest orbital energy difference, the eigenvalues
+            ! being 4 times the differences for closed and 2 times for open shells
+            floor_val = merge(4.0_rp, 2.0_rp, i_shell == 1) * min_orbital_energy_diff
 
-        ! initialize eigenvalue pairs above the relative floor with both signs, the
-        ! largest magnitude belonging to a negative one, and ones below it with both
-        ! signs, including a vanishing one
-        eigval_pairs = [-largest, 0.5_rp * largest, 0.5_rp * rel_floor, &
-                        -0.5_rp * rel_floor, 0.0_rp]
+            ! initialize eigenvalue pairs with magnitudes above and below the floor
+            ! with both signs and a vanishing one
+            eigval_pairs = [2.0_rp * floor_val, -2.0_rp * floor_val, &
+                            0.5_rp * floor_val, -0.5_rp * floor_val, 0.0_rp]
 
-        ! the magnitudes are returned unless they lie below the relative floor, in
-        ! which case they are replaced by it
-        expected = [largest, 0.5_rp * largest, rel_floor, rel_floor, rel_floor]
+            ! the magnitudes are returned unless they lie below the floor, in which
+            ! case they are replaced by it
+            expected = [2.0_rp * floor_val, 2.0_rp * floor_val, floor_val, floor_val, &
+                        floor_val]
 
-        ! call function and determine if the divisors are correct
-        if (.not. all(is_close(positive_definite_divisors(eigval_pairs), expected, &
-                               tol * abs(expected)))) then
-            write(stderr, *) "test_positive_definite_divisors failed: Returned "// &
-                "divisors wrong for relative floor."
-            test_positive_definite_divisors = .false.
-        end if
-
-        ! call function and determine if the divisors are correct, the absolute floor
-        ! takes over once the relative floor falls below it
-        eigval_pairs = &
-            [0.5_rp * precond_floor, -0.1_rp * precond_floor, 0.0_rp, 0.0_rp, 0.0_rp]
-        if (.not. all(is_close(positive_definite_divisors(eigval_pairs), &
-                               precond_floor, tol * precond_floor))) then
-            write(stderr, *) "test_positive_definite_divisors failed: Returned "// &
-                "divisors wrong for absolute floor."
-            test_positive_definite_divisors = .false.
-        end if
+            ! call function and determine if the divisors are correct
+            if (.not. all(is_close(positive_definite_divisors(eigval_pairs, i_shell), &
+                                   expected))) then
+                write(stderr, *) "test_positive_definite_divisors failed: Returned "// &
+                    "divisors wrong for the "//trim(shell_names(i_shell))//" case."
+                test_positive_definite_divisors = .false.
+            end if
+        end do
 
     end function test_positive_definite_divisors
 

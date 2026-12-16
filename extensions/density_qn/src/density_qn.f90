@@ -1793,7 +1793,8 @@ contains
         if (error /= 0) return
 
         ! rotate x into the static-Hessian eigenbasis and apply D^-1
-        divisors = positive_definite_divisors(self%orbitals%get_hess_eigval_pairs())
+        divisors = positive_definite_divisors(self%orbitals%get_hess_eigval_pairs(), &
+                                              self%orbitals%n_particle)
         scaled_x = self%orbitals%rotate_to_hess_eigenbasis(x) / divisors
 
         ! fall back to the static part alone if there is no low-rank correction or if

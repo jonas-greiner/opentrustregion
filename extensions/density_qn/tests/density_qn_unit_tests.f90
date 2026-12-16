@@ -3614,7 +3614,8 @@ contains
         ! static part, cancels it along a single direction, is not symmetric and
         ! therefore left out, or vanishes since a stale model is rebuilt
         !
-        use opentrustregion_core, only: precond_floor, precond_rel_floor_factor
+        use opentrustregion_core, only: precond_rel_floor_factor
+        use otr_common, only: min_orbital_energy_diff
         use otr_common_test_reference, only: n_ao, n_occ, n_particle
         use otr_mo_test_reference, only: n_mo
         use otr_mo_unit_tests, only: generate_random_ao_overlap, &
@@ -3643,20 +3644,21 @@ contains
         test_inv_pd_hess_x_density_qn = .true.
 
         ! set up the density QN object in the MO basis with random Fock matrix blocks,
-        ! whose eigenvalue pairs take both signs
+        ! whose eigenvalue pairs take both signs, and let one of them vanish, so that
+        ! its magnitude is floored
         ao_overlap = generate_random_ao_overlap(n_ao)
         mo_coeff = generate_random_shared_mo_coeff(ao_overlap, n_mo, n_particle)
         call setup_density_qn_and_mo_objects(density_qn, mo, mo_coeff, ao_overlap, &
                                              n_occ, context)
         call setup_random_mo_channels(mo, n_occ, n_mo)
+        mo%mo_channels(1)%virt_eigvals(1) = mo%mo_channels(1)%occ_eigvals(1)
         n_param = mo%n_param
 
         ! floored magnitudes D of the eigenvalue pairs of the static part, random
         ! directions E in its eigenbasis, the last of which vanishes, so that their
         ! overlap is singular, the scaled directions D^-1/2 E and a random vector
-        divisors = abs(ref_hess_eigval_pairs_mo(mo%mo_channels))
-        divisors = max(divisors, precond_rel_floor_factor * maxval(divisors), &
-                       precond_floor)
+        divisors = max(abs(ref_hess_eigval_pairs_mo(mo%mo_channels)), &
+                       2.0_rp * min_orbital_energy_diff)
         allocate(dirs(n_param, n_dirs), x(n_param))
         call random_number(dirs)
         dirs = dirs - 0.5_rp

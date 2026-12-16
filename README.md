@@ -766,7 +766,7 @@ The routine `oao_factory` constructs and returns OAO versions of the orbital upd
 - **`n_particle`** (integer): Specifies the number of distinct particles (1 for closed-shell, 2 for open-shell).
 - **`n_ao`** (integer): Specifies the number of AOs.
 - **`evaluate_dm`** (subroutine):  
-  Accepts an AO density matrix and returns:
+  Accepts an AO density matrix and returns, in atomic units:
   - Energy value (real)
   - Fock matrix (real array, written in-place)
   - A `get_response` function pointer: a callback that accepts a density matrix perturbation and returns the corresponding linear response of the Fock matrix (real array, written in-place) and an integer error code, and receives the same host context as `evaluate_dm` as its last argument. This is used to build the exact Hessian-vector product, so a callback asked for it has to return it, otherwise the object returns an error. In Python, the argument is a flag saying whether this function is needed, and the callback returns it together with the energy, or `None` in its place when it is not needed.
@@ -1113,7 +1113,7 @@ The density QN factory constructs and returns density QN versions of the orbital
 #### Required Arguments
 
 - **`evaluate_dm`** (subroutine):  
-  Accepts an AO density matrix of the shell of the orbitals and returns:
+  Accepts an AO density matrix of the shell of the orbitals and returns, in atomic units:
   - Energy value (real)
   - Fock matrix (real array, written in-place)
   - Coulomb potential (real array, written in-place): the Coulomb potential of the density matrix of every spin channel, for closed-shell calculations that of both spin channels together
