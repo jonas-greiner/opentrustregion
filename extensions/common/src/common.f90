@@ -7,10 +7,9 @@
 module otr_common
 
     use opentrustregion_core, only: &
-        rp, ip, settings_type, solver_settings_type, stability_settings_type, &
-        solver_state_type, update_orbs_type, obj_func_type, hess_x_type, precond_type, &
-        precond_pd_type, project_type, get_extra_trial_vectors_type, conv_check_type, &
-        logger_type, add_error_origin, kw_len
+        rp, ip, kw_len, settings_type, solver_settings_type, solver_state_type, &
+        update_orbs_type, obj_func_type, hess_x_type, precond_type, precond_pd_type, &
+        project_type, get_extra_trial_vectors_type, conv_check_type, logger_type
 
     implicit none
 
@@ -18,21 +17,16 @@ module otr_common
     type, extends(settings_type) :: orbital_settings_type
     end type
 
-    ! settings of the orbital bases, which the orbital objects hold: the
-    ! eigendecomposition of the static part of the Hessian, on which the
-    ! preconditioners, the extra trial vectors and the inverse of the approximate
-    ! Hessian of density QN are built, is either the exact one ("exact") or that of its
-    ! diagonal approximation ("diagonal"), the parameter basis with the diagonal of the
-    ! Hessian as eigenvalues, which products with the density and Fock matrices give;
-    ! its default depends on the orbital basis, so that the sentinel "none" stands for
-    ! it until the sanity check of the factory resolves it
+    ! settings of the orbital bases, which the orbital objects hold: how the static
+    ! part of the Hessian enters the preconditioners and the extra trial vectors, which
+    ! every orbital basis offers through its exact eigendecomposition ("exact") or that
+    ! of its diagonal approximation ("diagonal"), the parameter basis with the diagonal
+    ! of the Hessian as eigenvalues, which products with the density and Fock matrices
+    ! give; a basis may add options of its own and chooses the default, so that the
+    ! sentinel "none" stands for it until the sanity check of the factory resolves it
     type, extends(orbital_settings_type) :: orbital_basis_settings_type
         character(len=kw_len) :: static_hess_eigen = "none"
     end type
-
-    ! options of the eigendecomposition of the static part of the Hessian
-    character(len=kw_len), parameter :: static_hess_eigens(2) = &
-        [character(len=kw_len) :: "exact", "diagonal"]
 
     ! callback functions and host context a factory found at one level of the solver
     ! settings before it wired its own, to which the callback functions it wired
@@ -261,6 +255,7 @@ module otr_common
         procedure(get_hess_eigval_pairs_basis_type), deferred :: get_hess_eigval_pairs
         procedure :: check_evaluate_dm => check_evaluate_dm_orbital_basis
         procedure :: refresh_response => refresh_response_orbital_basis
+        procedure :: apply_static_inverse => apply_static_inverse_orbital_basis
         procedure :: precond => precond_orbital_basis
         procedure :: precond_pd => precond_pd_orbital_basis
         procedure :: fill_extra_trial_vectors => fill_extra_trial_vectors_orbital_basis
@@ -319,7 +314,8 @@ contains
         ! function of the host for settings a factory wired, or one a factory returned
         ! for settings no factory wired
         !
-        use opentrustregion_core, only: inherit_solver_callbacks, verbosity_error
+        use opentrustregion_core, only: stability_settings_type, &
+                                        inherit_solver_callbacks, verbosity_error
 
         class(extension_type), intent(inout), target :: self
         type(solver_settings_type), intent(inout), target :: solver_settings
@@ -896,7 +892,7 @@ contains
         ! rejects the point, leaves the Fock matrix unchecked, since the caller does
         ! not use it then
         !
-        use opentrustregion_core, only: verbosity_error
+        use opentrustregion_core, only: verbosity_error, add_error_origin
         use, intrinsic :: ieee_arithmetic, only: ieee_is_finite, ieee_is_nan, &
                                                  ieee_value, ieee_positive_inf
 
@@ -952,7 +948,7 @@ contains
         ! is not finite at a finite energy, while an infinite energy, which rejects the
         ! point, leaves the Fock matrix unchecked, since the caller does not use it then
         !
-        use opentrustregion_core, only: verbosity_error
+        use opentrustregion_core, only: verbosity_error, add_error_origin
         use, intrinsic :: ieee_arithmetic, only: ieee_is_finite, ieee_is_nan, &
                                                  ieee_value, ieee_positive_inf
 
@@ -1005,7 +1001,7 @@ contains
         ! the function, and returns an error of its own with the origin of the object
         ! if the function returns values that are not finite
         !
-        use opentrustregion_core, only: verbosity_error
+        use opentrustregion_core, only: verbosity_error, add_error_origin
         use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
 
         procedure(get_response_cs_type), intent(in), pointer :: get_response
@@ -1038,7 +1034,7 @@ contains
         ! the function, and returns an error of its own with the origin of the object
         ! if the function returns values that are not finite
         !
-        use opentrustregion_core, only: verbosity_error
+        use opentrustregion_core, only: verbosity_error, add_error_origin
         use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
 
         procedure(get_response_os_type), intent(in), pointer :: get_response
@@ -1071,7 +1067,7 @@ contains
         ! returns an error of its own with the origin of the object if it returns
         ! values that are not finite
         !
-        use opentrustregion_core, only: verbosity_error
+        use opentrustregion_core, only: verbosity_error, add_error_origin
         use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
 
         procedure(hess_x_type), intent(in), pointer :: init_hess
@@ -1106,7 +1102,7 @@ contains
         ! energy, which rejects the step, while it returns an error of its own with the
         ! origin of the object for a finite energy whose gradient is not finite
         !
-        use opentrustregion_core, only: verbosity_error
+        use opentrustregion_core, only: verbosity_error, add_error_origin
         use, intrinsic :: ieee_arithmetic, only: ieee_is_finite, ieee_is_nan, &
                                                  ieee_value, ieee_positive_inf
 
@@ -1302,7 +1298,7 @@ contains
         ! density matrix evaluating function, whose orbital update, objective function
         ! and Hessian linear transformation need one
         !
-        use opentrustregion_core, only: verbosity_error
+        use opentrustregion_core, only: verbosity_error, add_error_origin
 
         class(orbital_basis_type), intent(in) :: self
         integer(ip), intent(out) :: error
@@ -1320,18 +1316,22 @@ contains
 
     end subroutine check_evaluate_dm_orbital_basis
 
-    subroutine check_static_hess_eigen(settings, basis_default, error)
+    subroutine check_static_hess_eigen(settings, options, error)
         !
         ! this subroutine converts the option of the eigendecomposition of the static
         ! part of the Hessian of the settings of an orbital basis to lowercase,
-        ! replaces the sentinel "none" by the default of the orbital basis and returns
-        ! an error with a message if the option is unknown
+        ! replaces the sentinel "none" by the default of the orbital basis, the first
+        ! of its options, and returns an error with a message if the option is not one
+        ! of them
         !
         use opentrustregion_core, only: verbosity_error, string_to_lowercase
 
         class(orbital_basis_settings_type), intent(inout) :: settings
-        character(len=*), intent(in) :: basis_default
+        character(len=*), intent(in) :: options(:)
         integer(ip), intent(out) :: error
+
+        integer(ip) :: i
+        character(len=:), allocatable :: option_list
 
         ! initialize error flag
         error = 0
@@ -1341,14 +1341,17 @@ contains
 
         ! resolve the default of the orbital basis
         if (settings%static_hess_eigen == "none") &
-            settings%static_hess_eigen = basis_default
+            settings%static_hess_eigen = options(1)
 
         ! check for character option
-        if (.not. any(settings%static_hess_eigen == static_hess_eigens)) then
+        if (.not. any(settings%static_hess_eigen == options)) then
+            option_list = """"//trim(options(1))//""""
+            do i = 2, size(options, kind=ip)
+                option_list = option_list//", """//trim(options(i))//""""
+            end do
             call settings%log("Static Hessian part eigendecomposition option "// &
-                              "unknown. Possible values are ""exact"" (exact "// &
-                              "eigendecomposition) and ""diagonal"" (that of its "// &
-                              "diagonal approximation).", verbosity_error, .true.)
+                              "unknown. Possible values for this orbital basis "// &
+                              "are "//option_list//".", verbosity_error, .true.)
             error = 1
         end if
 
@@ -1385,15 +1388,39 @@ contains
 
     end subroutine refresh_response_orbital_basis
 
+    function apply_static_inverse_orbital_basis(self, vector, level_shift) &
+        result(scaled)
+        !
+        ! this function applies the inverse of the static part of the Hessian,
+        ! level-shifted or, without a level shift, with its eigenvalues replaced by
+        ! their floored magnitudes, so that it is positive definite, to a vector in its
+        ! eigenbasis, whose decomposition has to be up to date
+        !
+        use opentrustregion_core, only: level_shifted_divisors
+
+        class(orbital_basis_type), intent(in) :: self
+        real(rp), intent(in) :: vector(:)
+        real(rp), intent(in), optional :: level_shift
+        real(rp), allocatable :: scaled(:)
+
+        ! divide by the divisors of either inverse
+        if (present(level_shift)) then
+            scaled = vector / &
+                     level_shifted_divisors(self%get_hess_eigval_pairs(), level_shift)
+        else
+            scaled = vector / positive_definite_divisors(self%get_hess_eigval_pairs(), &
+                                                         self%n_particle)
+        end if
+
+    end function apply_static_inverse_orbital_basis
+
     subroutine precond_orbital_basis(self, residual, mu, precond_residual, error, &
                                      context)
         !
         ! this subroutine applies a level-shifted preconditioner based on the static
-        ! part of the Hessian of the orbital basis, inverted in its eigenbasis or
-        ! approximated by its diagonal, whose eigenbasis is the parameter basis
+        ! part of the Hessian of the orbital basis, whose inverse the orbital basis
+        ! applies in its eigenbasis or, for its approximations, in the parameter basis
         !
-        use opentrustregion_core, only: level_shifted_divisors
-
         class(orbital_basis_type), intent(inout) :: self
         real(rp), intent(in), target :: residual(:)
         real(rp), intent(in) :: mu
@@ -1401,8 +1428,6 @@ contains
         integer(ip), intent(out) :: error
         class(*), intent(in), pointer :: context
 
-        real(rp), allocatable :: rotated_residual(:), eigval_pairs(:)
-
         ! initialize error flag
         error = 0
 
@@ -1410,17 +1435,10 @@ contains
         call self%refresh_hess_eigen(error)
         if (error /= 0) return
 
-        ! rotate residual into the eigenbasis of the static Hessian part
-        rotated_residual = self%rotate_to_hess_eigenbasis(residual)
-
-        ! get eigenvalue pairs of the static Hessian part
-        eigval_pairs = self%get_hess_eigval_pairs()
-
-        ! apply level-shifted diagonal scaling in the eigenbasis
-        rotated_residual = rotated_residual / level_shifted_divisors(eigval_pairs, mu)
-
-        ! rotate back to the original basis
-        precond_residual = self%rotate_from_hess_eigenbasis(rotated_residual)
+        ! rotate residual into the eigenbasis of the static Hessian part, apply the
+        ! level-shifted inverse and rotate back to the original basis
+        precond_residual = self%rotate_from_hess_eigenbasis( &
+            self%apply_static_inverse(self%rotate_to_hess_eigenbasis(residual), mu))
 
     end subroutine precond_orbital_basis
 
@@ -1428,16 +1446,15 @@ contains
                                         context)
         !
         ! this subroutine applies the positive-definite preconditioner based on the
-        ! static part of the Hessian of the orbital basis, inverted in its eigenbasis
-        ! or approximated by its diagonal, whose eigenbasis is the parameter basis
+        ! static part of the Hessian of the orbital basis, whose inverse the orbital
+        ! basis applies in its eigenbasis or, for its approximations, in the parameter
+        ! basis
         !
         class(orbital_basis_type), intent(inout) :: self
         real(rp), intent(in), target :: residual(:)
         real(rp), intent(out), target :: precond_residual(:)
         integer(ip), intent(out) :: error
         class(*), intent(in), pointer :: context
-
-        real(rp), allocatable :: rotated_residual(:), eigval_pairs(:)
 
         ! initialize error flag
         error = 0
@@ -1446,18 +1463,10 @@ contains
         call self%refresh_hess_eigen(error)
         if (error /= 0) return
 
-        ! rotate residual into the eigenbasis of the static Hessian part
-        rotated_residual = self%rotate_to_hess_eigenbasis(residual)
-
-        ! get eigenvalue pairs of the static Hessian part
-        eigval_pairs = self%get_hess_eigval_pairs()
-
-        ! apply positive-definite diagonal scaling in the eigenbasis
-        rotated_residual = rotated_residual / &
-                           positive_definite_divisors(eigval_pairs, self%n_particle)
-
-        ! rotate back to the original basis
-        precond_residual = self%rotate_from_hess_eigenbasis(rotated_residual)
+        ! rotate residual into the eigenbasis of the static Hessian part, apply the
+        ! positive-definite inverse and rotate back to the original basis
+        precond_residual = self%rotate_from_hess_eigenbasis( &
+            self%apply_static_inverse(self%rotate_to_hess_eigenbasis(residual)))
 
     end subroutine precond_pd_orbital_basis
 
@@ -1626,18 +1635,18 @@ contains
 
     function matrix_exponential(A, settings, error) result(expA)
         !
-        ! this function calculates the matrix exponential of a real antisymmetric
-        ! matrix using the scaling and squaring method applied to the Taylor expansion
-        ! of the exponential, the scale factor is derived from the Frobenius norm which
-        ! is an upper bound for the spectral norm, convergence is tested against the
-        ! last term of the expansion which works because the sum of the Frobenius norms
-        ! of two matrices is larger than the Frobenius norm of the sum of both
-        ! matrices; the scaling bounds the norm of the scaled matrix by 1/8, so that
-        ! the terms fall below the threshold after about ten orders, while a matrix
-        ! whose norm is not finite, for which no scale factor exists, is refused
+        ! this function calculates the matrix exponential of a real antisymmetric or
+        ! symmetric matrix using the scaling and squaring method applied to the Taylor
+        ! expansion of the exponential, the scale factor is derived from the Frobenius
+        ! norm which is an upper bound for the spectral norm, convergence is tested
+        ! against the last term of the expansion which works because the sum of the
+        ! Frobenius norms of two matrices is larger than the Frobenius norm of the sum
+        ! of both matrices; the scaling bounds the norm of the scaled matrix by 1/8, so
+        ! that the terms fall below the threshold after about ten orders, while a
+        ! matrix whose norm is not finite, for which no scale factor exists, is refused
         !
-        use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
         use opentrustregion_core, only: verbosity_error
+        use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
 
         real(rp), intent(in) :: A(:, :)
         class(settings_type), intent(in) :: settings
@@ -1714,6 +1723,20 @@ contains
 
     end function matrix_exponential
 
+    function orbital_energy_scale(n_particle) result(shell_scale)
+        !
+        ! this function returns the factor between orbital energy differences and the
+        ! eigenvalues of the static part of the Hessian for a closed-shell (one
+        ! particle channel) or an open-shell system (two particle channels)
+        !
+        integer(ip), intent(in) :: n_particle
+        real(rp) :: shell_scale
+
+        ! set the factor of a closed- or an open-shell system
+        shell_scale = merge(4.0_rp, 2.0_rp, n_particle == 1)
+
+    end function orbital_energy_scale
+
     function positive_definite_divisors(eigval_pairs, n_particle) result(divisors)
         !
         ! this function returns the divisors of a positive-definite preconditioner
@@ -1725,14 +1748,9 @@ contains
         integer(ip), intent(in) :: n_particle
         real(rp) :: divisors(size(eigval_pairs))
 
-        real(rp) :: shell_scale
-
-        ! scaling factor between orbital energy differences and eigenvalues for closed-
-        ! and open-shell systems
-        shell_scale = merge(4.0_rp, 2.0_rp, n_particle == 1)
-
         ! take magnitudes and floor small divisors
-        divisors = max(abs(eigval_pairs), shell_scale * min_orbital_energy_diff)
+        divisors = max(abs(eigval_pairs), &
+                       orbital_energy_scale(n_particle) * min_orbital_energy_diff)
 
     end function positive_definite_divisors
 

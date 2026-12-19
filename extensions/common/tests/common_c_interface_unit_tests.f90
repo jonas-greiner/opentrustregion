@@ -111,9 +111,11 @@ contains
                                           context_c) result(error) bind(C)
         !
         ! this function is a test function for the density matrix evaluating C function
-        ! which succeeds but leaves a requested response C function as it is, as a host
-        ! that forgets to set it does
+        ! for 2D and 3D density matrices which succeeds but leaves a requested response
+        ! C function as it is, as a host that forgets to set it does
         !
+        use otr_common_test_reference, only: n_ao
+
         real(c_rp), intent(in), target :: dm_ao(*)
         real(c_rp), intent(out) :: energy
         real(c_rp), intent(out), optional :: fock(*)
@@ -122,6 +124,7 @@ contains
         integer(c_ip) :: error
 
         energy = dm_ao(1)
+        if (present(fock)) fock(:n_ao**2) = dm_ao(:n_ao**2)
         error = 0
 
     end function mock_evaluate_dm_no_response
@@ -514,7 +517,7 @@ contains
         !
         use opentrustregion_unit_tests, only: test_context_type, setup_settings, &
                                               setup_error_logging
-        use c_interface, only: solver_settings_type_c
+        use c_interface, only: solver_settings_type_c, c_callbacks_type
         use c_interface_unit_tests, only: &
             mock_logger, mock_update_orbs, mock_obj_func, mock_stability_precond, &
             mock_stability_project, mock_stability_logger, &
@@ -522,7 +525,6 @@ contains
         use otr_common, only: orbital_settings_type
         use otr_common_c_interface, only: extension_holder_type, setup_extension_holder
         use otr_common_unit_tests, only: mock_extension_type
-        use c_interface, only: c_callbacks_type
         use test_reference, only: host_context_type, get_reference_solver_values, &
                                   get_reference_solver_state_values, host_context, &
                                   unset_callbacks, ref_solver_settings, operator(/=)

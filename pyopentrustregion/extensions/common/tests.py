@@ -63,6 +63,7 @@ from pyopentrustregion.extensions.common.python_interface import (
 # define all tests in alphabetical order
 fortran_tests = {
     "common_tests": [
+        "apply_static_inverse_orbital_basis",
         "bfgs_terms",
         "channel_rows",
         "check_evaluate_dm_orbital_basis",
@@ -86,6 +87,7 @@ fortran_tests = {
         "matrix_exponential",
         "obj_func_callback",
         "obj_func_extension",
+        "orbital_energy_scale",
         "positive_definite_divisors",
         "precond_callback",
         "precond_extension",

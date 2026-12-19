@@ -1383,15 +1383,14 @@ contains
             test_mo_sanity_check = .false.
         end if
 
-        ! call routine for valid dimensions with an unknown option of the
-        ! eigendecomposition of the static part of the Hessian and determine if it is
-        ! rejected
+        ! call routine for valid dimensions with an option of the eigendecomposition of
+        ! the static part of the Hessian which only the OAO basis has and determine if
+        ! it is rejected
         call setup_error_logging(settings, context)
-        settings%static_hess_eigen = "unknown"
+        settings%static_hess_eigen = "exponential_sum"
         call mo_sanity_check(settings, [4_ip, 3_ip, 1_ip], [4_ip, 4_ip], [1_ip], 1_ip, &
                              4_ip, 3_ip, error)
-        if (.not. check_result( &
-            .false., "an unknown static Hessian part eigendecomposition option")) &
+        if (.not. check_result(.false., "the exponential sum of the OAO basis")) &
             test_mo_sanity_check = .false.
 
     contains
@@ -1456,7 +1455,6 @@ contains
         ! this function tests the function which defines the energy evaluation in the
         ! MO basis
         !
-        use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan
         use test_reference, only: arm_host_context, host_context_reached
         use otr_mo, only: mo_type, error_mo
         use otr_common, only: error_evaluate_dm
@@ -1466,6 +1464,7 @@ contains
                                              n_particle_ref => n_particle, shell_names
         use otr_common_unit_tests, only: level_context, mock_requests, &
                                          mock_evaluate_dm_cs, mock_evaluate_dm_os
+        use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan
 
         type(test_context_type), target :: context
         type(mo_type), allocatable, target :: mo
@@ -2210,11 +2209,11 @@ contains
         ! this function tests the subroutine which moves the current orbitals by an
         ! orbital rotation in the MO basis
         !
-        use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan
         use otr_mo, only: mo_type, error_mo
         use opentrustregion_unit_tests, only: test_context_type, setup_settings
         use otr_mo_test_reference, only: n_mo, n_param
         use otr_common_test_reference, only: n_ao, n_occ, n_particle
+        use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan
 
         type(test_context_type), target :: context
         type(mo_type), allocatable, target :: mo
@@ -2796,7 +2795,6 @@ contains
         ! orbital rotation, reorthonormalizes them and returns the resulting density
         ! matrix
         !
-        use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan
         use otr_common, only: orbital_settings_type
         use otr_mo, only: rotate_mo_coeff, mo_channel_type
         use opentrustregion_unit_tests, only: test_context_type, setup_settings, &
@@ -2805,6 +2803,7 @@ contains
                                          case_irreps, case_names
         use otr_common_test_reference, only: n_ao, n_occ_ref => n_occ, &
                                              n_particle_ref => n_particle
+        use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan
 
         type(test_context_type), target :: context
         real(rp) :: mo_coeff(n_ao, n_mo, n_particle_ref), ao_overlap(n_ao, n_ao), &

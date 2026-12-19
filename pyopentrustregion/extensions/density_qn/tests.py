@@ -79,6 +79,8 @@ fortran_tests = {
         "density_qn_sanity_check",
         "density_qn_set_solver_settings",
         "difference_columns",
+        "dirs_overlap_density_qn",
+        "dirs_overlap_density_qn_oao",
         "discard_low_rank_hess_factors",
         "dm_from_orbitals_density_qn_mo",
         "factorize_history",
@@ -571,14 +573,14 @@ class DensityQNPyIntegrationTests(unittest.TestCase):
                 # solve with density QN with the history in memory and on disk, and
                 # with the history in memory without the response in the
                 # preconditioner
-                for history_on_disk, precond_response in (
-                    (False, True),
-                    (True, True),
-                    (False, False),
+                for history_on_disk, precond_hess in (
+                    (False, "full"),
+                    (True, "full"),
+                    (False, "static"),
                 ):
                     storage_case_name = (
                         f"{case_name} {'on disk' if history_on_disk else 'in memory'}"
-                        f"{'' if precond_response else ' without the response'}"
+                        f"{' without the response' if precond_hess == 'static' else ''}"
                     )
 
                     # wire the settings with a new orbital basis object and set the
@@ -595,7 +597,7 @@ class DensityQNPyIntegrationTests(unittest.TestCase):
                     run.settings.stability_hess_x = hess_x
                     settings = DensityQNSettings()
                     settings.history_on_disk = history_on_disk
-                    settings.precond_response = precond_response
+                    settings.precond_hess = precond_hess
                     update_orbs, obj_func = density_qn_factory(
                         run.density_qn_evaluate_dm, run.settings, run.state, settings
                     )

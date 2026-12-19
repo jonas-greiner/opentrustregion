@@ -3443,12 +3443,13 @@ contains
         ! this function tests the subroutine which converts the option of the
         ! eigendecomposition of the static part of the Hessian of the settings of an
         ! orbital basis to lowercase, replaces the sentinel by the default of the
-        ! orbital basis and returns an error with a message if the option is unknown
+        ! orbital basis, the first of its options, and returns an error with a message
+        ! if the option is none of them
         !
         use otr_common, only: orbital_basis_settings_type, check_static_hess_eigen
         use opentrustregion_unit_tests, only: test_context_type, setup_error_logging
 
-        character(len=8), parameter :: defaults(2) = &
+        character(len=8), parameter :: options(2) = &
             [character(len=8) :: "exact", "diagonal"]
 
         type(orbital_basis_settings_type) :: settings
@@ -3463,7 +3464,7 @@ contains
         ! orbital basis
         call setup_error_logging(settings, log_context)
         settings%static_hess_eigen = "DIAGONAL"
-        call check_static_hess_eigen(settings, "exact", error)
+        call check_static_hess_eigen(settings, options, error)
         if (error /= 0 .or. log_context%log_message /= "") then
             write(stderr, *) "test_check_static_hess_eigen failed: Known option "// &
                 "refused."
@@ -3478,33 +3479,34 @@ contains
         ! check the sentinel, in uppercase and in lowercase, which has to be accepted
         ! without an error message and replaced by the default of the orbital basis,
         ! once for each option, so that a fixed replacement would not go unnoticed
-        do i_default = 1, size(defaults)
+        do i_default = 1, size(options)
             settings%static_hess_eigen = merge("NONE", "none", i_default == 1)
-            call check_static_hess_eigen(settings, defaults(i_default), error)
+            call check_static_hess_eigen(settings, cshift(options, i_default - 1), &
+                                         error)
             if (error /= 0 .or. log_context%log_message /= "") then
                 write(stderr, *) "test_check_static_hess_eigen failed: Sentinel "// &
-                    "refused for the "//trim(defaults(i_default))//" default."
+                    "refused for the "//trim(options(i_default))//" default."
                 test_check_static_hess_eigen = .false.
             end if
-            if (settings%static_hess_eigen /= defaults(i_default)) then
+            if (settings%static_hess_eigen /= options(i_default)) then
                 write(stderr, *) "test_check_static_hess_eigen failed: Sentinel "// &
-                    "not replaced by the "//trim(defaults(i_default))//" default."
+                    "not replaced by the "//trim(options(i_default))//" default."
                 test_check_static_hess_eigen = .false.
             end if
         end do
 
-        ! check an unknown option, which has to be refused with an error and an error
-        ! message
-        settings%static_hess_eigen = "unknown"
-        call check_static_hess_eigen(settings, "exact", error)
+        ! check an option the orbital basis does not have, which has to be refused with
+        ! an error and an error message
+        settings%static_hess_eigen = "diagonal"
+        call check_static_hess_eigen(settings, options(:1), error)
         if (error /= 1) then
             write(stderr, *) "test_check_static_hess_eigen failed: No error "// &
-                "returned for an unknown option."
+                "returned for an option the orbital basis does not have."
             test_check_static_hess_eigen = .false.
         end if
         if (log_context%log_message == "") then
             write(stderr, *) "test_check_static_hess_eigen failed: No error "// &
-                "message printed for an unknown option."
+                "message printed for an option the orbital basis does not have."
             test_check_static_hess_eigen = .false.
         end if
 
@@ -3621,6 +3623,57 @@ contains
         end if
 
     end function test_refresh_response_orbital_basis
+
+    logical(c_bool) function test_apply_static_inverse_orbital_basis() bind(C)
+        !
+        ! this function tests the function which applies the inverse of the static part
+        ! of the Hessian of an orbital basis, level-shifted or positive definite, to a
+        ! vector in its eigenbasis
+        !
+        use opentrustregion_core, only: precond_floor
+        use otr_common, only: min_orbital_energy_diff
+        use otr_common_test_reference, only: n_particle
+        use test_reference, only: n_param
+
+        type(mock_orbital_basis_type) :: basis
+        real(rp) :: vector(n_param), divisors(n_param), mu
+
+        ! assume tests pass
+        test_apply_static_inverse_orbital_basis = .true.
+
+        ! set up the open-shell mock orbital basis with random eigenvalue pairs of both
+        ! signs, the first of which vanishes, and a random vector and level shift, the
+        ! second eigenvalue pair
+        call setup_mock_orbital_basis(basis, n_param)
+        basis%n_particle = n_particle
+        basis%eigval_pairs = basis%static_eigval_pairs
+        basis%eigval_pairs(1) = 0.0_rp
+        call random_number(vector)
+        mu = basis%eigval_pairs(2)
+
+        ! call function with the level shift and determine if the vector is divided by
+        ! the shifted eigenvalue pairs, the one the level shift makes vanish being
+        ! floored
+        divisors = basis%eigval_pairs - mu
+        divisors(2) = precond_floor
+        if (.not. all(is_close(basis%apply_static_inverse(vector, mu) * divisors, &
+                               vector))) then
+            write(stderr, *) "test_apply_static_inverse_orbital_basis failed: "// &
+                "Incorrect level-shifted inverse."
+            test_apply_static_inverse_orbital_basis = .false.
+        end if
+
+        ! call function without a level shift and determine if the vector is divided by
+        ! the magnitudes of the eigenvalue pairs, the vanishing one being floored
+        divisors = max(abs(basis%eigval_pairs), 2.0_rp * min_orbital_energy_diff)
+        if (.not. all(is_close(basis%apply_static_inverse(vector) * divisors, &
+                               vector))) then
+            write(stderr, *) "test_apply_static_inverse_orbital_basis failed: "// &
+                "Incorrect positive-definite inverse."
+            test_apply_static_inverse_orbital_basis = .false.
+        end if
+
+    end function test_apply_static_inverse_orbital_basis
 
     logical(c_bool) function test_precond_orbital_basis() bind(C)
         !
@@ -3914,7 +3967,7 @@ contains
     logical(c_bool) function test_matrix_exponential() bind(C)
         !
         ! this function tests the function which calculates the matrix exponential of a
-        ! real antisymmetric matrix
+        ! real antisymmetric or symmetric matrix
         !
         use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan, &
                                                  ieee_positive_inf
@@ -3928,6 +3981,8 @@ contains
         real(rp), parameter :: angles(3) = [0.0_rp, 0.3_rp, 200.0_rp]
         character(len=9), parameter :: case_names(3) = &
             [character(len=9) :: "vanishing", "small", "large"]
+        character(len=13), parameter :: kind_names(2) = &
+            [character(len=13) :: "antisymmetric", "symmetric"]
         character(len=48), parameter :: non_finite_names(3) = &
             [character(len=48) :: "a NaN entry", "an infinite entry", &
              "entries whose Frobenius norm overflows"]
@@ -3935,7 +3990,8 @@ contains
         real(rp) :: a(n, n), expected(n, n)
         real(rp), allocatable :: exp_a(:, :)
         type(solver_settings_type) :: settings
-        integer(ip) :: i, error
+        integer(ip) :: i, j, error
+        character(len=:), allocatable :: case_name
 
         ! assume tests pass
         test_matrix_exponential = .true.
@@ -3943,36 +3999,50 @@ contains
         ! set up the settings the routine logs through
         call setup_settings(settings, context)
 
-        ! call routine for a vanishing angle, a small angle and a large angle, whose
-        ! matrix the routine has to scale down further before the expansion to stay
-        ! accurate
-        do i = 1, size(angles)
-            ! initialize antisymmetric matrix, whose exponential is the rotation matrix
-            ! of the angle
-            a = reshape([0.0_rp, -angles(i), &
-                         angles(i), 0.0_rp], [n, n])
-            expected = reshape([cos(angles(i)), -sin(angles(i)), &
-                                sin(angles(i)), cos(angles(i))], [n, n])
+        ! call routine for an antisymmetric and a symmetric matrix of a vanishing
+        ! angle, a small angle and a large angle, whose matrix the routine has to scale
+        ! down further before the expansion to stay accurate
+        do j = 1, size(kind_names)
+            do i = 1, size(angles)
+                ! initialize antisymmetric matrix, whose exponential is the rotation
+                ! matrix of the angle, or symmetric matrix with the eigenvectors (1, 1)
+                ! and (1, -1) and the eigenvalues 0 and -2 times the angle, as the
+                ! negative semidefinite ones of an exponential sum
+                if (j == 1) then
+                    a = reshape([0.0_rp, -angles(i), &
+                                 angles(i), 0.0_rp], [n, n])
+                    expected = reshape([cos(angles(i)), -sin(angles(i)), &
+                                        sin(angles(i)), cos(angles(i))], [n, n])
+                else
+                    a = angles(i) * reshape([-1.0_rp, 1.0_rp, &
+                                             1.0_rp, -1.0_rp], [n, n])
+                    expected = 0.5_rp * (1.0_rp + exp(-2.0_rp * angles(i)) * reshape( &
+                        [1.0_rp, -1.0_rp, &
+                         -1.0_rp, 1.0_rp], [n, n]))
+                end if
+                case_name = trim(case_names(i))//" angle of the "// &
+                            trim(kind_names(j))//" matrix"
 
-            ! call routine and determine if dimensions and values of resulting matrix
-            ! match
-            exp_a = matrix_exponential(a, settings, error)
-            if (error /= 0) then
-                write(stderr, *) "test_matrix_exponential failed: Produced error "// &
-                    "for "//trim(case_names(i))//" angle."
-                test_matrix_exponential = .false.
-            end if
-            if (size(exp_a, 1) /= n .or. size(exp_a, 2) /= n) then
-                write(stderr, *) "test_matrix_exponential failed: Incorrect matrix "// &
-                    "dimensions for "//trim(case_names(i))//" angle."
-                test_matrix_exponential = .false.
-                cycle
-            end if
-            if (.not. is_at_most(norm2(exp_a - expected), tol)) then
-                write(stderr, *) "test_matrix_exponential failed: Incorrect matrix "// &
-                    "values for "//trim(case_names(i))//" angle."
-                test_matrix_exponential = .false.
-            end if
+                ! call routine and determine if dimensions and values of resulting
+                ! matrix match
+                exp_a = matrix_exponential(a, settings, error)
+                if (error /= 0) then
+                    write(stderr, *) "test_matrix_exponential failed: Produced "// &
+                        "error for "//case_name//"."
+                    test_matrix_exponential = .false.
+                end if
+                if (size(exp_a, 1) /= n .or. size(exp_a, 2) /= n) then
+                    write(stderr, *) "test_matrix_exponential failed: Incorrect "// &
+                        "matrix dimensions for "//case_name//"."
+                    test_matrix_exponential = .false.
+                    cycle
+                end if
+                if (.not. is_at_most(norm2(exp_a - expected), tol)) then
+                    write(stderr, *) "test_matrix_exponential failed: Incorrect "// &
+                        "matrix values for "//case_name//"."
+                    test_matrix_exponential = .false.
+                end if
+            end do
         end do
 
         ! call routine for matrices whose norm is not finite, for which no scale factor
@@ -4004,6 +4074,33 @@ contains
         end do
 
     end function test_matrix_exponential
+
+    logical(c_bool) function test_orbital_energy_scale() bind(C)
+        !
+        ! this function tests the function which returns the factor between orbital
+        ! energy differences and eigenvalues of the static part of the Hessian
+        !
+        use otr_common, only: orbital_energy_scale
+        use otr_common_test_reference, only: shell_names
+
+        real(rp), parameter :: expected(2) = [4.0_rp, 2.0_rp]
+        integer(ip) :: i_shell
+
+        ! assume tests pass
+        test_orbital_energy_scale = .true.
+
+        ! call function and determine if the factor is 4 for closed and 2 for open
+        ! shells
+        do i_shell = 1, 2
+            if (.not. is_close(orbital_energy_scale(i_shell), expected(i_shell), &
+                               0.0_rp)) then
+                write(stderr, *) "test_orbital_energy_scale failed: Returned "// &
+                    "factor wrong for the "//trim(shell_names(i_shell))//" case."
+                test_orbital_energy_scale = .false.
+            end if
+        end do
+
+    end function test_orbital_energy_scale
 
     logical(c_bool) function test_positive_definite_divisors() bind(C)
         !

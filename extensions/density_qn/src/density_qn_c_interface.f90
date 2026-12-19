@@ -6,7 +6,7 @@
 
 module otr_density_qn_c_interface
 
-    use opentrustregion_core, only: ip, rp, kw_len, obj_func_type, update_orbs_type
+    use opentrustregion_core, only: ip, rp, kw_len
     use c_interface, only: c_ip, c_rp, c_callbacks_type
     use otr_density_qn, only: &
         standard_density_qn_factory_common => density_qn_factory_common, &
@@ -45,9 +45,9 @@ module otr_density_qn_c_interface
     ! derived type for density QN settings
     type, bind(C) :: density_qn_settings_type_c
         type(c_funptr) :: logger
-        logical(c_bool) :: initialized, history_on_disk, precond_response
+        logical(c_bool) :: initialized, history_on_disk
         integer(c_ip) :: verbose
-        character(kind=c_char) :: qn_method(kw_len + 1)
+        character(kind=c_char) :: qn_method(kw_len + 1), precond_hess(kw_len + 1)
         type(c_ptr) :: context
     end type
 
@@ -81,7 +81,8 @@ contains
         ! the C solver settings, returning the holder as the extension the host
         ! releases before that of the orbital basis object
         !
-        use opentrustregion_core, only: warn_uninitialized_settings, add_error_origin, &
+        use opentrustregion_core, only: obj_func_type, update_orbs_type, &
+                                        warn_uninitialized_settings, add_error_origin, &
                                         verbosity_error
         use c_interface, only: solver_settings_type_c
         use otr_density_qn, only: &
@@ -312,13 +313,13 @@ contains
 
             ! convert logicals
             settings%history_on_disk = logical(settings_c%history_on_disk)
-            settings%precond_response = logical(settings_c%precond_response)
 
             ! convert integers
             settings%verbose = int(settings_c%verbose, kind=ip)
 
             ! convert characters
             settings%qn_method = character_from_c(settings_c%qn_method)
+            settings%precond_hess = character_from_c(settings_c%precond_hess)
         else
             ! C settings that were not initialized hold no values and are converted
             ! as the default settings
@@ -342,13 +343,13 @@ contains
 
         ! convert logicals
         settings_c%history_on_disk = logical(settings%history_on_disk, kind=c_bool)
-        settings_c%precond_response = logical(settings%precond_response, kind=c_bool)
 
         ! convert integers
         settings_c%verbose = int(settings%verbose, kind=c_ip)
 
         ! convert characters
         settings_c%qn_method = character_to_c(settings%qn_method)
+        settings_c%precond_hess = character_to_c(settings%precond_hess)
 
         ! the host context cannot be converted
         settings_c%context = c_null_ptr

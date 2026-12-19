@@ -149,6 +149,14 @@ cmake --build /tmp/build_ilp64
 find /tmp/build_ilp64 -name '*.o' | xargs nm -u | awk '{print $NF}' | grep -E '^_?[dz][a-z0-9]+_$'   # must print nothing
 ```
 
+**Module-level `use` in production code** is limited to the kinds (`rp`, `ip`, `c_rp`,
+`c_ip`), `kw_len`, names from `iso_c_binding`, and what a declaration in the specification
+part needs: the parent of a type, the type, interface or kind of a component, or the
+procedure a type-bound procedure or procedure pointer is bound to. Everything else is
+imported inside the procedure that uses it. The facade `opentrustregion` imports what it
+re-exports. Intrinsic modules come after the other modules in every block of `use`
+statements, also in tests.
+
 ## Testing
 
 ### Tiers
@@ -192,9 +200,9 @@ inputs or expected values.
   (`setup_mo_object`, `setup_minimal_mo_object`, `setup_density_qn_and_mo_objects`, ...),
   never through a factory; `setup_owning_solver_settings` lets settings own a hand-built
   object. Setting `s_inv_sqrt` to the identity makes the AO and OAO bases coincide. Build
-  density QN objects with `density_qn_mo_type(mo)`/`density_qn_oao_type(oao)` only after
-  the orbital object's quantities are allocated, on an object with the `target` attribute
-  that outlives them.
+  density QN objects with `density_qn_mo_type(mo)`/`density_qn_oao_type(oao)` on an
+  orbital object with the `target` attribute that outlives them, for MO only after its
+  MO coefficients and AO overlap matrix are set, which it copies as the history basis.
 
 ### Writing a unit test
 
@@ -464,7 +472,8 @@ the origin parameters).
   function in C and Python).
 - Shared code dispatches on `class(density_qn_type)` and `orbital_basis_type`, never
   branches on the basis. Methods read dimensions from `self` and never also receive a
-  component they write.
+  component they write. Density QN reads the quantities of the orbital object through its
+  `mo`/`oao` pointer to it, never through pointers of its own to them.
 - No object frees memory through a pointer. OAO points `dm_ao` at the caller's density
   matrix; MO points `mo_coeff` and `ao_overlap` at the caller's arrays and `dm_ao` at its
   own `own_dm_ao`, so MO objects are set up where they live and moved with `move_alloc`,
@@ -481,11 +490,10 @@ the origin parameters).
   (`diagonalize_per_irrep`), so that eigenbasis rotations keep the mask. MO tests cover
   symmetry through the shared occupation cases (`case_irreps`), and their `ref_*` helpers
   derive same-irrep pairs from the irreps, never from `param_mask`.
-- `static_hess_eigen` selects the exact eigendecomposition of the static Hessian part or
-  its diagonal approximation, whose eigenbasis is the parameter basis (no decomposition,
-  eigenvalues are the Hessian diagonal). Code using the eigenbasis goes through the
-  orbital basis's `refresh_hess_eigen` and rotation methods, so that it works in both
-  modes.
+- Code using the static Hessian part goes through the orbital basis's
+  `refresh_hess_eigen`, rotation methods and `apply_static_inverse`, so that it works for
+  every `static_hess_eigen` option, including the exponential sum of OAO, which has no
+  eigenvalues and is applied in the parameter basis.
 - The density QN history lives in a fixed orthonormal history basis (OAO: the OAO basis;
   MO: the MOs the object was constructed with) as √2-scaled upper triangles, newest first,
   and is transformed once on entry. What it holds is recorded explicitly: the `step` of a
@@ -515,6 +523,10 @@ the origin parameters).
 - gfortran 16 rejects defining anything through the associate name of an `intent(in)`
   pointer dummy (`select type (context)` then `context%n = ...`); point a local pointer at
   the selected object and define through it.
+- gfortran stores `c_funloc(proc)` passed to a dummy without `value` as a constant in
+  `.rodata`, so the shared libraries need text relocations (`DT_TEXTREL`), which hardened
+  systems refuse to load; the library's `intent(in)` `type(c_ptr)` and `type(c_funptr)`
+  dummies are always `value`.
 - Flang needs an explicit initializer (`= stability_settings_type()`) on derived-type
   components for the default structure constructor, and counts on edit descriptors (`1X`).
 - `pip install` configures CMake in a temporary directory; a kept `-C build-dir=build` is

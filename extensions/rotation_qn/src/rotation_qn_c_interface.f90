@@ -6,7 +6,7 @@
 
 module otr_rotation_qn_c_interface
 
-    use opentrustregion_core, only: ip, rp, kw_len, update_orbs_type, obj_func_type
+    use opentrustregion_core, only: ip, rp, kw_len
     use c_interface, only: c_ip, c_rp
     use otr_rotation_qn, only: transport_type, &
                                standard_rotation_qn_factory => rotation_qn_factory
@@ -77,7 +77,8 @@ contains
         ! solver settings and record of the solver state, and writes the solver
         ! settings the factory wired back into the C solver settings
         !
-        use opentrustregion_core, only: warn_uninitialized_settings, add_error_origin, &
+        use opentrustregion_core, only: update_orbs_type, obj_func_type, &
+                                        warn_uninitialized_settings, add_error_origin, &
                                         verbosity_error
         use c_interface, only: solver_settings_type_c, update_orbs_f_wrapper, &
                                obj_func_f_wrapper

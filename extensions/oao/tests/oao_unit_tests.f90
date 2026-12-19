@@ -32,6 +32,42 @@ contains
 
     end subroutine mock_host_project
 
+    subroutine setup_random_exponential_sum(oao)
+        !
+        ! this subroutine sets up a random, up-to-date exponential sum of two terms in
+        ! place of the inverse of the static part on an OAO object whose dimensions are
+        ! set, with positive constant and weights and random symmetric
+        ! positive-semidefinite matrices as exponentials, so that the sum is positive
+        ! definite
+        !
+        use otr_oao, only: oao_type
+
+        type(oao_type), intent(inout) :: oao
+
+        integer(ip), parameter :: n_terms = 2
+        real(rp) :: factor(oao%n_ao, oao%n_ao)
+        integer(ip) :: i, k
+
+        oao%settings%static_hess_eigen = "exponential_sum"
+        oao%exponents = [2.0_rp, 0.5_rp]
+        allocate(oao%exponential_weights(n_terms), &
+                 oao%exponentials(oao%n_ao, oao%n_ao, oao%n_particle, n_terms))
+        call random_number(oao%exponential_weights)
+        call random_number(oao%exponential_constant)
+        oao%exponential_weights = 0.1_rp + oao%exponential_weights
+        oao%exponential_constant = 0.1_rp + oao%exponential_constant
+        oao%lowest_energy_diff = 0.4_rp
+        do k = 1, n_terms
+            do i = 1, oao%n_particle
+                call random_number(factor)
+                factor = (factor - 0.5_rp) / sqrt(real(oao%n_ao, kind=rp))
+                oao%exponentials(:, :, i, k) = matmul(factor, transpose(factor))
+            end do
+        end do
+        oao%hess_eigen_stale = .false.
+
+    end subroutine setup_random_exponential_sum
+
     function ref_unpack_asymm(matrix_nonred, n_particle_in, n_ao_in) result(matrix)
         !
         ! this function unpacks an antisymmetric matrix, reproducing the corresponding
@@ -277,6 +313,60 @@ contains
 
     end function ref_hess_eigval_pairs_oao
 
+    function ref_level_shifted_weights(oao, level_shift) result(weights)
+        !
+        ! this function independently constructs the weights of the constant and the
+        ! exponentials of the exponential sum of an OAO object for the given level
+        ! shift, reproducing the corresponding OAO routine so that tests of routines
+        ! which combine the terms of the sum do not depend on it
+        !
+        use otr_oao, only: oao_type
+
+        type(oao_type), intent(in) :: oao
+        real(rp), intent(in) :: level_shift
+        real(rp) :: weights(size(oao%exponents) + 1)
+
+        real(rp) :: scale, distance
+
+        ! distance of the level shift below the lowest orbital energy difference, which
+        ! damps the exponentials
+        scale = merge(4.0_rp, 2.0_rp, oao%n_particle == 1)
+        distance = max(oao%lowest_energy_diff - level_shift / scale, 0.0_rp)
+        weights(1) = oao%exponential_constant / scale
+        weights(2:) = oao%exponential_weights / exp(oao%exponents * distance) / scale
+
+    end function ref_level_shifted_weights
+
+    function ref_exponential_sum_x(oao, vector, weights) result(sum_x)
+        !
+        ! this function independently applies the terms of the exponential sum of an
+        ! OAO object, w_0 X + sum_k w_k M_k X M_k, with the given weights to a packed
+        ! antisymmetric vector, reproducing the corresponding OAO routine so that tests
+        ! of routines which apply the sum internally do not depend on it
+        !
+        use otr_oao, only: oao_type
+
+        type(oao_type), intent(in) :: oao
+        real(rp), intent(in) :: vector(:), weights(:)
+        real(rp) :: sum_x(size(vector))
+
+        real(rp) :: x_full(oao%n_ao, oao%n_ao, oao%n_particle), &
+                    sum_full(oao%n_ao, oao%n_ao, oao%n_particle)
+        integer(ip) :: i, k
+
+        x_full = ref_unpack_asymm(vector, oao%n_particle, oao%n_ao)
+        sum_full = weights(1) * x_full
+        do k = 1, size(oao%exponents, kind=ip)
+            do i = 1, oao%n_particle
+                sum_full(:, :, i) = sum_full(:, :, i) + weights(k + 1) * matmul( &
+                    oao%exponentials(:, :, i, k), &
+                    matmul(x_full(:, :, i), oao%exponentials(:, :, i, k)))
+            end do
+        end do
+        sum_x = ref_pack_asymm(sum_full, size(vector, kind=ip))
+
+    end function ref_exponential_sum_x
+
     function generate_random_nonredundant_vector(n_param, n_particle, n_ao, dm_oao) &
         result(vector)
         !
@@ -362,6 +452,21 @@ contains
         if (.not. is_at_most(norm2(rotated - expected), tol)) then
             write(stderr, *) test_name// &
                 " failed: Incorrect vector for the diagonal approximation."
+            passed = .false.
+        end if
+
+        ! call routine for the exponential sum, which is applied in the OAO basis and
+        ! introduces no redundant rotations, and determine if the vector is returned
+        ! unchanged in both directions
+        oao%settings%static_hess_eigen = "exponential_sum"
+        if (to_eigenbasis) then
+            rotated = oao%rotate_to_hess_eigenbasis(vector)
+        else
+            rotated = oao%rotate_from_hess_eigenbasis(vector)
+        end if
+        if (.not. is_at_most(norm2(rotated - vector), 0.0_rp)) then
+            write(stderr, *) test_name// &
+                " failed: Vector changed for the exponential sum."
             passed = .false.
         end if
 
@@ -686,9 +791,9 @@ contains
         ! eigendecomposition of the static Hessian part, for no settings and without a
         ! density matrix evaluating function, which prints a warning at the verbosity
         ! of warnings, each of which has to be an OAO object set up for the density
-        ! matrix of the caller with the settings, an unset eigendecomposition resolved
-        ! to the diagonal approximation, and the density matrix evaluating function and
-        ! to wire the solver settings, which own it, with the record of the state
+        ! matrix of the caller with the settings, an unset static part option resolved
+        ! to the exponential sum, and the density matrix evaluating function and to
+        ! wire the solver settings, which own it, with the record of the state
         do i_case = 1, size(case_names)
             allocate(solver_settings)
             n_particle = merge(2_ip, 1_ip, i_case == 2)
@@ -697,7 +802,7 @@ contains
             if (i_case == 4) settings%verbose = verbosity_warning
             expected_settings = settings
             if (i_case == 3) expected_settings = default_oao_settings
-            if (i_case /= 2) expected_settings%static_hess_eigen = "diagonal"
+            if (i_case /= 2) expected_settings%static_hess_eigen = "exponential_sum"
             evaluate_dm_cs_funptr => null()
             evaluate_dm_os_funptr => null()
             if (i_case == 2) then
@@ -1047,15 +1152,26 @@ contains
         end do
 
         ! call routine for valid dimensions with the default settings and determine if
-        ! the eigendecomposition of the static part of the Hessian defaults to that of
-        ! its diagonal approximation
+        ! the static part of the Hessian defaults to the exponential sum, which only
+        ! the OAO basis has
         settings = oao_settings_type()
         call setup_error_logging(settings, context)
         call oao_sanity_check(settings, [3_ip, 3_ip, 1_ip], [3_ip, 3_ip], 1_ip, 3_ip, &
                               error)
-        if (settings%static_hess_eigen /= "diagonal") then
+        if (settings%static_hess_eigen /= "exponential_sum") then
             write(stderr, *) "test_oao_sanity_check failed: Static Hessian part "// &
-                "eigendecomposition does not default to the diagonal approximation."
+                "option does not default to the exponential sum."
+            test_oao_sanity_check = .false.
+        end if
+
+        ! call routine for valid dimensions with the diagonal approximation, which is
+        ! not the default, and determine if it is accepted
+        settings%static_hess_eigen = "diagonal"
+        call oao_sanity_check(settings, [3_ip, 3_ip, 1_ip], [3_ip, 3_ip], 1_ip, 3_ip, &
+                              error)
+        if (error /= 0 .or. context%log_message /= "") then
+            write(stderr, *) "test_oao_sanity_check failed: Diagonal approximation "// &
+                "rejected."
             test_oao_sanity_check = .false.
         end if
 
@@ -1084,7 +1200,6 @@ contains
         ! this function tests the function which defines the energy evaluation in the
         ! OAO basis
         !
-        use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan
         use test_reference, only: arm_host_context, host_context_reached
         use otr_common_unit_tests, only: &
             level_context, generate_random_density_matrix, mock_requests, &
@@ -1096,6 +1211,7 @@ contains
                                               generate_random_symm_matrix
         use otr_common_test_reference, only: n_ao, n_occ, &
                                              n_particle_ref => n_particle, shell_names
+        use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan
 
         type(test_context_type), target :: context
         real(rp), parameter :: angle = 0.3_rp
@@ -1865,8 +1981,8 @@ contains
             real(rp), intent(in) :: coupling
             real(rp), allocatable :: expected(:)
 
-            real(rp), allocatable :: x_full(:, :, :), delta_dm(:, :, :), &
-                                     delta_dm_ao(:, :, :), response(:, :, :)
+            real(rp), dimension(n_ao, n_ao, n_particle) :: x_full, delta_dm, &
+                                                           delta_dm_ao, response
             integer(ip) :: k
 
             x_full = ref_unpack_asymm(x, n_particle, n_ao)
@@ -2016,11 +2132,11 @@ contains
         ! orbital rotation, updating the density matrix in the AO and in the OAO basis
         !
         use otr_common_unit_tests, only: generate_random_density_matrix
-        use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan
         use otr_oao, only: oao_type, error_oao
         use opentrustregion_unit_tests, only: test_context_type, setup_settings, &
                                               identity_matrix, &
                                               generate_random_symm_matrix
+        use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan
 
         type(test_context_type), target :: context
         integer(ip), parameter :: n_ao = 2, n_particle = 1, n_occ = 1
@@ -2324,6 +2440,40 @@ contains
             test_refresh_hess_eigen_oao = .false.
         end if
 
+        ! determine if the exponential sum is built while the static part is marked
+        ! changed, here for density matrices without occupied orbitals, which have no
+        ! rotations and whose exponentials therefore vanish, and kept once it is marked
+        ! up to date
+        oao%settings%static_hess_eigen = "exponential_sum"
+        allocate(oao%dm_oao(n_ao, n_ao, n_particle), source=0.0_rp)
+        oao%hess_eigen_stale = .true.
+        do j = 1, 2
+            call oao%refresh_hess_eigen(error)
+            if (error /= 0) then
+                write(stderr, *) "test_refresh_hess_eigen_oao failed: Produced "// &
+                    "error for the exponential sum."
+                test_refresh_hess_eigen_oao = .false.
+            end if
+            if (oao%hess_eigen_stale) then
+                write(stderr, *) "test_refresh_hess_eigen_oao failed: Exponential "// &
+                    "sum still marked stale after being built."
+                test_refresh_hess_eigen_oao = .false.
+            end if
+            if (.not. allocated(oao%exponentials)) then
+                write(stderr, *) "test_refresh_hess_eigen_oao failed: Exponential "// &
+                    "sum not built."
+                test_refresh_hess_eigen_oao = .false.
+                return
+            end if
+            if (.not. all(is_close(oao%exponentials, real(j - 1, kind=rp), 0.0_rp))) &
+                then
+                write(stderr, *) "test_refresh_hess_eigen_oao failed: Exponential "// &
+                    "sum not built although stale or rebuilt although up to date."
+                test_refresh_hess_eigen_oao = .false.
+            end if
+            oao%exponentials = 1.0_rp
+        end do
+
     end function test_refresh_hess_eigen_oao
 
     logical(c_bool) function test_rotate_to_hess_eigenbasis_oao() bind(C)
@@ -2357,9 +2507,12 @@ contains
         use otr_common_test_reference, only: n_ao, n_particle_ref => n_particle, &
                                              shell_names
 
+        character(len=15), parameter :: options(2) = &
+            [character(len=15) :: "diagonal", "exponential_sum"]
+
         type(oao_type) :: oao
         real(rp), allocatable :: eigvals(:, :), expected(:), eigval_pairs(:)
-        integer(ip) :: n_particle, n_param
+        integer(ip) :: n_particle, n_param, i_option
 
         ! assume tests pass
         test_get_hess_eigval_pairs_oao = .true.
@@ -2390,17 +2543,21 @@ contains
             deallocate(eigvals)
         end do
 
-        ! call routine for the diagonal approximation of the static part with a random
-        ! Hessian diagonal and determine if it is returned
-        oao%settings%static_hess_eigen = "diagonal"
+        ! call routine for the diagonal approximation of the static part and for the
+        ! exponential sum with a random Hessian diagonal and determine if it is
+        ! returned
         allocate(oao%h_diag(oao%n_param))
         call random_number(oao%h_diag)
-        eigval_pairs = oao%get_hess_eigval_pairs()
-        if (.not. is_at_most(norm2(eigval_pairs - oao%h_diag), 0.0_rp)) then
-            write(stderr, *) "test_get_hess_eigval_pairs_oao failed: Hessian "// &
-                "diagonal not returned for the diagonal approximation."
-            test_get_hess_eigval_pairs_oao = .false.
-        end if
+        do i_option = 1, size(options)
+            oao%settings%static_hess_eigen = options(i_option)
+            eigval_pairs = oao%get_hess_eigval_pairs()
+            if (.not. is_at_most(norm2(eigval_pairs - oao%h_diag), 0.0_rp)) then
+                write(stderr, *) "test_get_hess_eigval_pairs_oao failed: Hessian "// &
+                    "diagonal not returned for the "//trim(options(i_option))// &
+                    " option."
+                test_get_hess_eigval_pairs_oao = .false.
+            end if
+        end do
 
     end function test_get_hess_eigval_pairs_oao
 
@@ -2408,7 +2565,7 @@ contains
         !
         ! this function tests the subroutine which returns curvature-informed extra
         ! trial vectors, for the closed-shell and the open-shell case and for the
-        ! diagonal approximation of the static Hessian part
+        ! diagonal approximation and the exponential sum of the static Hessian part
         !
         use otr_oao, only: oao_type
         use opentrustregion_unit_tests, only: test_context_type, setup_settings, &
@@ -2419,6 +2576,8 @@ contains
 
         type(test_context_type), target :: context
         integer(ip), parameter :: n_ao = 3
+        character(len=15), parameter :: options(2) = &
+            [character(len=15) :: "diagonal", "exponential_sum"]
         type(oao_type), target :: oao
         integer(ip) :: n_particle, n_param, n_extra, i, k, error
         integer(ip), allocatable :: ref_idx(:), n_occ(:)
@@ -2533,17 +2692,17 @@ contains
             deallocate(eigvals, eigvecs, dm_oao, trial_vectors, unit_vector, expected)
         end do
 
-        ! set up the OAO object for the diagonal approximation of the static part
-        ! without an eigendecomposition, a static part or an idempotent density matrix,
-        ! whose diagonal assigns the first and the third OAO to the occupied space, so
-        ! that the most negative Hessian diagonal element, at the redundant pair (1, 3)
-        ! at packed index 2, is excluded and the pairs (1, 2) and (2, 3) at indices 1
-        ! and 3 remain, while the trailing slot stays empty
-        oao%settings%static_hess_eigen = "diagonal"
+        ! set up the OAO object for the diagonal approximation of the static part and
+        ! for the exponential sum, marked up to date, without an eigendecomposition, a
+        ! static part or an idempotent density matrix, whose diagonal assigns the first
+        ! and the third OAO to the occupied space, so that the most negative Hessian
+        ! diagonal element, at the redundant pair (1, 3) at packed index 2, is excluded
+        ! and the pairs (1, 2) and (2, 3) at indices 1 and 3 remain, while the trailing
+        ! slot stays empty
         oao%n_particle = 1
         oao%n_param = n_ao * (n_ao - 1) / 2
         deallocate(oao%hess_eigvecs, oao%hess_eigvals, oao%fock_static, oao%dm_oao)
-        oao%hess_eigen_stale = .true.
+        oao%hess_eigen_stale = .false.
         allocate(oao%dm_oao(n_ao, n_ao, 1))
         call random_number(oao%dm_oao)
         oao%dm_oao(1, 1, 1) = 0.9_rp
@@ -2555,35 +2714,571 @@ contains
         ! call routine and determine if the unit vectors at the expected packed
         ! indices, ordered by increasing Hessian diagonal element, are returned
         ! projected onto the occupied-virtual and virtual-occupied subspace of the
-        ! density matrix, as every vector out of the eigenbasis of the diagonal
-        ! approximation, and the trailing slot vanishes
+        ! density matrix and the trailing slot vanishes
         allocate(trial_vectors(oao%n_param, size(ref_idx) + 1), &
                  unit_vector(oao%n_param))
-        call oao%get_extra_trial_vectors(trial_vectors, error, level_context(oao, 1_ip))
-        if (error /= 0) then
-            write(stderr, *) "test_get_extra_trial_vectors_oao failed: Produced "// &
-                "error for the diagonal approximation."
-            test_get_extra_trial_vectors_oao = .false.
-        end if
-        do i = 1, size(ref_idx, kind=ip)
-            unit_vector = 0.0_rp
-            unit_vector(ref_idx(i)) = 1.0_rp
-            unit_vector = ref_pack_add_transpose(ref_project_ov(ref_unpack_asymm( &
-                unit_vector, 1_ip, n_ao), oao%dm_oao), 1.0_rp, -1.0_rp, oao%n_param)
-            if (.not. is_at_most(norm2(trial_vectors(:, i) - unit_vector), tol)) then
+        do k = 1, size(options, kind=ip)
+            oao%settings%static_hess_eigen = options(k)
+            case_name = trim(options(k))
+            call oao%get_extra_trial_vectors(trial_vectors, error, &
+                                             level_context(oao, 1_ip))
+            if (error /= 0) then
                 write(stderr, *) "test_get_extra_trial_vectors_oao failed: "// &
-                    "Incorrect extra trial vector for the diagonal approximation."
+                    "Produced error for the "//case_name//" option."
+                test_get_extra_trial_vectors_oao = .false.
+            end if
+            do i = 1, size(ref_idx, kind=ip)
+                unit_vector = 0.0_rp
+                unit_vector(ref_idx(i)) = 1.0_rp
+                unit_vector = ref_pack_add_transpose(ref_project_ov(ref_unpack_asymm( &
+                    unit_vector, 1_ip, n_ao), oao%dm_oao), 1.0_rp, -1.0_rp, oao%n_param)
+                if (.not. is_at_most(norm2(trial_vectors(:, i) - unit_vector), tol)) &
+                    then
+                    write(stderr, *) "test_get_extra_trial_vectors_oao failed: "// &
+                        "Incorrect extra trial vector for the "//case_name//" option."
+                    test_get_extra_trial_vectors_oao = .false.
+                end if
+            end do
+            if (.not. is_at_most(norm2(trial_vectors(:, size(ref_idx) + 1)), tol)) then
+                write(stderr, *) "test_get_extra_trial_vectors_oao failed: Slot "// &
+                    "without a negative Hessian diagonal element does not vanish "// &
+                    "for the "//case_name//" option."
                 test_get_extra_trial_vectors_oao = .false.
             end if
         end do
-        if (.not. is_at_most(norm2(trial_vectors(:, size(ref_idx) + 1)), tol)) then
-            write(stderr, *) "test_get_extra_trial_vectors_oao failed: Slot "// &
-                "without a negative Hessian diagonal element does not vanish for "// &
-                "the diagonal approximation."
-            test_get_extra_trial_vectors_oao = .false.
-        end if
 
     end function test_get_extra_trial_vectors_oao
+
+    logical(c_bool) function test_apply_static_inverse_oao() bind(C)
+        !
+        ! this function tests the function which applies the inverse of the static part
+        ! of the Hessian, as the exponential sum or by the eigenvalue pairs, with a
+        ! level shift and in its positive-definite form without one, for the closed-
+        ! and the open-shell case
+        !
+        use otr_oao, only: oao_type
+        use otr_common_test_reference, only: n_ao, n_particle_ref => n_particle, &
+                                             shell_names
+
+        real(rp), parameter :: level_shift = -0.7_rp
+        type(oao_type), allocatable :: oao
+        integer(ip) :: n_particle
+        real(rp), allocatable :: vector(:), eigval_pairs(:), scaled(:), expected(:)
+        character(len=:), allocatable :: case_name
+
+        ! assume tests pass
+        test_apply_static_inverse_oao = .true.
+
+        ! loop over the closed-shell and the open-shell case
+        do n_particle = 1, n_particle_ref
+            case_name = trim(shell_names(n_particle))
+
+            ! set up the OAO object with a random exponential sum and a random vector
+            allocate(oao)
+            oao%n_ao = n_ao
+            oao%n_particle = n_particle
+            oao%n_param = n_particle * n_ao * (n_ao - 1) / 2
+            call setup_random_exponential_sum(oao)
+            allocate(vector(oao%n_param))
+            call random_number(vector)
+
+            ! call routine for the exponential sum and determine if it is applied with
+            ! the weights of the level shift
+            scaled = oao%apply_static_inverse(vector, level_shift)
+            expected = ref_exponential_sum_x( &
+                oao, vector, ref_level_shifted_weights(oao, level_shift))
+            if (.not. is_at_most(norm2(scaled - expected), tol)) then
+                write(stderr, *) "test_apply_static_inverse_oao failed: Incorrect "// &
+                    "level-shifted exponential sum for the "//case_name//" case."
+                test_apply_static_inverse_oao = .false.
+            end if
+
+            ! call routine without a level shift and determine if the weights of the
+            ! positive-definite form are used, those of a vanishing level shift
+            scaled = oao%apply_static_inverse(vector)
+            expected = ref_exponential_sum_x(oao, vector, &
+                                             ref_level_shifted_weights(oao, 0.0_rp))
+            if (.not. is_at_most(norm2(scaled - expected), tol)) then
+                write(stderr, *) "test_apply_static_inverse_oao failed: Incorrect "// &
+                    "positive-definite exponential sum for the "//case_name//" case."
+                test_apply_static_inverse_oao = .false.
+            end if
+
+            ! call routine for the eigendecomposition with random positive eigenvalues
+            ! and determine if the vector is divided by the eigenvalue pairs, shifted
+            ! by the level shift if there is one
+            oao%settings%static_hess_eigen = "exact"
+            allocate(oao%hess_eigvals(n_ao, n_particle))
+            call random_number(oao%hess_eigvals)
+            oao%hess_eigvals = 1.0_rp + oao%hess_eigvals
+            eigval_pairs = ref_hess_eigval_pairs_oao(oao%hess_eigvals, n_particle, &
+                                                     n_ao, oao%n_param)
+            scaled = oao%apply_static_inverse(vector, level_shift)
+            if (.not. is_at_most( &
+                norm2(scaled - vector / (eigval_pairs - level_shift)), tol)) then
+                write(stderr, *) "test_apply_static_inverse_oao failed: Vector not "// &
+                    "divided by level-shifted eigenvalue pairs for the "//case_name// &
+                    " case."
+                test_apply_static_inverse_oao = .false.
+            end if
+            scaled = oao%apply_static_inverse(vector)
+            if (.not. is_at_most(norm2(scaled - vector / eigval_pairs), tol)) then
+                write(stderr, *) "test_apply_static_inverse_oao failed: Vector not "// &
+                    "divided by eigenvalue pairs for the "//case_name//" case."
+                test_apply_static_inverse_oao = .false.
+            end if
+            deallocate(oao, vector)
+        end do
+
+    end function test_apply_static_inverse_oao
+
+    logical(c_bool) function test_build_exponential_sum() bind(C)
+        !
+        ! this function tests the subroutine which builds the exponential sum, for two
+        ! particle channels with and without a gap between the occupied and the virtual
+        ! orbital energies and for a channel without occupied orbitals
+        !
+        use otr_oao, only: oao_type
+        use opentrustregion_unit_tests, only: test_context_type, setup_settings
+        use otr_common_unit_tests, only: diagonal_matrix, &
+                                         generate_random_orthogonal_matrix
+        use otr_common_test_reference, only: n_particle
+
+        integer(ip), parameter :: n_ao = 12
+        type(test_context_type), target :: context
+
+        ! assume tests pass
+        test_build_exponential_sum = .true.
+
+        ! run every case
+        if (.not. check_case([4_ip, 7_ip], .true., "aufbau")) &
+            test_build_exponential_sum = .false.
+        if (.not. check_case([4_ip, 7_ip], .false., "non-aufbau")) &
+            test_build_exponential_sum = .false.
+        if (.not. check_case([0_ip, 7_ip], .true., "empty channel")) &
+            test_build_exponential_sum = .false.
+
+    contains
+
+        logical function check_case(n_occ, aufbau, case_name) result(passed)
+            !
+            ! this function checks the exponential sum of density and Fock matrices
+            ! with random orbitals and known orbital energies
+            !
+            integer(ip), intent(in) :: n_occ(n_particle)
+            logical, intent(in) :: aufbau
+            character(len=*), intent(in) :: case_name
+
+            ! largest error of the lowest orbital energy of either space and largest
+            ! relative error of the sum
+            real(rp), parameter :: energy_tol = 0.02_rp, sum_tol = 0.12_rp
+
+            type(oao_type) :: oao
+            real(rp) :: orbitals(n_ao, n_ao, n_particle), energies(n_ao, n_particle), &
+                        transformed(n_ao, n_ao), factors(n_ao), lowest, energy_diff, &
+                        distance, approx
+            integer(ip) :: i, a, j, k, n_terms, error
+
+            ! assume check passes
+            passed = .true.
+
+            ! orbital energies of every channel: valence orbitals below and virtual
+            ! orbitals above zero, the lowest of which lies at 0.2, and with a gap a
+            ! core orbital, or, without a gap, no core orbital and in the last channel
+            ! the highest occupied orbital at 3.0, so that the lowest orbital energy
+            ! difference of -2.8 extends the range of the sum beyond the largest one
+            call random_number(energies)
+            do j = 1, n_particle
+                energies(:n_occ(j), j) = -0.4_rp - energies(:n_occ(j), j)
+                energies(n_occ(j) + 1:, j) = 0.3_rp + &
+                                             3.0_rp * energies(n_occ(j) + 1:, j)
+                if (aufbau .and. n_occ(j) > 0) energies(1, j) = -20.0_rp
+                energies(n_occ(j) + 1, j) = 0.2_rp
+            end do
+            if (.not. aufbau) energies(n_occ(n_particle), n_particle) = 3.0_rp
+
+            ! set up the OAO object with the density matrices and the virtual-virtual
+            ! minus occupied-occupied part of the Fock matrices of random orbitals
+            call setup_settings(oao%settings, context)
+            oao%n_ao = n_ao
+            oao%n_particle = n_particle
+            allocate(oao%dm_oao(n_ao, n_ao, n_particle), &
+                     oao%fock_static(n_ao, n_ao, n_particle))
+            lowest = huge(1.0_rp)
+            do j = 1, n_particle
+                orbitals(:, :, j) = generate_random_orthogonal_matrix(n_ao)
+                oao%dm_oao(:, :, j) = matmul(orbitals(:, :n_occ(j), j), &
+                                             transpose(orbitals(:, :n_occ(j), j)))
+                factors = energies(:, j)
+                factors(:n_occ(j)) = -factors(:n_occ(j))
+                oao%fock_static(:, :, j) = matmul(orbitals(:, :, j), matmul( &
+                    diagonal_matrix(factors), transpose(orbitals(:, :, j))))
+                if (n_occ(j) > 0) lowest = min( &
+                    lowest, minval(factors(:n_occ(j))) + minval(factors(n_occ(j) + 1:)))
+            end do
+
+            ! call routine and determine if the lowest orbital energy difference over
+            ! both channels is found
+            call oao%build_exponential_sum(error)
+            if (error /= 0) then
+                write(stderr, *) "test_build_exponential_sum failed: Produced "// &
+                    "error for the "//case_name//" case."
+                passed = .false.
+                return
+            end if
+            if (.not. is_close(oao%lowest_energy_diff, lowest, 2.0_rp * energy_tol)) &
+                then
+                write(stderr, *) "test_build_exponential_sum failed: Incorrect "// &
+                    "lowest orbital energy difference for the "//case_name//" case."
+                passed = .false.
+            end if
+
+            ! loop over all exponentials
+            n_terms = size(oao%exponents, kind=ip)
+            do j = 1, n_particle
+                do k = 1, n_terms
+                    ! determine if the exponentials of a channel without rotations
+                    ! vanish
+                    if (n_occ(j) == 0) then
+                        if (.not. all(is_close(oao%exponentials(:, :, j, k), 0.0_rp, &
+                                               0.0_rp))) then
+                            write(stderr, *) "test_build_exponential_sum failed: "// &
+                                "Exponential does not vanish for the "//case_name// &
+                                " case."
+                            passed = .false.
+                        end if
+                        cycle
+                    end if
+
+                    ! determine if the exponential is diagonal in the orbital basis
+                    ! with elements between zero and one, up to the error of the lowest
+                    ! orbital energies
+                    transformed = matmul(transpose(orbitals(:, :, j)), matmul( &
+                        oao%exponentials(:, :, j, k), orbitals(:, :, j)))
+                    factors = [(transformed(i, i), i=1, n_ao)]
+                    if (.not. is_at_most( &
+                        norm2(transformed - diagonal_matrix(factors)), tol)) then
+                        write(stderr, *) "test_build_exponential_sum failed: "// &
+                            "Exponential not diagonal in the orbital basis for the "// &
+                            case_name//" case."
+                        passed = .false.
+                    end if
+                    if (.not. (all(is_at_most(-factors, tol)) .and. &
+                               all(is_at_most(factors, exp(oao%exponents(k) * &
+                                                           energy_tol))))) then
+                        write(stderr, *) "test_build_exponential_sum failed: "// &
+                            "Eigenvalue of exponential not between zero and one "// &
+                            "for the "//case_name//" case."
+                        passed = .false.
+                    end if
+
+                    ! determine if every product of an occupied and a virtual
+                    ! eigenvalue is the exponential of their orbital energy difference
+                    do a = n_occ(j) + 1, n_ao
+                        do i = 1, n_occ(j)
+                            if (.not. is_close(factors(i) * factors(a), exp( &
+                                oao%exponents(k) * (oao%lowest_energy_diff - energies( &
+                                    a, j) + energies(i, j))))) then
+                                write(stderr, *) "test_build_exponential_sum "// &
+                                    "failed: Incorrect exponential of an orbital "// &
+                                    "energy difference for the "//case_name//" case."
+                                passed = .false.
+                            end if
+                        end do
+                    end do
+                end do
+
+                ! determine if the sum approximates the inverse for the range of all
+                ! orbital energy differences, taken from the lowest one if that is
+                ! negative
+                do a = n_occ(j) + 1, n_ao
+                    do i = 1, n_occ(j)
+                        energy_diff = energies(a, j) - energies(i, j)
+                        distance = energy_diff - min(oao%lowest_energy_diff, 0.0_rp)
+                        if (distance < 0.1_rp) cycle
+                        approx = oao%exponential_constant + sum( &
+                            oao%exponential_weights * exp(-oao%exponents * distance))
+                        if (.not. is_close(approx * distance, 1.0_rp, sum_tol)) then
+                            write(stderr, *) "test_build_exponential_sum failed: "// &
+                                "Sum does not approximate the inverse of an "// &
+                                "orbital energy difference for the "//case_name// &
+                                " case."
+                            passed = .false.
+                        end if
+                    end do
+                end do
+            end do
+
+        end function check_case
+
+    end function test_build_exponential_sum
+
+    logical(c_bool) function test_level_shifted_weights() bind(C)
+        !
+        ! this function tests the function which returns the weights of the exponential
+        ! sum for a level shift below and above the lowest orbital energy difference
+        ! and without one, for a positive and a negative lowest difference and the
+        ! closed- and the open-shell case
+        !
+        use otr_oao, only: oao_type
+        use otr_common_test_reference, only: n_ao, n_particle_ref => n_particle, &
+                                             shell_names
+
+        real(rp), parameter :: lowest_energy_diffs(2) = [0.4_rp, -0.3_rp], &
+                               level_shifts(2) = [-2.5_rp, 3.0_rp]
+        type(oao_type), allocatable :: oao
+        integer(ip) :: n_particle, i, j
+        real(rp), allocatable :: weights(:)
+
+        ! assume tests pass
+        test_level_shifted_weights = .true.
+
+        ! loop over the closed-shell and the open-shell case and the lowest orbital
+        ! energy differences
+        do n_particle = 1, n_particle_ref
+            allocate(oao)
+            oao%n_ao = n_ao
+            oao%n_particle = n_particle
+            call setup_random_exponential_sum(oao)
+            do i = 1, size(lowest_energy_diffs, kind=ip)
+                oao%lowest_energy_diff = lowest_energy_diffs(i)
+
+                ! call routine for level shifts below the lowest difference and above
+                ! it, where it is bounded, and determine if the weights match
+                do j = 1, size(level_shifts, kind=ip)
+                    weights = oao%level_shifted_weights(level_shifts(j))
+                    if (.not. all(is_close( &
+                        weights, ref_level_shifted_weights(oao, level_shifts(j))))) then
+                        write(stderr, *) "test_level_shifted_weights failed: "// &
+                            "Incorrect weights for a level shift for the "// &
+                            trim(shell_names(n_particle))//" case."
+                        test_level_shifted_weights = .false.
+                    end if
+                end do
+
+                ! call routine without a level shift and determine if the weights are
+                ! those of a vanishing one
+                weights = oao%level_shifted_weights()
+                if (.not. all(is_close(weights, &
+                                       ref_level_shifted_weights(oao, 0.0_rp)))) then
+                    write(stderr, *) "test_level_shifted_weights failed: Incorrect "// &
+                        "weights without a level shift for the "// &
+                        trim(shell_names(n_particle))//" case."
+                    test_level_shifted_weights = .false.
+                end if
+            end do
+            deallocate(oao)
+        end do
+
+    end function test_level_shifted_weights
+
+    logical(c_bool) function test_exponential_sum_x() bind(C)
+        !
+        ! this function tests the function which applies the exponential sum with given
+        ! weights to a vector, for the closed- and the open-shell case
+        !
+        use otr_oao, only: oao_type
+        use otr_common_test_reference, only: n_ao, n_particle_ref => n_particle, &
+                                             shell_names
+        use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan
+
+        type(oao_type), allocatable :: oao
+        integer(ip) :: n_particle
+        real(rp) :: weights(3)
+        real(rp), allocatable :: vector(:), expected(:)
+        character(len=:), allocatable :: case_name
+
+        ! assume tests pass
+        test_exponential_sum_x = .true.
+
+        ! loop over the closed-shell and the open-shell case
+        do n_particle = 1, n_particle_ref
+            case_name = trim(shell_names(n_particle))
+
+            ! set up the OAO object with a random exponential sum, random weights and a
+            ! random vector
+            allocate(oao)
+            oao%n_ao = n_ao
+            oao%n_particle = n_particle
+            oao%n_param = n_particle * n_ao * (n_ao - 1) / 2
+            call setup_random_exponential_sum(oao)
+            allocate(vector(oao%n_param))
+            call random_number(vector)
+            call random_number(weights)
+
+            ! call routine and determine if the sum matches
+            expected = ref_exponential_sum_x(oao, vector, weights)
+            if (.not. is_at_most( &
+                norm2(oao%exponential_sum_x(vector, weights) - expected), tol)) then
+                write(stderr, *) "test_exponential_sum_x failed: Incorrect sum for "// &
+                    "the "//case_name//" case."
+                test_exponential_sum_x = .false.
+            end if
+
+            ! determine if an exponential whose weight vanishes is left out
+            weights(2) = 0.0_rp
+            expected = ref_exponential_sum_x(oao, vector, weights)
+            oao%exponentials(:, :, :, 1) = ieee_value(1.0_rp, ieee_quiet_nan)
+            if (.not. is_at_most( &
+                norm2(oao%exponential_sum_x(vector, weights) - expected), tol)) then
+                write(stderr, *) "test_exponential_sum_x failed: Exponential with "// &
+                    "vanishing weight not left out for the "//case_name//" case."
+                test_exponential_sum_x = .false.
+            end if
+
+            ! determine if only the constant is applied if all other weights vanish
+            weights(3) = 0.0_rp
+            if (.not. is_at_most(norm2(oao%exponential_sum_x(vector, weights) - &
+                                       weights(1) * vector), tol)) then
+                write(stderr, *) "test_exponential_sum_x failed: Vector not scaled "// &
+                    "by the constant for the "//case_name//" case."
+                test_exponential_sum_x = .false.
+            end if
+            deallocate(oao, vector)
+        end do
+
+    end function test_exponential_sum_x
+
+    logical(c_bool) function test_get_exponential_sum() bind(C)
+        !
+        ! this function tests the subroutine which returns the exponents, weights and
+        ! constant of the exponential sum for a range of orbital energy differences
+        !
+        use otr_oao, only: get_exponential_sum
+
+        ! largest orbital energy differences from below the smallest one resolved to
+        ! that of a heavy element, with the largest number of exponentials expected for
+        ! each
+        real(rp), parameter :: &
+            largest(6) = [0.05_rp, 1.0_rp, 23.3_rp, 329.0_rp, 3e3_rp, 3e4_rp], &
+            smallest = 0.1_rp, max_error = 0.12_rp
+        integer(ip), parameter :: max_terms(6) = [1_ip, 2_ip, 3_ip, 4_ip, 6_ip, 7_ip], &
+                                  n_points = 1000
+
+        integer(ip) :: i, j
+        real(rp) :: constant, x, approx, error
+        real(rp), allocatable :: exponents(:), weights(:)
+
+        ! assume tests pass
+        test_get_exponential_sum = .true.
+
+        ! loop over the ranges
+        do i = 1, size(largest, kind=ip)
+            call get_exponential_sum(largest(i), exponents, weights, constant)
+
+            ! determine if every exponent is an eighth of the one before, so that its
+            ! exponential is obtained by three squarings, and if there are no more
+            ! exponentials than expected
+            if (.not. all(is_close(exponents(:size(exponents) - 1) / exponents(2:), &
+                                   8.0_rp))) then
+                write(stderr, *) "test_get_exponential_sum failed: Incorrect ratio "// &
+                    "of exponents."
+                test_get_exponential_sum = .false.
+            end if
+            if (size(exponents) > max_terms(i) .or. size(weights) /= size(exponents)) &
+                then
+                write(stderr, *) "test_get_exponential_sum failed: Incorrect "// &
+                    "number of exponents or weights."
+                test_get_exponential_sum = .false.
+            end if
+
+            ! determine if constant and weights are positive
+            if (.not. is_at_most(-min(constant, minval(weights)), 0.0_rp)) then
+                write(stderr, *) "test_get_exponential_sum failed: Negative weight."
+                test_get_exponential_sum = .false.
+            end if
+
+            ! determine if the largest relative error over the range is as small as
+            ! expected
+            if (largest(i) <= smallest) cycle
+            error = 0.0_rp
+            do j = 0, n_points
+                x = smallest * (largest(i) / smallest)**(real(j, kind=rp) / n_points)
+                approx = constant + sum(weights * exp(-exponents * x))
+                error = max(error, abs(approx * x - 1.0_rp))
+            end do
+            if (.not. is_at_most(error, max_error)) then
+                write(stderr, *) "test_get_exponential_sum failed: Error of sum "// &
+                    "too large."
+                test_get_exponential_sum = .false.
+            end if
+        end do
+
+    end function test_get_exponential_sum
+
+    logical(c_bool) function test_get_extremal_eigvals() bind(C)
+        !
+        ! this function tests the subroutine which returns the lowest and the highest
+        ! eigenvalue of a matrix within the occupied or the virtual space, for a space
+        ! larger than the number of iterations and for one of a single orbital
+        !
+        use otr_oao, only: get_extremal_eigvals, oao_settings_type
+        use opentrustregion_unit_tests, only: test_context_type, setup_settings
+        use otr_common_unit_tests, only: diagonal_matrix, &
+                                         generate_random_orthogonal_matrix
+
+        integer(ip), parameter :: n = 250, n_occs(2) = [110_ip, 1_ip]
+        real(rp), parameter :: energy_tol = 0.02_rp
+        type(test_context_type), target :: context
+        type(oao_settings_type) :: settings
+        real(rp) :: energies(n), orbitals(n, n), matrix(n, n), dm(n, n), eigvals(2)
+        integer(ip) :: i, n_occ, error
+
+        ! assume tests pass
+        test_get_extremal_eigvals = .true.
+
+        ! setup settings object
+        call setup_settings(settings, context)
+
+        ! loop over the numbers of occupied orbitals
+        do i = 1, size(n_occs, kind=ip)
+            n_occ = n_occs(i)
+
+            ! matrix with random eigenvectors and known eigenvalues, between 0.5 and
+            ! 1.5 with a separate one of 300 in the occupied and between -0.1 and 3.9
+            ! with a separate one of 20 in the virtual space
+            orbitals = generate_random_orthogonal_matrix(n)
+            call random_number(energies)
+            energies(:n_occ) = 0.5_rp + energies(:n_occ)
+            energies(1) = 300.0_rp
+            energies(n_occ + 1:) = -0.1_rp + 4.0_rp * energies(n_occ + 1:)
+            energies(n) = 20.0_rp
+            matrix = matmul(orbitals, &
+                            matmul(diagonal_matrix(energies), transpose(orbitals)))
+            dm = matmul(orbitals(:, :n_occ), transpose(orbitals(:, :n_occ)))
+
+            ! call routine for either space and determine if the eigenvalues match
+            call get_extremal_eigvals(matrix, dm, n_occ, .true., eigvals, settings, &
+                                      error)
+            if (error /= 0) then
+                write(stderr, *) "test_get_extremal_eigvals failed: Produced error "// &
+                    "for the occupied space."
+                test_get_extremal_eigvals = .false.
+            end if
+            if (.not. all(is_close( &
+                eigvals, [minval(energies(:n_occ)), maxval(energies(:n_occ))], &
+                energy_tol))) then
+                write(stderr, *) "test_get_extremal_eigvals failed: Incorrect "// &
+                    "eigenvalues in the occupied space."
+                test_get_extremal_eigvals = .false.
+            end if
+            call get_extremal_eigvals(matrix, dm, n - n_occ, .false., eigvals, &
+                                      settings, error)
+            if (error /= 0) then
+                write(stderr, *) "test_get_extremal_eigvals failed: Produced error "// &
+                    "for the virtual space."
+                test_get_extremal_eigvals = .false.
+            end if
+            if (.not. all(is_close( &
+                eigvals, [minval(energies(n_occ + 1:)), maxval(energies(n_occ + 1:))], &
+                energy_tol))) then
+                write(stderr, *) "test_get_extremal_eigvals failed: Incorrect "// &
+                    "eigenvalues in the virtual space."
+                test_get_extremal_eigvals = .false.
+            end if
+        end do
+
+    end function test_get_extremal_eigvals
 
     logical(c_bool) function test_rotate_dm_ao() bind(C)
         !
@@ -3087,5 +3782,57 @@ contains
         end if
 
     end function test_pack_add_transpose
+
+    logical(c_bool) function test_congruence_upper() bind(C)
+        !
+        ! this function tests the subroutine which forms the upper triangle of alpha
+        ! op(T) X op(T)^T + beta C for an antisymmetric matrix X
+        !
+        use otr_oao, only: congruence_upper
+
+        ! a size which the blocks of columns the routine works in do not divide, so
+        ! that a partial last block is formed too
+        integer(ip), parameter :: n = 30
+        real(rp), parameter :: alpha = 0.3_rp, beta = -1.7_rp
+        character(len=1), parameter :: trans_cases(2) = ["N", "T"]
+
+        real(rp) :: transformation(n, n), matrix(n, n), congruence(n, n), &
+                    op_transformation(n, n), expected(n, n)
+        logical :: upper(n, n)
+        integer(ip) :: i, j, i_case
+
+        ! assume tests pass
+        test_congruence_upper = .true.
+
+        ! upper triangle, including the diagonal
+        upper = reshape([((i <= j, i=1, n), j=1, n)], [n, n])
+
+        ! random transformation and antisymmetric matrix
+        call random_number(transformation)
+        call random_number(matrix)
+        matrix = matrix - transpose(matrix)
+
+        do i_case = 1, size(trans_cases)
+            ! expected result for the transformation or its transpose and a random
+            ! matrix to add to
+            op_transformation = merge(transformation, transpose(transformation), &
+                                      trans_cases(i_case) == "N")
+            call random_number(congruence)
+            expected = alpha * matmul(op_transformation, matmul( &
+                matrix, transpose(op_transformation))) + beta * congruence
+
+            ! call routine and determine if the upper triangle matches
+            call congruence_upper(trans_cases(i_case), transformation, matrix, alpha, &
+                                  beta, congruence)
+            if (.not. all(is_close(pack(congruence, upper), pack(expected, upper)))) &
+                then
+                write(stderr, *) "test_congruence_upper failed: Incorrect upper "// &
+                    "triangle for op(T) = "// &
+                    merge("T  ", "T^T", trans_cases(i_case) == "N")//"."
+                test_congruence_upper = .false.
+            end if
+        end do
+
+    end function test_congruence_upper
 
 end module otr_oao_unit_tests

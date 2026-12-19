@@ -66,13 +66,12 @@ bool test_density_qn_settings_layout(void) {
   /* check that every logical is read back under its own name, only one is set at a
    * time so that swapped logicals can be told apart */
   bool ok = true;
-  static const char *logicals[] = {"initialized", "history_on_disk",
-                                   "precond_response"};
+  static const char *logicals[] = {"initialized", "history_on_disk"};
   const int n_logicals = sizeof logicals / sizeof *logicals;
   for (int i = 0; i < n_logicals; i++) {
     density_qn_settings_type s = {0};
     get_reference_density_qn_values(&s, logicals[i]);
-    const c_bool *read[] = {&s.initialized, &s.history_on_disk, &s.precond_response};
+    const c_bool *read[] = {&s.initialized, &s.history_on_disk};
     _Static_assert(sizeof read / sizeof *read == sizeof logicals / sizeof *logicals,
                    "test_density_qn_settings_layout: every logical needs a name and a "
                    "field");
@@ -97,6 +96,7 @@ bool test_density_qn_settings_layout(void) {
     ok &= check_settings_field(lookup, (uintptr_t)s.logger, "logger", test_name);
     ok &= check_settings_field(lookup, s.verbose, "verbose", test_name);
     ok &= check_settings_keyword(lookup, s.qn_method, "qn_method", test_name);
+    ok &= check_settings_keyword(lookup, s.precond_hess, "precond_hess", test_name);
     ok &= check_settings_field(lookup, (uintptr_t)s.context, "context", test_name);
   }
 

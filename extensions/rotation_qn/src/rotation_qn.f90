@@ -6,10 +6,9 @@
 
 module otr_rotation_qn
 
-    use opentrustregion_core, only: rp, ip, kw_len, settings_type, update_orbs_type, &
-                                    hess_x_type, precond_type, add_error_origin
-    use otr_common, only: extension_type, extension_level_type, provided_roles_type, &
-                          obj_func_grad_type, sr1_terms, bfgs_terms
+    use opentrustregion_core, only: rp, ip, kw_len, settings_type, hess_x_type, &
+                                    precond_type
+    use otr_common, only: extension_type, obj_func_grad_type, sr1_terms, bfgs_terms
 
     implicit none
 
@@ -122,7 +121,8 @@ contains
         ! of the object changes after a rejected step whose gradient the objective
         ! function of the settings returns, which the solver therefore refreshes
         !
-        use opentrustregion_core, only: obj_func_type, solver_state_type
+        use opentrustregion_core, only: update_orbs_type, obj_func_type, &
+                                        solver_state_type, add_error_origin
         use otr_common, only: extension_solver_settings_type, update_orbs_callback, &
                               obj_func_callback
 
@@ -243,7 +243,7 @@ contains
         ! error with the origin of the preconditioner, and returns an error of its own
         ! with the origin of the object if it returns values that are not finite
         !
-        use opentrustregion_core, only: verbosity_error
+        use opentrustregion_core, only: verbosity_error, add_error_origin
         use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
 
         procedure(precond_type), intent(in), pointer :: init_precond
@@ -280,7 +280,7 @@ contains
         ! it exactly in a flat space and in the frame that moves with the geodesic on
         ! the Grassmann manifold
         !
-        use opentrustregion_core, only: verbosity_error
+        use opentrustregion_core, only: verbosity_error, add_error_origin
         use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
 
         procedure(transport_type), intent(in), pointer :: transport
@@ -481,6 +481,8 @@ contains
         !
         ! this subroutine initializes an updating object with the given settings
         !
+        use otr_common, only: provided_roles_type
+
         class(updating_type), intent(inout) :: self
         integer(ip), intent(in) :: n_param
         type(rotation_qn_settings_type), intent(in) :: settings
@@ -557,8 +559,8 @@ contains
         ! the origin of the object if the projection returns values that are not finite
         !
         use opentrustregion_core, only: level_shifted_divisors, verbosity_error, &
-                                        error_project
-        use otr_common, only: extension_level
+                                        error_project, add_error_origin
+        use otr_common, only: extension_level_type, extension_level
         use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
 
         class(updating_type), intent(in) :: self

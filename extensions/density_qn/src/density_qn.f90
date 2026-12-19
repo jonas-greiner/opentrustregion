@@ -6,15 +6,11 @@
 
 module otr_density_qn
 
-    use, intrinsic :: iso_fortran_env, only: int64, file_storage_size
-    use opentrustregion_core, only: rp, ip, kw_len, obj_func_type, update_orbs_type, &
-                                    hess_x_type, solver_settings_type, &
-                                    solver_state_type, add_error_origin
-    use otr_common, only: orbital_settings_type, orbital_basis_type, extension_type, &
-                          extension_solver_settings_type, channel_rows, &
-                          max_orbital_rotation
+    use opentrustregion_core, only: rp, ip, kw_len
+    use otr_common, only: orbital_settings_type, orbital_basis_type, extension_type
     use otr_oao, only: oao_type
-    use otr_mo, only: mo_channel_type, mo_type
+    use otr_mo, only: mo_type
+    use, intrinsic :: iso_fortran_env, only: int64
 
     implicit none
 
@@ -23,9 +19,12 @@ module otr_density_qn
                            ms_sr1_skip_thresh = 0.05_rp, &
                            eig_val_noise_factor = 10.0_rp, history_span_thresh = 1e-6_rp
 
+    ! settings of density QN; the part of the approximate Hessian the preconditioners
+    ! are built from (precond_hess) defaults to the sentinel "none", which the factory
+    ! resolves to the default of the orbital basis
     type, extends(orbital_settings_type) :: density_qn_settings_type
-        logical :: history_on_disk = .false., precond_response = .true.
-        character(len=kw_len) :: qn_method = "ms_sr1"
+        logical :: history_on_disk = .false.
+        character(len=kw_len) :: qn_method = "ms_sr1", precond_hess = "none"
     end type
 
     ! the parent component is given explicitly, since Flang 21 crashes on the default
@@ -48,6 +47,8 @@ module otr_density_qn
     ! define setting options
     character(len=kw_len), parameter :: qn_methods(5) = &
         [character(len=kw_len) :: "arh", "sym_arh", "ms_psb", "ms_sp", "ms_sr1"]
+    character(len=kw_len), parameter :: precond_hess_options(3) = &
+        [character(len=kw_len) :: "none", "full", "static"]
 
     ! micro iteration limit of the subsystem solver, which the linear transformations
     ! of the approximate Hessian make cheap compared to the function evaluations
@@ -135,9 +136,9 @@ module otr_density_qn
     ! density QN object, holding the approximate Hessian model built from the history
     ! of the orbitals it points to; the operations on the orbital basis which only
     ! density QN needs are type-bound procedures of the types extending it for the MO
-    ! and the OAO basis, which point to the quantities of the object holding the
-    ! orbitals that these operations need; the history is kept in a fixed orthonormal
-    ! basis of the orbital space, the history basis, of dimension n_hist, and holds the
+    ! and the OAO basis, which also point to the orbital object as an MO or OAO object
+    ! for the quantities of the basis; the history is kept in a fixed orthonormal basis
+    ! of the orbital space, the history basis, of dimension n_hist, and holds the
     ! current point, like the history entries, as the triangles of its matrices; the
     ! low-rank part of the model holds the numbers of directions of its linear and
     ! non-linear system, the potential difference directions of multisecant SR1
@@ -150,14 +151,14 @@ module otr_density_qn
     type, abstract, extends(extension_type) :: density_qn_type
         type(density_qn_settings_type) :: settings
         logical :: evaluation_stale = .true., model_stale = .false., &
-                   current_in_history = .false.
+                   current_in_history = .false., term_overlaps_stale = .true.
         integer(ip) :: n_hist, n_linear_dirs = 0, n_nonlinear_dirs = 0
         class(orbital_basis_type), pointer :: orbitals => null()
-        real(rp), allocatable :: dm_current(:, :), v_coulomb(:, :), v_exchange(:, :), &
-                                 v_nonlinear(:, :), a_sym(:, :), &
-                                 a_sym_nonlinear(:, :), a_inv(:, :), a_inv_comb(:, :), &
-                                 expansion_dirs(:, :), projection_dirs(:, :), &
-                                 coupling_matrix(:, :), partition(:, :, :)
+        real(rp), allocatable :: &
+            dm_current(:, :), v_coulomb(:, :), v_exchange(:, :), v_nonlinear(:, :), &
+            a_sym(:, :), a_sym_nonlinear(:, :), a_inv(:, :), a_inv_comb(:, :), &
+            expansion_dirs(:, :), projection_dirs(:, :), coupling_matrix(:, :), &
+            partition(:, :, :), term_overlaps(:, :, :)
         type(history_entry_type), allocatable :: history(:)
         type(history_file_type) :: history_file
         real(rp) :: step_norm_ratio = 1.0_rp
@@ -174,6 +175,7 @@ module otr_density_qn
         procedure :: get_extra_trial_vectors => get_extra_trial_vectors_density_qn
         procedure :: inv_hess_x => inv_hess_x_density_qn
         procedure :: inv_pd_hess_x => inv_pd_hess_x_density_qn
+        procedure :: dirs_overlap => dirs_overlap_density_qn
         procedure :: build_hess_model_cs
         procedure :: build_hess_model_os
         procedure :: rebuild_stale_hess_model
@@ -273,9 +275,7 @@ module otr_density_qn
     ! among each other by the orbital updates, so that history matrices taken in it
     ! once keep their inner products in the MO basis of every later point
     type, extends(density_qn_type) :: density_qn_mo_type
-        real(rp), pointer, contiguous :: mo_coeff(:, :, :) => null()
-        real(rp), pointer :: ao_overlap(:, :) => null()
-        type(mo_channel_type), pointer :: mo_channels(:) => null()
+        type(mo_type), pointer :: mo => null()
         real(rp), allocatable :: history_coeff(:, :), history_ovlp_coeff(:, :)
     contains
         procedure :: rotate_trial => rotate_trial_density_qn_mo
@@ -290,15 +290,10 @@ module otr_density_qn
         procedure :: hess_x_static => hess_x_static_density_qn_mo
     end type
 
-    ! density QN object for the OAO basis, whose quantities the OAO object holds, among
-    ! them the virtual-virtual minus the occupied-occupied part of the Fock matrix,
-    ! (I-D)F(I-D) - DFD, as fock_static and, for the exact eigendecomposition of the
-    ! static part, its eigenvectors; the OAO basis, in which the OAO object represents
-    ! the density matrix, is also its history basis
+    ! density QN object for the OAO basis, whose quantities the OAO object holds; its
+    ! history basis is the OAO basis itself
     type, extends(density_qn_type) :: density_qn_oao_type
-        real(rp), pointer :: s_inv_sqrt(:, :) => null(), dm_oao(:, :, :) => null(), &
-                             fock_static(:, :, :) => null(), &
-                             hess_eigvecs(:, :, :) => null()
+        type(oao_type), pointer :: oao => null()
     contains
         procedure :: rotate_trial => rotate_trial_density_qn_oao
         procedure :: history_dm => history_dm_density_qn_oao
@@ -309,6 +304,7 @@ module otr_density_qn
         procedure :: pack_adjoint => pack_adjoint_density_qn_oao
         procedure :: packed_channel_rows => packed_channel_rows_density_qn_oao
         procedure :: hess_x_static => hess_x_static_density_qn_oao
+        procedure :: dirs_overlap => dirs_overlap_density_qn_oao
     end type
 
     ! define the constructors for these types
@@ -332,7 +328,9 @@ contains
         ! settings were last wired with by an MO or OAO factory, whose orbitals it
         ! moves; see density_qn_factory_common
         !
-        use otr_common, only: extension_level
+        use opentrustregion_core, only: obj_func_type, update_orbs_type, &
+                                        solver_state_type
+        use otr_common, only: extension_level, extension_solver_settings_type
 
         procedure(density_qn_evaluate_dm_cs_type), intent(in), pointer :: evaluate_dm_cs
         procedure(update_orbs_type), intent(out), pointer :: &
@@ -365,7 +363,9 @@ contains
         ! settings were last wired with by an MO or OAO factory, whose orbitals it
         ! moves; see density_qn_factory_common
         !
-        use otr_common, only: extension_level
+        use opentrustregion_core, only: obj_func_type, update_orbs_type, &
+                                        solver_state_type
+        use otr_common, only: extension_level, extension_solver_settings_type
 
         procedure(density_qn_evaluate_dm_os_type), intent(in), pointer :: evaluate_dm_os
         procedure(update_orbs_type), intent(out), pointer :: &
@@ -405,9 +405,11 @@ contains
         ! information of the subsystem solver after rejected steps and told whether the
         ! approximate Hessian is symmetric
         !
-        use opentrustregion_core, only: verbosity_error
+        use opentrustregion_core, only: verbosity_error, obj_func_type, &
+                                        update_orbs_type, solver_settings_type, &
+                                        solver_state_type, add_error_origin
         use otr_common, only: extension_level_type, update_orbs_callback, &
-                              obj_func_callback
+                              obj_func_callback, extension_solver_settings_type
 
         type(extension_level_type), intent(in), pointer :: level
         procedure(density_qn_evaluate_dm_cs_type), intent(in), pointer :: evaluate_dm_cs
@@ -441,13 +443,21 @@ contains
         if (error /= 0) return
 
         ! set up the object in the basis of the orbital basis object of the level,
-        ! pointing to its orbitals
+        ! pointing to its orbitals, and resolve the default of the preconditioners,
+        ! which include the response part in the MO basis, whose directions are cheap,
+        ! and not in the OAO basis, where the overlaps of its directions take dense
+        ! products with the inverse of the static part that cost more time than the
+        ! micro-iterations they save
         if (associated(level)) then
             select type (orbitals => level%extension)
             type is (mo_type)
                 allocate(object, source=density_qn_mo_type(orbitals))
+                if (local_settings%precond_hess == "none") &
+                    local_settings%precond_hess = "full"
             type is (oao_type)
                 allocate(object, source=density_qn_oao_type(orbitals))
+                if (local_settings%precond_hess == "none") &
+                    local_settings%precond_hess = "static"
             end select
         end if
         if (.not. allocated(object)) then
@@ -507,6 +517,7 @@ contains
 
         ! convert strings to lowercase
         settings%qn_method = string_to_lowercase(settings%qn_method)
+        settings%precond_hess = string_to_lowercase(settings%precond_hess)
 
         ! check for character options
         if (.not. any(settings%qn_method == qn_methods)) then
@@ -516,6 +527,14 @@ contains
                               "method), ""ms_psb"" (multisecant PSB), and "// &
                               """ms_sr1"" (multisecant SR1 version).", &
                               verbosity_error, .true.)
+            error = 1
+            return
+        end if
+        if (.not. any(settings%precond_hess == precond_hess_options)) then
+            call settings%log("Preconditioner Hessian option unknown. Possible "// &
+                              "values are ""full"" (static and response part) and "// &
+                              """static"" (static part alone).", verbosity_error, &
+                              .true.)
             error = 1
             return
         end if
@@ -531,6 +550,8 @@ contains
         ! approximate Hessian are cheap, and tells it whether the approximate Hessian
         ! of the QN method of the given density QN settings is symmetric
         !
+        use opentrustregion_core, only: solver_settings_type
+
         type(solver_settings_type), intent(inout) :: solver_settings
         type(density_qn_settings_type), intent(in) :: settings
 
@@ -557,7 +578,7 @@ contains
         ! while an infinite energy, which rejects the point, leaves them unchecked,
         ! since the caller does not use them then
         !
-        use opentrustregion_core, only: settings_type, verbosity_error
+        use opentrustregion_core, only: settings_type, verbosity_error, add_error_origin
         use, intrinsic :: ieee_arithmetic, only: ieee_is_finite, ieee_is_nan, &
                                                  ieee_value, ieee_positive_inf
 
@@ -607,7 +628,7 @@ contains
         ! while an infinite energy, which rejects the point, leaves them unchecked,
         ! since the caller does not use them then
         !
-        use opentrustregion_core, only: settings_type, verbosity_error
+        use opentrustregion_core, only: settings_type, verbosity_error, add_error_origin
         use, intrinsic :: ieee_arithmetic, only: ieee_is_finite, ieee_is_nan, &
                                                  ieee_value, ieee_positive_inf
 
@@ -654,6 +675,7 @@ contains
         ! leave it, or a trial point added since the orbitals last moved, which its
         ! step identifies
         !
+        use otr_common, only: max_orbital_rotation
         use, intrinsic :: ieee_arithmetic, only: ieee_is_finite, ieee_value, &
                                                  ieee_positive_inf
 
@@ -749,6 +771,7 @@ contains
         ! this function defines the energy, gradient, and Hessian diagonal evaluation
         ! and the Hessian linear transformation on the basis of augmented Roothaan-Hall
         !
+        use opentrustregion_core, only: hess_x_type
         use otr_common, only: hess_x_callback
 
         class(density_qn_type), intent(inout) :: self
@@ -900,6 +923,8 @@ contains
         ! in the preconditioner, its packed columns stand for their coefficients
         ! (low_rank_columns)
         !
+        use opentrustregion_core, only: add_error_origin
+
         class(density_qn_type), intent(inout) :: self
         integer(ip), intent(out) :: error
 
@@ -1076,7 +1101,7 @@ contains
 
         ! without the response in the preconditioner, the Hessian linear transformation
         ! packs with the partition, if there is one
-        if (.not. self%settings%precond_response) &
+        if (self%settings%precond_hess == "static") &
             call move_alloc(partition, self%partition)
 
         ! assemble the coupling of the low-rank (response) part of the approximate
@@ -1095,6 +1120,9 @@ contains
         ! in the preconditioner, its packed columns stand for their coefficients
         ! (low_rank_columns)
         !
+        use opentrustregion_core, only: add_error_origin
+        use otr_common, only: channel_rows
+
         class(density_qn_type), intent(inout) :: self
         integer(ip), intent(out) :: error
 
@@ -1124,7 +1152,7 @@ contains
         ! the coefficients of every particle channel one after the other
         n_list = size(self%history, kind=ip)
         history_rows = self%history_channel_rows()
-        if (self%settings%precond_response) then
+        if (self%settings%precond_hess /= "static") then
             packed_rows = self%packed_channel_rows()
         else
             packed_rows = channel_rows(spread(n_list * 2 * n_quantities, 1, 2))
@@ -1362,7 +1390,7 @@ contains
 
         ! without the response in the preconditioner, the Hessian linear transformation
         ! packs with the partition, if there is one
-        if (.not. self%settings%precond_response) &
+        if (self%settings%precond_hess == "static") &
             call move_alloc(partition, self%partition)
 
         ! assemble the coupling of the low-rank (response) part of the approximate
@@ -1421,13 +1449,14 @@ contains
 
         ! without the response in the preconditioner, the response part is formed from
         ! the history in the parameter basis, in which the static part is applied
-        if (.not. self%settings%precond_response) then
+        if (self%settings%precond_hess == "static") then
             hess_x = self%hess_x_static(x)
             call add_history_response(error)
-        ! the diagonal approximation only enters the preconditioner, so that the static
-        ! part itself is applied in the parameter basis, the eigenbasis of the
-        ! approximation, together with the response part
-        else if (self%orbitals%settings%static_hess_eigen == "diagonal") then
+        ! the diagonal approximation and the exponential sum only enter the
+        ! preconditioner, so that the static part itself is applied in the parameter
+        ! basis, in which they leave the directions, together with the response part
+        else if (self%orbitals%settings%static_hess_eigen == "diagonal" .or. &
+                 self%orbitals%settings%static_hess_eigen == "exponential_sum") then
             hess_x = self%hess_x_static(x)
             call add_response(x, hess_x)
         else
@@ -1619,11 +1648,12 @@ contains
         ! coupling matrix, applied in the eigenbasis of the static part; for the
         ! diagonal approximation of the static part, D is its diagonal, whose
         ! eigenbasis is the parameter basis itself, so that the inverse is that of the
-        ! approximate Hessian with the static part replaced by its diagonal; it needs
-        ! the response in the preconditioner, without which the directions are only
-        ! their coefficients
+        ! approximate Hessian with the static part replaced by its diagonal, and for
+        ! the exponential sum, D^-1 is the sum, applied in the parameter basis as well;
+        ! it needs the response in the preconditioner, without which the directions are
+        ! only their coefficients
         !
-        use opentrustregion_core, only: verbosity_error, level_shifted_divisors
+        use opentrustregion_core, only: verbosity_error, add_error_origin
 
         class(density_qn_type), intent(inout) :: self
         real(rp), intent(in), target :: x(:)
@@ -1633,26 +1663,27 @@ contains
 
         integer(ip) :: n_param, n_dirs
         real(rp) :: mu
-        real(rp), allocatable :: rotated_x(:), divisors(:), scaled_x(:), correction(:)
+        real(rp), allocatable :: scaled_x(:), correction(:)
 
         ! initialize error flag
         error = 0
 
-        ! rebuild the approximate Hessian model if it is stale; every build refreshes
-        ! the eigendecomposition of the static part, which only changes together with
-        ! the model
+        ! rebuild the approximate Hessian model if it is stale; every build which needs
+        ! the eigendecomposition of the static part for the directions refreshes it,
+        ! which only changes together with the model, and the exponential sum is
+        ! refreshed here
         call self%rebuild_stale_hess_model(error)
+        if (error /= 0) return
+        call self%orbitals%refresh_hess_eigen(error)
         if (error /= 0) return
 
         ! an absent level shift gives the plain inverse of the approximate Hessian
         mu = 0.0_rp
         if (present(level_shift)) mu = level_shift
 
-        ! rotate x into the static-Hessian eigenbasis and apply the level-shifted
-        ! diagonal D^-1
-        rotated_x = self%orbitals%rotate_to_hess_eigenbasis(x)
-        divisors = level_shifted_divisors(self%orbitals%get_hess_eigval_pairs(), mu)
-        scaled_x = rotated_x / divisors
+        ! rotate x into the static-Hessian eigenbasis and apply the level-shifted D^-1
+        scaled_x = self%orbitals%apply_static_inverse( &
+            self%orbitals%rotate_to_hess_eigenbasis(x), mu)
 
         ! fall back to the static part alone if there is no low-rank correction
         if (.not. allocated(self%coupling_matrix)) then
@@ -1701,8 +1732,7 @@ contains
                        scaled_x, 1_ip, 0.0_rp, projected_x, 1_ip)
 
             ! dirs_overlap = P^T D^-1 E
-            dirs_overlap = &
-                weighted_dirs_overlap(eig_projection_dirs, eig_expansion_dirs, divisors)
+            dirs_overlap = self%dirs_overlap(mu)
 
             ! solve (I + C * P^T D^-1 E) bracket_solution = C * projected_x
             allocate(bracket_matrix(n_dirs, n_dirs))
@@ -1731,7 +1761,7 @@ contains
             allocate(correction(n_param))
             call dgemv("N", n_param, n_dirs, 1.0_rp, eig_expansion_dirs, n_param, &
                        bracket_solution, 1_ip, 0.0_rp, correction, 1_ip)
-            correction = correction / divisors
+            correction = self%orbitals%apply_static_inverse(correction, mu)
 
         end subroutine apply_correction
 
@@ -1761,13 +1791,15 @@ contains
         !     weights = basis diag(1 - 1 / |1 + lambda|) basis^T
         !     basis = dirs_overlap^-1/2 V
         !
-        ! applied in the eigenbasis of the static part; it equals inv_hess_x without a
-        ! level shift if no eigenvalue is replaced, and like it needs the response in
-        ! the preconditioner; for standard ARH, whose low-rank part is not symmetric,
-        ! it is the inverse of D alone
+        ! applied in the eigenbasis of the static part or, for the exponential sum,
+        ! which is positive definite itself and takes the place of D^-1, in the
+        ! parameter basis; it equals inv_hess_x without a level shift if no eigenvalue
+        ! is replaced, and like it needs the response in the preconditioner; for
+        ! standard ARH, whose low-rank part is not symmetric, it is the inverse of D
+        ! alone
         !
-        use opentrustregion_core, only: symm_mat_diag, precond_rel_floor_factor
-        use otr_common, only: positive_definite_divisors
+        use opentrustregion_core, only: symm_mat_diag, precond_rel_floor_factor, &
+                                        add_error_origin
 
         class(density_qn_type), intent(inout) :: self
         real(rp), intent(in), target :: x(:)
@@ -1776,26 +1808,28 @@ contains
 
         integer(ip) :: n_param, n_dirs
         real(rp) :: eig_val_thresh
-        real(rp), allocatable :: &
-            divisors(:), scaled_x(:), dirs_overlap(:, :), eig_vals(:), eig_vecs(:, :), &
-            inv_sqrt_vals(:), sqrt_overlap(:, :), inv_sqrt_overlap(:, :), temp(:, :), &
-            orth_coupling(:, :), basis(:, :), weights(:, :), projected_x(:), &
-            weighted_x(:), correction(:)
+        real(rp), allocatable :: scaled_x(:), dirs_overlap(:, :), eig_vals(:), &
+                                 eig_vecs(:, :), inv_sqrt_vals(:), sqrt_overlap(:, :), &
+                                 inv_sqrt_overlap(:, :), temp(:, :), &
+                                 orth_coupling(:, :), basis(:, :), weights(:, :), &
+                                 projected_x(:), weighted_x(:), correction(:)
         external :: dgemm, dgemv
 
         ! initialize error flag
         error = 0
 
-        ! rebuild the approximate Hessian model if it is stale; every build refreshes
-        ! the eigendecomposition of the static part, which only changes together with
-        ! the model
+        ! rebuild the approximate Hessian model if it is stale; every build which needs
+        ! the eigendecomposition of the static part for the directions refreshes it,
+        ! which only changes together with the model, and the exponential sum is
+        ! refreshed here
         call self%rebuild_stale_hess_model(error)
+        if (error /= 0) return
+        call self%orbitals%refresh_hess_eigen(error)
         if (error /= 0) return
 
         ! rotate x into the static-Hessian eigenbasis and apply D^-1
-        divisors = positive_definite_divisors(self%orbitals%get_hess_eigval_pairs(), &
-                                              self%orbitals%n_particle)
-        scaled_x = self%orbitals%rotate_to_hess_eigenbasis(x) / divisors
+        scaled_x = self%orbitals%apply_static_inverse( &
+            self%orbitals%rotate_to_hess_eigenbasis(x))
 
         ! fall back to the static part alone if there is no low-rank correction or if
         ! it is not symmetric, its projection directions being held apart from the
@@ -1814,8 +1848,7 @@ contains
         ! eigendecomposition, both without the eigenvalues at the level of numerical
         ! noise relative to the largest one, which belong to linearly dependent
         ! directions
-        dirs_overlap = &
-            weighted_dirs_overlap(self%expansion_dirs, self%expansion_dirs, divisors)
+        dirs_overlap = self%dirs_overlap()
         allocate(eig_vals(n_dirs), eig_vecs(n_dirs, n_dirs))
         call symm_mat_diag(dirs_overlap, eig_vals, eig_vecs, self%settings, error)
         call add_error_origin(error, self%error_origin, self%settings)
@@ -1853,12 +1886,129 @@ contains
                    0.0_rp, weighted_x, 1_ip)
         call dgemv("N", n_param, n_dirs, 1.0_rp, self%expansion_dirs, n_param, &
                    weighted_x, 1_ip, 0.0_rp, correction, 1_ip)
-        correction = correction / divisors
+        correction = self%orbitals%apply_static_inverse(correction)
 
         ! result = D^-1 x - correction, rotated back out of the eigenbasis
         inv_hess_x = self%orbitals%rotate_from_hess_eigenbasis(scaled_x - correction)
 
     end subroutine inv_pd_hess_x_density_qn
+
+    function dirs_overlap_density_qn(self, level_shift) result(overlap)
+        !
+        ! this function returns the overlap P^T D^-1 E of the projection and the
+        ! expansion directions of the low-rank part weighted by the inverse of the
+        ! static part, level-shifted or, without a level shift, with its eigenvalues
+        ! replaced by their floored magnitudes, in the eigenbasis of the static part,
+        ! in which D is diagonal; the projection directions are the expansion
+        ! directions where they are not held apart
+        !
+        use opentrustregion_core, only: level_shifted_divisors
+        use otr_common, only: positive_definite_divisors
+
+        class(density_qn_type), intent(inout) :: self
+        real(rp), intent(in), optional :: level_shift
+        real(rp), allocatable :: overlap(:, :)
+
+        real(rp), allocatable :: divisors(:)
+
+        ! divisors of either inverse
+        divisors = self%orbitals%get_hess_eigval_pairs()
+        if (present(level_shift)) then
+            divisors = level_shifted_divisors(divisors, level_shift)
+        else
+            divisors = positive_definite_divisors(divisors, self%orbitals%n_particle)
+        end if
+
+        ! overlap of the directions
+        if (allocated(self%projection_dirs)) then
+            overlap = weighted_dirs_overlap(self%projection_dirs, self%expansion_dirs, &
+                                            divisors)
+        else
+            overlap = weighted_dirs_overlap(self%expansion_dirs, self%expansion_dirs, &
+                                            divisors)
+        end if
+
+    end function dirs_overlap_density_qn
+
+    function dirs_overlap_density_qn_oao(self, level_shift) result(overlap)
+        !
+        ! this function returns the overlap P^T D^-1 E of the projection and the
+        ! expansion directions of the low-rank part weighted by the inverse of the
+        ! static part for the OAO basis, in which the exponential sum gives it as the
+        ! combination of the overlaps weighted by its terms, which are only formed once
+        ! for every model, since a level shift only changes the weights of the terms;
+        ! otherwise it is the overlap in the eigenbasis of the static part
+        !
+        class(density_qn_oao_type), intent(inout) :: self
+        real(rp), intent(in), optional :: level_shift
+        real(rp), allocatable :: overlap(:, :)
+
+        integer(ip) :: k
+        real(rp), allocatable :: weights(:)
+
+        ! overlap in the eigenbasis of the static part
+        if (self%orbitals%settings%static_hess_eigen /= "exponential_sum") then
+            overlap = dirs_overlap_density_qn(self, level_shift)
+            return
+        end if
+
+        ! form the overlaps weighted by every term if the directions have changed, with
+        ! the projection directions, which are the expansion directions where they are
+        ! not held apart
+        if (self%term_overlaps_stale) then
+            if (allocated(self%projection_dirs)) then
+                call form_term_overlaps(self%projection_dirs)
+            else
+                call form_term_overlaps(self%expansion_dirs)
+            end if
+            self%term_overlaps_stale = .false.
+        end if
+
+        ! combine them with the weights for the level shift
+        weights = self%oao%level_shifted_weights(level_shift)
+        overlap = weights(1) * self%term_overlaps(:, :, 1)
+        do k = 2, size(weights, kind=ip)
+            overlap = overlap + weights(k) * self%term_overlaps(:, :, k)
+        end do
+
+    contains
+
+        subroutine form_term_overlaps(projection_dirs)
+            !
+            ! this subroutine forms the overlaps of the given projection directions
+            ! with the expansion directions each term of the exponential sum is applied
+            ! to with a weight of one, one direction at a time, so that no transformed
+            ! direction is kept
+            !
+            real(rp), intent(in) :: projection_dirs(:, :)
+
+            integer(ip) :: n_param, n_dirs, n_terms, i, j
+            real(rp), allocatable :: unit_weights(:), term_dir(:)
+            external :: dgemv
+
+            ! numbers of parameters, directions and terms, that of the constant
+            ! included
+            n_param = size(projection_dirs, 1, kind=ip)
+            n_dirs = size(projection_dirs, 2, kind=ip)
+            n_terms = size(self%oao%exponents, kind=ip) + 1
+
+            if (allocated(self%term_overlaps)) deallocate(self%term_overlaps)
+            allocate(self%term_overlaps(n_dirs, n_dirs, n_terms), unit_weights(n_terms))
+            do i = 1, n_terms
+                unit_weights = 0.0_rp
+                unit_weights(i) = 1.0_rp
+                do j = 1, n_dirs
+                    term_dir = self%oao%exponential_sum_x(self%expansion_dirs(:, j), &
+                                                          unit_weights)
+                    call dgemv("T", n_param, n_dirs, 1.0_rp, projection_dirs, n_param, &
+                               term_dir, 1_ip, 0.0_rp, self%term_overlaps(:, j, i), &
+                               1_ip)
+                end do
+            end do
+
+        end subroutine form_term_overlaps
+
+    end function dirs_overlap_density_qn_oao
 
     subroutine precond_density_qn(self, residual, mu, precond_residual, error, context)
         !
@@ -1873,7 +2023,7 @@ contains
         integer(ip), intent(out) :: error
         class(*), intent(in), pointer :: context
 
-        if (self%settings%precond_response) then
+        if (self%settings%precond_hess /= "static") then
             call self%inv_hess_x(residual, precond_residual, error, mu)
         else
             call self%orbitals%precond(residual, mu, precond_residual, error, context)
@@ -1894,7 +2044,7 @@ contains
         integer(ip), intent(out) :: error
         class(*), intent(in), pointer :: context
 
-        if (self%settings%precond_response) then
+        if (self%settings%precond_hess /= "static") then
             call self%inv_pd_hess_x(residual, precond_residual, error)
         else
             call self%orbitals%precond_pd(residual, precond_residual, error, context)
@@ -1919,7 +2069,7 @@ contains
     function construct_density_qn_mo(mo) result(density_qn)
         !
         ! this function returns the density QN object for the MO basis pointing to the
-        ! given MO object and to those of its quantities which are set
+        ! given MO object
         !
         use otr_common, only: provided_roles_type
 
@@ -1929,9 +2079,11 @@ contains
         integer(ip) :: n_ao
         external :: dgemm
 
-        ! point to the orbitals, whose parameters are those of the object, which
-        ! performs every role but the projection itself
+        ! point to the orbitals, as an orbital basis and as an MO object, whose
+        ! parameters are those of the object, which performs every role but the
+        ! projection itself
         density_qn%orbitals => mo
+        density_qn%mo => mo
         density_qn%n_param = mo%n_param
         density_qn%provides = provided_roles_type( &
             update_orbs=.true., obj_func=.true., hess_x=.true., precond=.true., &
@@ -1939,11 +2091,6 @@ contains
 
         ! start with an empty history
         allocate(density_qn%history(0))
-
-        ! associate matrices and particle channels
-        if (associated(mo%mo_coeff)) density_qn%mo_coeff => mo%mo_coeff
-        if (associated(mo%ao_overlap)) density_qn%ao_overlap => mo%ao_overlap
-        if (allocated(mo%mo_channels)) density_qn%mo_channels => mo%mo_channels
 
         ! keep the current MOs of the first particle channel, which span the MOs of
         ! every channel, as the history basis, together with their product with the AO
@@ -1963,16 +2110,18 @@ contains
     function construct_density_qn_oao(oao) result(density_qn)
         !
         ! this function returns the density QN object for the OAO basis pointing to the
-        ! given OAO object and to those of its quantities which are allocated
+        ! given OAO object
         !
         use otr_common, only: provided_roles_type
 
         type(oao_type), intent(in), target :: oao
         type(density_qn_oao_type) :: density_qn
 
-        ! point to the orbitals, whose parameters are those of the object, which
-        ! performs every role but the projection itself
+        ! point to the orbitals, as an orbital basis and as an OAO object, whose
+        ! parameters are those of the object, which performs every role but the
+        ! projection itself
         density_qn%orbitals => oao
+        density_qn%oao => oao
         density_qn%n_param = oao%n_param
         density_qn%n_hist = oao%n_ao
         density_qn%provides = provided_roles_type( &
@@ -1981,12 +2130,6 @@ contains
 
         ! start with an empty history
         allocate(density_qn%history(0))
-
-        ! associate matrices
-        if (allocated(oao%s_inv_sqrt)) density_qn%s_inv_sqrt => oao%s_inv_sqrt
-        if (allocated(oao%dm_oao)) density_qn%dm_oao => oao%dm_oao
-        if (allocated(oao%fock_static)) density_qn%fock_static => oao%fock_static
-        if (allocated(oao%hess_eigvecs)) density_qn%hess_eigvecs => oao%hess_eigvecs
 
     end function construct_density_qn_oao
 
@@ -1997,6 +2140,7 @@ contains
         ! history basis), the latter from the rotated occupied orbitals, without moving
         ! the current orbitals
         !
+        use opentrustregion_core, only: add_error_origin
         use otr_mo, only: rotate_mo_coeff
 
         class(density_qn_mo_type), intent(in) :: self
@@ -2007,9 +2151,10 @@ contains
         real(rp), allocatable :: rot_mo_coeff(:, :, :)
 
         ! rotate MO coefficients and construct the density matrix
-        allocate(rot_mo_coeff, mold=self%mo_coeff)
-        call rotate_mo_coeff(kappa, self%mo_coeff, self%ao_overlap, self%mo_channels, &
-                             rot_mo_coeff, rot_dm_ao, self%settings, error)
+        allocate(rot_mo_coeff, mold=self%mo%mo_coeff)
+        call rotate_mo_coeff(kappa, self%mo%mo_coeff, self%mo%ao_overlap, &
+                             self%mo%mo_channels, rot_mo_coeff, rot_dm_ao, &
+                             self%settings, error)
         call add_error_origin(error, self%error_origin, self%settings)
         if (error /= 0) return
 
@@ -2023,6 +2168,7 @@ contains
         ! this subroutine returns the density matrix rotated by kappa in the AO basis
         ! and in the history basis (the OAO basis) without moving the current orbitals
         !
+        use opentrustregion_core, only: add_error_origin
         use otr_oao, only: rotate_dm_ao
 
         class(density_qn_oao_type), intent(in) :: self
@@ -2031,7 +2177,7 @@ contains
         integer(ip), intent(out) :: error
 
         ! rotate density matrix in the AO and OAO basis
-        call rotate_dm_ao(kappa, self%dm_oao, self%s_inv_sqrt, rot_dm_ao, &
+        call rotate_dm_ao(kappa, self%oao%dm_oao, self%oao%s_inv_sqrt, rot_dm_ao, &
                           self%settings, error, rot_dm_hist)
         call add_error_origin(error, self%error_origin, self%settings)
 
@@ -2046,7 +2192,7 @@ contains
         class(density_qn_mo_type), intent(in) :: self
         real(rp), allocatable :: dm(:, :, :)
 
-        dm = self%dm_from_orbitals(self%mo_coeff)
+        dm = self%dm_from_orbitals(self%mo%mo_coeff)
 
     end function history_dm_density_qn_mo
 
@@ -2058,7 +2204,7 @@ contains
         class(density_qn_oao_type), intent(in) :: self
         real(rp), allocatable :: dm(:, :, :)
 
-        dm = self%dm_oao
+        dm = self%oao%dm_oao
 
     end function history_dm_density_qn_oao
 
@@ -2084,7 +2230,7 @@ contains
         class(density_qn_oao_type), intent(in) :: self
         real(rp), allocatable, intent(inout) :: matrix(:, :, :)
 
-        call symmetric_transformation(self%s_inv_sqrt, matrix)
+        call symmetric_transformation(self%oao%s_inv_sqrt, matrix)
 
     end subroutine to_orbital_basis_density_qn_oao
 
@@ -2138,13 +2284,13 @@ contains
         error = 0
 
         ! number of AOs
-        n_ao = size(self%mo_coeff, 1, kind=ip)
+        n_ao = size(self%mo%mo_coeff, 1, kind=ip)
 
         ! transform the MOs of every particle channel to the history basis
         allocate(partition(self%n_hist, self%n_hist, self%orbitals%n_particle))
         do i = 1, self%orbitals%n_particle
             call dgemm("T", "N", self%n_hist, self%n_hist, n_ao, 1.0_rp, &
-                       self%history_ovlp_coeff, n_ao, self%mo_coeff(:, :, i), n_ao, &
+                       self%history_ovlp_coeff, n_ao, self%mo%mo_coeff(:, :, i), n_ao, &
                        0.0_rp, partition(:, :, i), self%n_hist)
 
             ! an orthonormal MO keeps its full norm in the history basis only if it
@@ -2169,22 +2315,22 @@ contains
         ! eigenbasis is the MO basis, and without the response in the preconditioner,
         ! with which the directions are formed in the parameter basis
         if (self%orbitals%settings%static_hess_eigen == "diagonal" .or. &
-            .not. self%settings%precond_response) return
+            self%settings%precond_hess == "static") return
         call self%orbitals%refresh_hess_eigen(error)
         if (error /= 0) return
         do i = 1, self%orbitals%n_particle
-            n_occ = self%mo_channels(i)%n_occ
+            n_occ = self%mo%mo_channels(i)%n_occ
             n_virt = self%n_hist - n_occ
             if (n_occ > 0) then
                 block = partition(:, :n_occ, i)
                 call dgemm("N", "N", self%n_hist, n_occ, n_occ, 1.0_rp, block, &
-                           self%n_hist, self%mo_channels(i)%occ_eigvecs, n_occ, &
+                           self%n_hist, self%mo%mo_channels(i)%occ_eigvecs, n_occ, &
                            0.0_rp, partition(:, :n_occ, i), self%n_hist)
             end if
             if (n_virt > 0) then
                 block = partition(:, n_occ + 1:, i)
                 call dgemm("N", "N", self%n_hist, n_virt, n_virt, 1.0_rp, block, &
-                           self%n_hist, self%mo_channels(i)%virt_eigvecs, n_virt, &
+                           self%n_hist, self%mo%mo_channels(i)%virt_eigvecs, n_virt, &
                            0.0_rp, partition(:, n_occ + 1:, i), self%n_hist)
             end if
         end do
@@ -2211,22 +2357,23 @@ contains
         ! initialize error flag
         error = 0
 
-        ! none for the diagonal approximation, whose eigenbasis is the OAO basis, and
-        ! without the response in the preconditioner, with which the directions are
-        ! formed in the parameter basis, since the partition is then the density matrix
-        ! the object holds
+        ! none for the diagonal approximation, whose eigenbasis is the OAO basis, for
+        ! the exponential sum, which is applied in it, and without the response in the
+        ! preconditioner, with which the directions are formed in the parameter basis,
+        ! since the partition is then the density matrix the object holds
         if (self%orbitals%settings%static_hess_eigen == "diagonal" .or. &
-            .not. self%settings%precond_response) return
+            self%orbitals%settings%static_hess_eigen == "exponential_sum" .or. &
+            self%settings%precond_hess == "static") return
 
         ! otherwise D W with the eigenvectors W, refreshed if they have changed
         call self%orbitals%refresh_hess_eigen(error)
         if (error /= 0) return
         n_ao = self%n_hist
-        allocate(partition, mold=self%dm_oao)
+        allocate(partition, mold=self%oao%dm_oao)
         do i = 1, self%orbitals%n_particle
-            call dgemm("N", "N", n_ao, n_ao, n_ao, 1.0_rp, self%dm_oao(:, :, i), n_ao, &
-                       self%hess_eigvecs(:, :, i), n_ao, 0.0_rp, partition(:, :, i), &
-                       n_ao)
+            call dgemm("N", "N", n_ao, n_ao, n_ao, 1.0_rp, self%oao%dm_oao(:, :, i), &
+                       n_ao, self%oao%hess_eigvecs(:, :, i), n_ao, 0.0_rp, &
+                       partition(:, :, i), n_ao)
         end do
 
     end subroutine ov_partition_density_qn_oao
@@ -2268,7 +2415,7 @@ contains
         do i = 1, self%orbitals%n_particle
             source = i
             if (present(sources)) source = sources(i)
-            n_occ = self%mo_channels(i)%n_occ
+            n_occ = self%mo%mo_channels(i)%n_occ
             n_virt = n_hist - n_occ
             allocate(diff_occ(n_hist, n_occ), ov_block(n_occ, n_virt))
             do k = 1, size(cols, 2, kind=ip)
@@ -2280,7 +2427,7 @@ contains
                            partition(:, n_occ + 1:, i), n_hist, 0.0_rp, ov_block, &
                            max(1_ip, n_occ))
                 packed(packed_rows(1, i):packed_rows(2, i), k) = &
-                    pack_ov(ov_block, self%mo_channels(i))
+                    pack_ov(ov_block, self%mo%mo_channels(i))
             end do
             deallocate(diff_occ, ov_block)
         end do
@@ -2334,12 +2481,12 @@ contains
                     call dsymm("L", "U", n_ao, n_ao, 1.0_rp, diff, n_ao, &
                                partition(:, :, i), n_ao, 0.0_rp, diff_partition, n_ao)
                     call dgemm("T", "N", n_ao, n_ao, n_ao, 1.0_rp, &
-                               self%hess_eigvecs(:, :, i), n_ao, diff_partition, n_ao, &
-                               0.0_rp, diff_dm(:, :, i), n_ao)
+                               self%oao%hess_eigvecs(:, :, i), n_ao, diff_partition, &
+                               n_ao, 0.0_rp, diff_dm(:, :, i), n_ao)
                 else
                     call dsymm("L", "U", n_ao, n_ao, 1.0_rp, diff, n_ao, &
-                               self%dm_oao(:, :, i), n_ao, 0.0_rp, diff_dm(:, :, i), &
-                               n_ao)
+                               self%oao%dm_oao(:, :, i), n_ao, 0.0_rp, &
+                               diff_dm(:, :, i), n_ao)
                 end if
             end do
             packed(:, k) = &
@@ -2381,10 +2528,10 @@ contains
         packed_rows = self%packed_channel_rows()
         allocate(matrix(n_hist, n_hist, self%orbitals%n_particle))
         do i = 1, self%orbitals%n_particle
-            n_occ = self%mo_channels(i)%n_occ
+            n_occ = self%mo%mo_channels(i)%n_occ
             n_virt = n_hist - n_occ
             ov_block = unpack_ov(x(packed_rows(1, i):packed_rows(2, i)), &
-                                 self%mo_channels(i))
+                                 self%mo%mo_channels(i))
             allocate(virt_block(n_hist, n_occ))
             call dgemm("N", "T", n_hist, n_occ, n_virt, 1.0_rp, &
                        self%partition(:, n_occ + 1:, i), n_hist, ov_block, &
@@ -2425,7 +2572,7 @@ contains
         x_full = unpack_asymm(x, self%orbitals%n_particle, n_ao)
         allocate(matrix, mold=x_full)
         do i = 1, self%orbitals%n_particle
-            call dsymm("L", "U", n_ao, n_ao, 1.0_rp, self%dm_oao(:, :, i), n_ao, &
+            call dsymm("L", "U", n_ao, n_ao, 1.0_rp, self%oao%dm_oao(:, :, i), n_ao, &
                        x_full(:, :, i), n_ao, 0.0_rp, matrix(:, :, i), n_ao)
             call add_transpose(matrix(:, :, i), 0.5_rp, 0.5_rp)
         end do
@@ -2445,7 +2592,7 @@ contains
         class(density_qn_mo_type), intent(in) :: self
         integer(ip), allocatable :: rows(:, :)
 
-        rows = mo_param_rows(self%mo_channels)
+        rows = mo_param_rows(self%mo%mo_channels)
 
     end function packed_channel_rows_density_qn_mo
 
@@ -2455,6 +2602,8 @@ contains
         ! column, which holds the antisymmetric parameters of every channel in the OAO
         ! basis
         !
+        use otr_common, only: channel_rows
+
         class(density_qn_oao_type), intent(in) :: self
         integer(ip), allocatable :: rows(:, :)
 
@@ -2481,7 +2630,7 @@ contains
         real(rp), intent(in) :: x(:)
         real(rp), allocatable :: hess_x(:)
 
-        hess_x = hess_x_static_mo(x, self%mo_channels)
+        hess_x = hess_x_static_mo(x, self%mo%mo_channels)
 
     end function hess_x_static_density_qn_mo
 
@@ -2491,6 +2640,7 @@ contains
         ! is built from the virtual-virtual minus the occupied-occupied part of the
         ! Fock matrix) to a trial vector
         !
+        use otr_common, only: orbital_energy_scale
         use otr_oao, only: unpack_asymm, hess_x_static_oao, project_ov, &
                            pack_add_transpose
 
@@ -2510,13 +2660,13 @@ contains
         x_full = unpack_asymm(x, n_particle, n_ao)
 
         ! get static part
-        hess_x_full = hess_x_static_oao(x_full, self%fock_static)
+        hess_x_full = hess_x_static_oao(x_full, self%oao%fock_static)
 
         ! project, scale and pack the static part; the static part is already confined
         ! to the occupied-virtual and virtual-occupied subspace in exact arithmetic,
         ! but projecting prevents numerical leakage into the redundant subspace
-        scale = merge(4.0_rp, 2.0_rp, n_particle == 1)
-        hess_x = pack_add_transpose(project_ov(hess_x_full, self%dm_oao), scale, &
+        scale = orbital_energy_scale(n_particle)
+        hess_x = pack_add_transpose(project_ov(hess_x_full, self%oao%dm_oao), scale, &
                                     -scale, size(x, kind=ip))
         deallocate(x_full, hess_x_full)
 
@@ -2545,7 +2695,7 @@ contains
         ! product with themselves
         allocate(dm(self%n_hist, self%n_hist, self%orbitals%n_particle))
         do i = 1, self%orbitals%n_particle
-            n_occ = self%mo_channels(i)%n_occ
+            n_occ = self%mo%mo_channels(i)%n_occ
             allocate(occ_hist(self%n_hist, n_occ))
             call dgemm("T", "N", self%n_hist, n_occ, n_ao, 1.0_rp, &
                        self%history_ovlp_coeff, n_ao, coeff(:, :, i), n_ao, 0.0_rp, &
@@ -2606,10 +2756,11 @@ contains
         !
         ! this subroutine discards the factors of the low-rank part of the approximate
         ! Hessian and the partition the Hessian linear transformation forms its
-        ! directions with
+        ! directions with, and marks the overlaps of the directions stale
         !
         class(density_qn_type), intent(inout) :: self
 
+        self%term_overlaps_stale = .true.
         if (allocated(self%expansion_dirs)) deallocate(self%expansion_dirs)
         if (allocated(self%projection_dirs)) deallocate(self%projection_dirs)
         if (allocated(self%coupling_matrix)) deallocate(self%coupling_matrix)
@@ -2642,7 +2793,7 @@ contains
         real(rp), pointer, contiguous :: coeffs(:, :, :, :)
 
         ! packed columns with the response in the preconditioner
-        if (self%settings%precond_response) then
+        if (self%settings%precond_hess /= "static") then
             call self%pack_differences(cols, partition, columns, sources)
             return
         end if
@@ -3692,7 +3843,8 @@ contains
         ! which the triangles of the entry follow one another in this order from its
         ! position, those of vanishing potentials left out
         !
-        use opentrustregion_core, only: verbosity_error
+        use opentrustregion_core, only: verbosity_error, add_error_origin
+        use, intrinsic :: iso_fortran_env, only: file_storage_size
 
         class(density_qn_type), intent(in) :: self
         integer(ip), intent(in) :: i_entry
@@ -3763,6 +3915,8 @@ contains
         ! column, which holds the triangle of the full difference matrix of every
         ! channel in the history basis
         !
+        use otr_common, only: channel_rows
+
         class(density_qn_type), intent(in) :: self
         integer(ip), allocatable :: rows(:, :)
 
@@ -3782,7 +3936,8 @@ contains
         ! moved rather than copied, so that adding an entry only copies the new
         ! triangles, and a failed write leaves the history unchanged
         !
-        use opentrustregion_core, only: verbosity_error
+        use opentrustregion_core, only: verbosity_error, add_error_origin
+        use, intrinsic :: iso_fortran_env, only: file_storage_size
 
         class(density_qn_type), intent(inout) :: self
         real(rp), intent(in) :: dm(:, :), v_coulomb(:, :), v_exchange(:, :), &

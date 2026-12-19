@@ -6,14 +6,8 @@
 
 module otr_oao
 
-    use opentrustregion_core, only: rp, ip, settings_type, obj_func_type, &
-                                    update_orbs_type, hess_x_type, solver_state_type, &
-                                    add_error_origin
-    use otr_common, only: &
-        orbital_basis_settings_type, orbital_basis_type, check_static_hess_eigen, &
-        evaluate_dm_cs_type, evaluate_dm_os_type, extension_solver_settings_type, &
-        invoke_evaluate_dm_cs, invoke_evaluate_dm_os, invoke_get_response_cs, &
-        invoke_get_response_os, max_orbital_rotation
+    use opentrustregion_core, only: rp, ip
+    use otr_common, only: orbital_basis_settings_type, orbital_basis_type
 
     implicit none
 
@@ -35,14 +29,22 @@ module otr_oao
     ! processors while the elements across columns are accessed
     integer(ip), parameter :: transpose_tile = 64
 
+    ! number of squarings between the exponentials of the exponential sum, whose
+    ! exponents then have the ratio 2^3 = 8, since a smaller ratio needs more terms for
+    ! an accuracy a preconditioner gains little from
+    integer(ip), parameter :: n_exponent_squarings = 3
+
     ! orbitals parameterized in the OAO basis, which points to the density matrix of
     ! the caller, which it updates in place, and holds the virtual-virtual minus the
     ! occupied-occupied part of the Fock matrix, (I-D)F(I-D) - DFD, as fock_static,
-    ! from which the static part of the Hessian is built
+    ! from which the static part of the Hessian is built, together with its
+    ! eigendecomposition or the exponential sum replacing its inverse
     type, extends(orbital_basis_type) :: oao_type
         real(rp), allocatable :: s_inv_sqrt(:, :), dm_oao(:, :, :), &
                                  fock_static(:, :, :), hess_eigvecs(:, :, :), &
-                                 hess_eigvals(:, :)
+                                 hess_eigvals(:, :), exponentials(:, :, :, :), &
+                                 exponents(:), exponential_weights(:)
+        real(rp) :: exponential_constant, lowest_energy_diff
     contains
         procedure :: update_orbs => update_orbs_oao
         procedure :: obj_func => obj_func_oao
@@ -55,6 +57,10 @@ module otr_oao
         procedure :: rotate_to_hess_eigenbasis => rotate_to_hess_eigenbasis_oao
         procedure :: rotate_from_hess_eigenbasis => rotate_from_hess_eigenbasis_oao
         procedure :: get_hess_eigval_pairs => get_hess_eigval_pairs_oao
+        procedure :: apply_static_inverse => apply_static_inverse_oao
+        procedure :: build_exponential_sum
+        procedure :: level_shifted_weights
+        procedure :: exponential_sum_x
     end type
 
     ! define module procedures for different spin cases
@@ -78,6 +84,11 @@ contains
         ! Hessian linear transformation of the object return an error when called, so
         ! that only the density QN factory can build on it
         !
+        use opentrustregion_core, only: obj_func_type, update_orbs_type, &
+                                        solver_state_type
+        use otr_common, only: evaluate_dm_cs_type, evaluate_dm_os_type, &
+                              extension_solver_settings_type
+
         real(rp), intent(inout), target, contiguous :: dm_ao(:, :)
         real(rp), intent(in) :: ao_overlap(:, :)
         integer(ip), intent(in) :: n_particle, n_ao
@@ -118,6 +129,11 @@ contains
         ! Hessian linear transformation of the object return an error when called, so
         ! that only the density QN factory can build on it
         !
+        use opentrustregion_core, only: obj_func_type, update_orbs_type, &
+                                        solver_state_type
+        use otr_common, only: evaluate_dm_cs_type, evaluate_dm_os_type, &
+                              extension_solver_settings_type
+
         real(rp), intent(inout), target, contiguous :: dm_ao(:, :, :)
         real(rp), intent(in) :: ao_overlap(:, :)
         integer(ip), intent(in) :: n_particle, n_ao
@@ -149,10 +165,13 @@ contains
         ! function of either shell, if one is given, wires the solver settings with it
         ! and returns its orbital updating function and objective function
         !
-        use opentrustregion_core, only: verbosity_warning
-        use otr_common, only: extension_type, provided_roles_type, &
-                              compute_sqrt_and_inv_sqrt, update_orbs_callback, &
-                              obj_func_callback, evaluate_dm_missing_warning_msg
+        use opentrustregion_core, only: verbosity_warning, obj_func_type, &
+                                        update_orbs_type, solver_state_type, &
+                                        add_error_origin
+        use otr_common, only: &
+            extension_type, provided_roles_type, compute_sqrt_and_inv_sqrt, &
+            update_orbs_callback, obj_func_callback, evaluate_dm_missing_warning_msg, &
+            evaluate_dm_cs_type, evaluate_dm_os_type, extension_solver_settings_type
 
         real(rp), intent(inout), target, contiguous :: dm_ao(:, :, :)
         real(rp), intent(in) :: ao_overlap(:, :)
@@ -255,6 +274,7 @@ contains
         ! this subroutine performs a sanity check for OAO input parameters
         !
         use opentrustregion_core, only: verbosity_error
+        use otr_common, only: check_static_hess_eigen
 
         type(oao_settings_type), intent(inout) :: settings
         integer(ip), intent(in) :: dm_ao_shape(3), ao_overlap_shape(2), n_particle, n_ao
@@ -305,11 +325,14 @@ contains
             return
         end if
 
-        ! convert the option of the eigendecomposition of the static part of the
-        ! Hessian to lowercase and check it, by default the diagonal approximation,
-        ! since the exact eigendecomposition is dense and would prevent the sparsity
-        ! the OAO basis is meant for
-        call check_static_hess_eigen(settings, "diagonal", error)
+        ! convert the option for the static part of the Hessian to lowercase and check
+        ! it, by default a sum of exponentials which replaces the inverse of the static
+        ! part and needs no eigendecomposition, since the exact eigendecomposition is
+        ! dense and would prevent the sparsity the OAO basis is meant for, while the
+        ! diagonal approximation needs several times as many micro-iterations
+        call check_static_hess_eigen( &
+            settings, [character(len=15) :: "exponential_sum", "diagonal", "exact"], &
+            error)
 
     end subroutine oao_sanity_check
 
@@ -317,6 +340,9 @@ contains
         !
         ! this function defines the energy evaluation in the OAO basis
         !
+        use opentrustregion_core, only: add_error_origin
+        use otr_common, only: invoke_evaluate_dm_cs, invoke_evaluate_dm_os, &
+                              max_orbital_rotation
         use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_positive_inf
 
         class(oao_type), intent(inout) :: self
@@ -366,7 +392,9 @@ contains
         ! this function defines the energy, gradient, and Hessian diagonal evaluation
         ! and the Hessian linear transformation in the OAO basis
         !
-        use otr_common, only: hess_x_callback
+        use opentrustregion_core, only: hess_x_type
+        use otr_common, only: hess_x_callback, invoke_evaluate_dm_cs, &
+                              invoke_evaluate_dm_os
 
         class(oao_type), intent(inout) :: self
         real(rp), intent(in), target :: kappa(:)
@@ -445,6 +473,9 @@ contains
         ! matrix response to the trial vector, projected onto the occupied-virtual and
         ! virtual-occupied subspace
         !
+        use otr_common, only: invoke_get_response_cs, invoke_get_response_os, &
+                              orbital_energy_scale
+
         class(oao_type), intent(inout) :: self
         real(rp), intent(in), target :: x(:)
         real(rp), intent(out), target :: hess_x(:)
@@ -515,7 +546,7 @@ contains
         ! projected anyways and the full projection can prevent some numerical leakage
         ! into the redundant subspace, and pack and scale the Hessian linear
         ! transformation
-        scale = merge(4.0_rp, 2.0_rp, self%n_particle == 1)
+        scale = orbital_energy_scale(self%n_particle)
         hess_x = pack_add_transpose(project_ov( &
             hess_x_full + fock_response, self%dm_oao), scale, -scale, self%n_param)
         deallocate(fock_response, hess_x_full)
@@ -566,6 +597,8 @@ contains
         ! this subroutine moves the current orbitals by the orbital rotation kappa,
         ! updating the density matrix in the AO and in the OAO basis
         !
+        use opentrustregion_core, only: add_error_origin
+
         class(oao_type), intent(inout) :: self
         real(rp), intent(in) :: kappa(:)
         integer(ip), intent(out) :: error
@@ -671,9 +704,10 @@ contains
         ! virtual subspaces even though occupied-occupied and virtual-virtual parts of
         ! the Fock matrix are not individually diagonal in the OAO basis; the diagonal
         ! approximation of the static part needs no eigendecomposition, since its
-        ! eigenbasis is the OAO basis
+        ! eigenbasis is the OAO basis, while the exponential sum is built instead of
+        ! one
         !
-        use opentrustregion_core, only: verbosity_error
+        use opentrustregion_core, only: verbosity_error, add_error_origin
 
         class(oao_type), intent(inout) :: self
         integer(ip), intent(out) :: error
@@ -692,6 +726,14 @@ contains
         ! eigendecomposition is up to date
         if (self%settings%static_hess_eigen == "diagonal" .or. &
             .not. self%hess_eigen_stale) return
+
+        ! build the exponential sum in place of the eigendecomposition
+        if (self%settings%static_hess_eigen == "exponential_sum") then
+            call self%build_exponential_sum(error)
+            call add_error_origin(error, self%error_origin, self%settings)
+            if (error == 0) self%hess_eigen_stale = .false.
+            return
+        end if
 
         ! number of AOs and particles
         n_ao = self%n_ao
@@ -741,43 +783,39 @@ contains
         ! this function rotates a packed antisymmetric orbital-rotation vector into the
         ! eigenbasis of the cached static Hessian part, one particle channel at a time,
         ! and returns it unchanged for the diagonal approximation of the static part,
-        ! whose eigenbasis is the OAO basis
+        ! whose eigenbasis is the OAO basis, and for the exponential sum, which is
+        ! applied in it
         !
         class(oao_type), intent(in) :: self
         real(rp), intent(in) :: vector(:)
         real(rp), allocatable :: rotated(:)
 
-        integer(ip) :: n_ao, n_particle, i
-        real(rp), allocatable :: full(:, :, :), temp(:, :)
-        external :: dgemm
+        integer(ip) :: i
+        real(rp), allocatable :: full(:, :, :), rotated_full(:, :, :)
 
-        ! the diagonal approximation is diagonal in the OAO basis
-        if (self%settings%static_hess_eigen == "diagonal") then
+        ! the diagonal approximation is diagonal in the OAO basis and the exponential
+        ! sum applied in it
+        if (self%settings%static_hess_eigen == "diagonal" .or. &
+            self%settings%static_hess_eigen == "exponential_sum") then
             rotated = vector
             return
         end if
 
-        ! number of AOs and particles
-        n_ao = self%n_ao
-        n_particle = self%n_particle
-
         ! unpack vector
-        full = unpack_asymm(vector, n_particle, n_ao)
+        full = unpack_asymm(vector, self%n_particle, self%n_ao)
 
-        ! rotate each particle channel by the cached eigenvectors, back into the
-        ! unpacked vector
-        allocate(temp(n_ao, n_ao))
-        do i = 1, n_particle
-            call dgemm("T", "N", n_ao, n_ao, n_ao, 1.0_rp, self%hess_eigvecs(:, :, i), &
-                       n_ao, full(:, :, i), n_ao, 0.0_rp, temp, n_ao)
-            call dgemm("N", "N", n_ao, n_ao, n_ao, 1.0_rp, temp, n_ao, &
-                       self%hess_eigvecs(:, :, i), n_ao, 0.0_rp, full(:, :, i), n_ao)
+        ! rotate each particle channel by the cached eigenvectors U, forming the upper
+        ! triangle of U^T X U
+        allocate(rotated_full, mold=full)
+        do i = 1, self%n_particle
+            call congruence_upper("T", self%hess_eigvecs(:, :, i), full(:, :, i), &
+                                  1.0_rp, 0.0_rp, rotated_full(:, :, i))
         end do
-        deallocate(temp)
+        deallocate(full)
 
         ! pack vector
-        rotated = pack_asymm(full, self%n_param)
-        deallocate(full)
+        rotated = pack_asymm(rotated_full, self%n_param)
+        deallocate(rotated_full)
 
     end function rotate_to_hess_eigenbasis_oao
 
@@ -787,22 +825,25 @@ contains
         ! the eigenbasis of the cached static Hessian part, one particle channel at a
         ! time, and, for the diagonal approximation of the static part, whose
         ! eigenbasis is the OAO basis, projects it onto the occupied-virtual and
-        ! virtual-occupied subspace instead
+        ! virtual-occupied subspace instead, which the exponential sum, for which the
+        ! vector is returned unchanged, never leaves
         !
         class(oao_type), intent(in) :: self
         real(rp), intent(in) :: vector(:)
         real(rp), allocatable :: rotated(:)
 
-        integer(ip) :: n_ao, n_particle, i
-        real(rp), allocatable :: full(:, :, :), temp(:, :)
-        external :: dgemm
+        integer(ip) :: i
+        real(rp), allocatable :: full(:, :, :), rotated_full(:, :, :)
 
-        ! number of AOs and particles
-        n_ao = self%n_ao
-        n_particle = self%n_particle
+        ! the exponentials commute with the density matrix, so that the exponential sum
+        ! introduces no redundant rotations
+        if (self%settings%static_hess_eigen == "exponential_sum") then
+            rotated = vector
+            return
+        end if
 
         ! unpack vector
-        full = unpack_asymm(vector, n_particle, n_ao)
+        full = unpack_asymm(vector, self%n_particle, self%n_ao)
 
         ! the diagonal approximation scales every OAO pair on its own, and the OAOs,
         ! unlike the exact eigenvectors, are neither occupied nor virtual, so the
@@ -814,20 +855,18 @@ contains
             return
         end if
 
-        ! rotate each particle channel by the cached eigenvectors, back into the
-        ! unpacked vector
-        allocate(temp(n_ao, n_ao))
-        do i = 1, n_particle
-            call dgemm("N", "N", n_ao, n_ao, n_ao, 1.0_rp, self%hess_eigvecs(:, :, i), &
-                       n_ao, full(:, :, i), n_ao, 0.0_rp, temp, n_ao)
-            call dgemm("N", "T", n_ao, n_ao, n_ao, 1.0_rp, temp, n_ao, &
-                       self%hess_eigvecs(:, :, i), n_ao, 0.0_rp, full(:, :, i), n_ao)
+        ! rotate each particle channel by the cached eigenvectors U, forming the upper
+        ! triangle of U X U^T
+        allocate(rotated_full, mold=full)
+        do i = 1, self%n_particle
+            call congruence_upper("N", self%hess_eigvecs(:, :, i), full(:, :, i), &
+                                  1.0_rp, 0.0_rp, rotated_full(:, :, i))
         end do
-        deallocate(temp)
+        deallocate(full)
 
         ! pack vector
-        rotated = pack_asymm(full, self%n_param)
-        deallocate(full)
+        rotated = pack_asymm(rotated_full, self%n_param)
+        deallocate(rotated_full)
 
     end function rotate_from_hess_eigenbasis_oao
 
@@ -835,15 +874,19 @@ contains
         !
         ! this function returns the pairwise sums of the cached static-Hessian-part
         ! eigenvalues, packed in the same order as h_diag, or h_diag itself for the
-        ! diagonal approximation of the static part
+        ! diagonal approximation of the static part and for the exponential sum, with
+        ! which only the extra trial vectors use eigenvalues, those of this
+        ! approximation
         !
         class(oao_type), intent(in) :: self
         real(rp), allocatable :: eigval_pairs(:)
 
         integer(ip) :: n_ao, n_particle, i, j, k, idx
 
-        ! the diagonal approximation is its own eigenvalues
-        if (self%settings%static_hess_eigen == "diagonal") then
+        ! the diagonal approximation, which the exponential sum also uses here, is its
+        ! own eigenvalues
+        if (self%settings%static_hess_eigen == "diagonal" .or. &
+            self%settings%static_hess_eigen == "exponential_sum") then
             eigval_pairs = self%h_diag
             return
         end if
@@ -904,10 +947,12 @@ contains
         ! determine which eigenvectors span the occupied space; the eigenspaces of the
         ! static Hessian part coincide with the occupied and virtual subspaces, so the
         ! density matrix expectation value of each eigenvector is either one or zero,
-        ! while the eigenvectors of the diagonal approximation, the OAOs, are assigned
-        ! to the subspace their density matrix expectation value is closer to
+        ! while the eigenvectors of the diagonal approximation, the OAOs, which the
+        ! exponential sum also uses here, are assigned to the subspace their density
+        ! matrix expectation value is closer to
         allocate(is_occupied(n_ao, n_particle))
-        if (self%settings%static_hess_eigen == "diagonal") then
+        if (self%settings%static_hess_eigen == "diagonal" .or. &
+            self%settings%static_hess_eigen == "exponential_sum") then
             do k = 1, n_particle
                 do i = 1, n_ao
                     is_occupied(i, k) = self%dm_oao(i, i, k) > 0.5_rp
@@ -946,7 +991,384 @@ contains
         ! remaining eigenvalue pairs
         call self%fill_extra_trial_vectors(eigval_pairs, trial_vectors)
 
+        ! discard the redundant rotations of the OAO pairs, which rotating the vectors
+        ! out of the eigenbasis only does for the diagonal approximation
+        if (self%settings%static_hess_eigen == "exponential_sum") then
+            do i = 1, size(trial_vectors, 2, kind=ip)
+                trial_vectors(:, i) = pack_add_transpose(project_ov( &
+                    unpack_asymm(trial_vectors(:, i), n_particle, n_ao), self%dm_oao), &
+                    1.0_rp, -1.0_rp, self%n_param)
+            end do
+        end if
+
     end subroutine get_extra_trial_vectors_oao
+
+    function apply_static_inverse_oao(self, vector, level_shift) result(scaled)
+        !
+        ! this function applies the inverse of the static part of the Hessian,
+        ! level-shifted or, without a level shift, in its positive-definite form, to a
+        ! vector, in the OAO basis as the exponential sum, whose exponentials have to
+        ! be up to date, and otherwise as every orbital basis in its eigenbasis
+        !
+        use otr_common, only: apply_static_inverse_orbital_basis
+
+        class(oao_type), intent(in) :: self
+        real(rp), intent(in) :: vector(:)
+        real(rp), intent(in), optional :: level_shift
+        real(rp), allocatable :: scaled(:)
+
+        if (self%settings%static_hess_eigen == "exponential_sum") then
+            scaled = self%exponential_sum_x(vector, &
+                                            self%level_shifted_weights(level_shift))
+        else
+            scaled = apply_static_inverse_orbital_basis(self, vector, level_shift)
+        end if
+
+    end function apply_static_inverse_oao
+
+    subroutine build_exponential_sum(self, error)
+        !
+        ! this subroutine builds the exponential sum which replaces the inverse of the
+        ! static part of the Hessian for the orbital energy differences x of the
+        ! current density, with the constant c, the weights w_k, the exponents t_k and
+        ! the lowest difference x_0 over all particle channels,
+        !
+        !     1 / (x - x_0) ~ c + sum_k w_k exp(-t_k (x - x_0))
+        !
+        ! from products with the density and Fock matrices alone: the extremal orbital
+        ! energies of the occupied and the virtual space give the range of the
+        ! differences, for which the exponents, weights and constant are chosen, and
+        ! the exponentials exp(-t_k B) of every particle channel of
+        !
+        !     B = A - m (I - 2D) - x_0 / 2 I
+        !
+        ! the virtual-virtual minus the occupied-occupied part of the Fock matrix A
+        ! shifted by the midpoint m of the gap of the channel and by x_0, so that its
+        ! eigenvalues are not negative, those of the exponentials between zero and one,
+        ! and the sum of those of an occupied and a virtual orbital is x - x_0; every
+        ! exponential is a power of that with the smallest exponent
+        !
+        use otr_common, only: matrix_exponential
+
+        class(oao_type), intent(inout) :: self
+        integer(ip), intent(out) :: error
+
+        integer(ip) :: n_ao, n_occ, n_terms, i, j, k
+        real(rp) :: occ_limits(2), virt_limits(2), largest_energy_diff
+        real(rp), allocatable :: midpoints(:), shifted(:, :), temp(:, :)
+        logical, allocatable :: has_params(:)
+        external :: dgemm
+
+        ! initialize error flag
+        error = 0
+
+        ! number of AOs
+        n_ao = self%n_ao
+
+        ! range of the orbital energy differences over all particle channels and
+        ! midpoint of the gap of every channel, from the extremal eigenvalues of the
+        ! virtual-virtual minus the occupied-occupied part of the Fock matrix in the
+        ! occupied space, minus the orbital energies, and in the virtual space; a
+        ! channel without occupied or virtual orbitals has no rotations
+        allocate(midpoints(self%n_particle), has_params(self%n_particle))
+        self%lowest_energy_diff = huge(1.0_rp)
+        largest_energy_diff = 0.0_rp
+        do i = 1, self%n_particle
+            n_occ = nint(sum([(self%dm_oao(j, j, i), j=1, n_ao)]), kind=ip)
+            has_params(i) = n_occ > 0 .and. n_occ < n_ao
+            if (.not. has_params(i)) cycle
+            call get_extremal_eigvals(self%fock_static(:, :, i), self%dm_oao(:, :, i), &
+                                      n_occ, .true., occ_limits, self%settings, error)
+            if (error /= 0) return
+            call get_extremal_eigvals(self%fock_static(:, :, i), self%dm_oao(:, :, i), &
+                                      n_ao - n_occ, .false., virt_limits, &
+                                      self%settings, error)
+            if (error /= 0) return
+            midpoints(i) = 0.5_rp * (virt_limits(1) - occ_limits(1))
+            self%lowest_energy_diff = min(self%lowest_energy_diff, &
+                                          occ_limits(1) + virt_limits(1))
+            largest_energy_diff = max(largest_energy_diff, &
+                                      occ_limits(2) + virt_limits(2))
+        end do
+        if (.not. any(has_params)) self%lowest_energy_diff = 0.0_rp
+
+        ! exponents, weights and constant for the differences minus the level shift,
+        ! which reach up to the largest difference without a level shift or, if the
+        ! lowest difference is negative and bounds the level shift, up to the distance
+        ! between the two
+        call get_exponential_sum( &
+            largest_energy_diff - min(self%lowest_energy_diff, 0.0_rp), &
+            self%exponents, self%exponential_weights, self%exponential_constant)
+        n_terms = size(self%exponents, kind=ip)
+
+        ! form the exponentials of every particle channel, that with the smallest
+        ! exponent by the Taylor expansion and the others by repeatedly squaring it;
+        ! those of a channel without rotations are left zero
+        if (allocated(self%exponentials)) deallocate(self%exponentials)
+        allocate(self%exponentials(n_ao, n_ao, self%n_particle, n_terms))
+        allocate(temp(n_ao, n_ao))
+        self%exponentials = 0.0_rp
+        do i = 1, self%n_particle
+            if (.not. has_params(i)) cycle
+
+            ! shift by the midpoint of the gap, with opposite signs in the occupied and
+            ! the virtual space, and by half of the lowest difference
+            shifted = self%fock_static(:, :, i) + &
+                      2.0_rp * midpoints(i) * self%dm_oao(:, :, i)
+            do j = 1, n_ao
+                shifted(j, j) = shifted(j, j) - midpoints(i) - &
+                                0.5_rp * self%lowest_energy_diff
+            end do
+
+            ! exponential with the smallest exponent
+            shifted = matrix_exponential(-self%exponents(n_terms) * shifted, &
+                                         self%settings, error)
+            if (error /= 0) return
+            self%exponentials(:, :, i, n_terms) = shifted
+
+            ! every further exponential by squaring the one before
+            do k = n_terms - 1, 1, -1
+                do j = 1, n_exponent_squarings
+                    call dgemm("N", "N", n_ao, n_ao, n_ao, 1.0_rp, shifted, n_ao, &
+                               shifted, n_ao, 0.0_rp, temp, n_ao)
+                    shifted = temp
+                end do
+                self%exponentials(:, :, i, k) = shifted
+            end do
+        end do
+
+    end subroutine build_exponential_sum
+
+    function level_shifted_weights(self, level_shift) result(weights)
+        !
+        ! this function returns the weights of the constant and of every exponential of
+        ! the exponential sum for the inverse of the static part of the Hessian with
+        ! the given level shift, which only multiplies those of the exponentials by
+        ! exp(t_k (mu - x_0)), with the level shift mu as an orbital energy and the
+        ! lowest orbital energy difference x_0, or without one for its
+        ! positive-definite form, the inverse without a level shift; the level shift is
+        ! bounded by x_0, above which the inverse would be indefinite, so that all
+        ! weights are positive and at most those of the sum itself and the inverse
+        ! stays positive definite
+        !
+        use otr_common, only: orbital_energy_scale
+
+        class(oao_type), intent(in) :: self
+        real(rp), intent(in), optional :: level_shift
+        real(rp), allocatable :: weights(:)
+
+        real(rp) :: shell_scale, energy_shift
+
+        ! scaling factor between orbital energy differences and eigenvalues for closed-
+        ! and open-shell systems
+        shell_scale = orbital_energy_scale(self%n_particle)
+
+        ! level shift as an orbital energy, bounded by the lowest difference
+        energy_shift = 0.0_rp
+        if (present(level_shift)) energy_shift = level_shift / shell_scale
+        energy_shift = min(energy_shift, self%lowest_energy_diff)
+
+        ! weights of the constant and the exponentials for the scaled static part
+        weights = [self%exponential_constant, self%exponential_weights * &
+                   exp(self%exponents * (energy_shift - self%lowest_energy_diff))] / &
+                  shell_scale
+
+    end function level_shifted_weights
+
+    function exponential_sum_x(self, vector, weights) result(sum_x)
+        !
+        ! this function applies the sum over the exponentials M_k with the given
+        ! weights, the first of which is that of the constant, to a packed
+        ! antisymmetric vector X, w_0 X + sum_k w_k M_k X M_k, where exponentials whose
+        ! weight vanishes are left out; the result is antisymmetric as well, so that
+        ! only its upper triangle is formed
+        !
+        class(oao_type), intent(in) :: self
+        real(rp), intent(in) :: vector(:), weights(:)
+        real(rp), allocatable :: sum_x(:)
+
+        integer(ip) :: i, k
+        real(rp), allocatable :: x_full(:, :, :), sum_full(:, :, :)
+
+        ! the constant only scales the vector
+        sum_x = weights(1) * vector
+        if (all(weights(2:) == 0.0_rp)) return
+
+        ! add the upper triangle of M_k X M_k for every particle channel and
+        ! exponential
+        x_full = unpack_asymm(vector, self%n_particle, self%n_ao)
+        allocate(sum_full, mold=x_full)
+        sum_full = 0.0_rp
+        do k = 1, size(self%exponents, kind=ip)
+            if (weights(k + 1) == 0.0_rp) cycle
+            do i = 1, self%n_particle
+                call congruence_upper("N", self%exponentials(:, :, i, k), &
+                                      x_full(:, :, i), weights(k + 1), 1.0_rp, &
+                                      sum_full(:, :, i))
+            end do
+        end do
+        deallocate(x_full)
+        sum_x = sum_x + pack_asymm(sum_full, self%n_param)
+
+    end function exponential_sum_x
+
+    subroutine get_exponential_sum(largest, exponents, weights, constant)
+        !
+        ! this subroutine returns the exponents t_k and weights w_k, in order of
+        ! decreasing exponents, and the constant c of the sum
+        !
+        !     1 / x ~ c + sum_k w_k exp(-t_k x)
+        !
+        ! for x between the smallest orbital energy difference resolved and the given
+        ! largest one, with a relative error of up to about 12 %; below this range, it
+        ! stays finite, as a preconditioner should; it is the trapezoidal rule for the
+        ! integral of exp(-t x) over the logarithm of t, whose points have a fixed
+        ! ratio r and whose weights are ln(r) t_k: the exponents start where the
+        ! exponential of a larger one has decayed for the smallest difference, and end
+        ! where that of a smaller one hardly varies up to the largest one, so that all
+        ! of these are replaced by their values at a single point of the range, the
+        ! constant; the positions of the first exponent and of this point minimize the
+        ! largest relative error over all ranges, which a smaller position of the last
+        ! exponent would only reduce slightly, at the cost of further exponentials
+        !
+        use otr_common, only: min_orbital_energy_diff
+
+        real(rp), intent(in) :: largest
+        real(rp), allocatable, intent(out) :: exponents(:), weights(:)
+        real(rp), intent(out) :: constant
+
+        real(rp), parameter :: ratio = 2.0_rp**n_exponent_squarings, &
+                               first_position = 0.8_rp, last_position = 0.65_rp, &
+                               constant_position = 0.7_rp
+        real(rp) :: exponent, weight
+
+        ! exponents down to the first one whose exponential hardly varies, but at least
+        ! one
+        exponent = first_position / min_orbital_energy_diff
+        exponents = [exponent]
+        do while (exponent / ratio * largest > last_position)
+            exponent = exponent / ratio
+            exponents = [exponents, exponent]
+        end do
+        weights = log(ratio) * exponents
+
+        ! replace the exponentials of all smaller exponents by their values at a point
+        ! of the range, until these no longer contribute
+        constant = 0.0_rp
+        do
+            exponent = exponent / ratio
+            weight = log(ratio) * exponent
+            if (weight <= epsilon(1.0_rp) * constant) exit
+            constant = constant + weight * exp(-exponent * constant_position * largest)
+        end do
+
+    end subroutine get_exponential_sum
+
+    subroutine get_extremal_eigvals(matrix, dm, n_sub, occupied, eigvals, settings, &
+                                    error)
+        !
+        ! this subroutine returns the lowest and the highest eigenvalue of a symmetric
+        ! matrix which commutes with a density matrix within the occupied or the
+        ! virtual space of that density matrix, whose dimension is given, from the
+        ! Lanczos method, which only needs products of both matrices with vectors; the
+        ! highest eigenvalue only enters the range of the exponential sum, so that the
+        ! iterations end once the lowest one is converged
+        !
+        use opentrustregion_core, only: settings_type, symm_mat_diag
+
+        real(rp), intent(in) :: matrix(:, :), dm(:, :)
+        integer(ip), intent(in) :: n_sub
+        logical, intent(in) :: occupied
+        real(rp), intent(out) :: eigvals(2)
+        class(settings_type), intent(in) :: settings
+        integer(ip), intent(out) :: error
+
+        ! largest number of iterations, number of iterations between convergence checks
+        ! and largest error of the lowest eigenvalue, in Hartree, which is far below
+        ! the smallest orbital energy difference the exponential sum resolves
+        integer(ip), parameter :: max_lanczos_iter = 100, lanczos_check_interval = 10
+        real(rp), parameter :: lanczos_thresh = 0.02_rp
+
+        real(rp), parameter :: golden_ratio = 0.5_rp * (1.0_rp + sqrt(5.0_rp))
+        integer(ip) :: n, n_iter, i
+        real(rp) :: norm
+        real(rp), allocatable :: vector(:), previous(:), product(:), &
+                                 tridiagonal(:, :), ritz_vals(:), ritz_vecs(:, :)
+        real(rp), external :: ddot, dnrm2
+        external :: dgemv, daxpy
+
+        ! initialize error flag
+        error = 0
+
+        ! start from a vector in the space without any regularity a symmetry of the
+        ! molecule could make orthogonal to an eigenvector, which is the same for every
+        ! call and leaves the random numbers of the solver alone
+        n = size(matrix, 1, kind=ip)
+        n_iter = min(n_sub, max_lanczos_iter)
+        allocate(product(n), previous(n), tridiagonal(n_iter, n_iter))
+        vector = [(modulo(real(i, kind=rp) * golden_ratio, 1.0_rp) - 0.5_rp, i=1, n)]
+        call project(vector)
+        vector = vector / dnrm2(n, vector, 1_ip)
+        previous = 0.0_rp
+        tridiagonal = 0.0_rp
+        norm = 0.0_rp
+
+        ! build the tridiagonal matrix of the Lanczos vectors, whose loss of
+        ! orthogonality only repeats converged eigenvalues
+        do i = 1, n_iter
+            ! orthogonalize the product with the last vector against the last two and
+            ! remove the rounding errors outside of the space
+            call dgemv("N", n, n, 1.0_rp, matrix, n, vector, 1_ip, 0.0_rp, product, &
+                       1_ip)
+            tridiagonal(i, i) = ddot(n, vector, 1_ip, product, 1_ip)
+            call daxpy(n, -tridiagonal(i, i), vector, 1_ip, product, 1_ip)
+            call daxpy(n, -norm, previous, 1_ip, product, 1_ip)
+            call project(product)
+            norm = dnrm2(n, product, 1_ip)
+
+            ! extremal eigenvalues of the tridiagonal matrix at every check, at the
+            ! last iteration and if the vectors span an invariant space, until the
+            ! residual norm of the lowest one, which bounds its error, is small
+            if (modulo(i, lanczos_check_interval) == 0 .or. i == n_iter .or. &
+                norm < lanczos_thresh) then
+                allocate(ritz_vals(i), ritz_vecs(i, i))
+                call symm_mat_diag(tridiagonal(:i, :i), ritz_vals, ritz_vecs, &
+                                   settings, error)
+                if (error /= 0) return
+                eigvals = [ritz_vals(1), ritz_vals(i)]
+                if (norm * abs(ritz_vecs(i, 1)) < lanczos_thresh) return
+                deallocate(ritz_vals, ritz_vecs)
+            end if
+            if (i == n_iter) return
+
+            ! next vector
+            tridiagonal(i, i + 1) = norm
+            tridiagonal(i + 1, i) = norm
+            previous = vector
+            vector = product / norm
+        end do
+
+    contains
+
+        subroutine project(x)
+            !
+            ! this subroutine projects a vector onto the occupied or the virtual space
+            !
+            real(rp), intent(inout) :: x(:)
+
+            real(rp), allocatable :: occupied_x(:)
+
+            allocate(occupied_x(n))
+            call dgemv("N", n, n, 1.0_rp, dm, n, x, 1_ip, 0.0_rp, occupied_x, 1_ip)
+            if (occupied) then
+                x = occupied_x
+            else
+                x = x - occupied_x
+            end if
+
+        end subroutine project
+
+    end subroutine get_extremal_eigvals
 
     subroutine rotate_dm_ao(kappa, dm_oao, s_inv_sqrt, rot_dm_ao, settings, error, &
                             rot_dm_oao)
@@ -955,6 +1377,7 @@ contains
         ! orbital rotation kappa, transformed to the AO basis by the inverse square
         ! root of the AO overlap matrix
         !
+        use opentrustregion_core, only: settings_type
         use otr_common, only: matrix_exponential
 
         real(rp), intent(in) :: kappa(:), dm_oao(:, :, :), s_inv_sqrt(:, :)
@@ -1306,5 +1729,47 @@ contains
         end do
 
     end function pack_add_transpose
+
+    subroutine congruence_upper(trans, transformation, matrix, alpha, beta, congruence)
+        !
+        ! this subroutine forms the upper triangle of alpha op(T) X op(T)^T + beta C in
+        ! C for a transformation T, with op(T) = T for trans = "N" and op(T) = T^T for
+        ! trans = "T", and an antisymmetric or symmetric matrix X, so that the result
+        ! is antisymmetric or symmetric as well and its upper triangle determines it;
+        ! the lower triangle of C is left partly overwritten
+        !
+        character(len=1), intent(in) :: trans
+        real(rp), intent(in), contiguous :: transformation(:, :), matrix(:, :)
+        real(rp), intent(in) :: alpha, beta
+        real(rp), intent(inout), contiguous :: congruence(:, :)
+
+        ! number of blocks of columns in which the second product is formed down to the
+        ! last row of the upper triangle in the block, which saves almost half of its
+        ! operations
+        integer(ip), parameter :: n_triangle_blocks = 8
+
+        integer(ip) :: n, width, first, last
+        real(rp), allocatable :: temp(:, :)
+        external :: dgemm
+
+        ! size of the matrices
+        n = size(matrix, 1, kind=ip)
+
+        ! product of X and op(T)^T
+        allocate(temp(n, n))
+        call dgemm("N", merge("T", "N", trans == "N"), n, n, n, 1.0_rp, matrix, n, &
+                   transformation, n, 0.0_rp, temp, n)
+
+        ! product of op(T) and the above in blocks of columns down to the last row of
+        ! the upper triangle in the block, of which op(T) only enters the first rows
+        width = (n - 1) / n_triangle_blocks + 1
+        do first = 1, n, width
+            last = min(first + width - 1, n)
+            call dgemm(trans, "N", last, last - first + 1, n, alpha, transformation, &
+                       n, temp(:, first:last), n, beta, congruence(:, first:last), n)
+        end do
+        deallocate(temp)
+
+    end subroutine congruence_upper
 
 end module otr_oao

@@ -14,7 +14,7 @@ module otr_density_qn_test_reference
     use test_reference, only: is_close
     use, intrinsic :: iso_c_binding, only: &
         c_bool, c_char, c_ptr, c_funptr, c_f_procpointer, c_associated, c_intptr_t, &
-        c_null_char, c_null_funptr, c_null_ptr, c_int8_t, c_sizeof
+        c_null_char, c_null_funptr, c_null_ptr, c_loc, c_sizeof
 
     implicit none
 
@@ -22,8 +22,8 @@ module otr_density_qn_test_reference
     ! than the defaults in the fields of density QN
     type(density_qn_settings_type), parameter :: ref_density_qn_settings = &
         density_qn_settings_type(orbital_settings_type=ref_orbital_settings, &
-                                 history_on_disk=.true., precond_response=.false., &
-                                 qn_method="sym_arh")
+                                 history_on_disk=.true., qn_method="sym_arh", &
+                                 precond_hess="static")
 
     ! warning the C factory prints for density QN settings that were not initialized,
     ! as a null-terminated string for the C integration tests
@@ -366,16 +366,16 @@ contains
         if (len(name) == 0) then
             values_out%initialized = .true.
             values_out%history_on_disk = ref_density_qn_settings%history_on_disk
-            values_out%precond_response = ref_density_qn_settings%precond_response
         else
             values_out%initialized = name == "initialized"
             values_out%history_on_disk = name == "history_on_disk"
-            values_out%precond_response = name == "precond_response"
         end if
 
-        ! set integer and keyword
+        ! set integer and keywords
         values_out%verbose = int(ref_density_qn_settings%verbose, kind=c_ip)
         values_out%qn_method = ref_character_to_c(ref_density_qn_settings%qn_method)
+        values_out%precond_hess = &
+            ref_character_to_c(ref_density_qn_settings%precond_hess)
 
     end subroutine get_reference_density_qn_values
 
@@ -388,20 +388,20 @@ contains
         ! tests need no values of their own
         !
         use otr_density_qn_c_interface, only: density_qn_settings_type_c
-        use test_reference, only: ref_character_from_c
+        use test_reference, only: ref_character_from_c, fill_bytes
 
         character(kind=c_char), intent(in) :: name_c(*)
         real(c_rp), intent(out) :: field_value
         character(kind=c_char), intent(out) :: keyword_c(kw_len + 1)
 
-        type(density_qn_settings_type_c) :: values
+        type(density_qn_settings_type_c), target :: values
 
         ! export reference values into settings filled with bytes that differ from
         ! both fills of the layout tests, so that a field the export does not set
         ! differs from what they read in both, and select field by name
         field_value = 0.0_c_rp
         keyword_c = c_null_char
-        values = transfer(spread(2_c_int8_t, 1, c_sizeof(values)), values)
+        call fill_bytes(c_loc(values), c_sizeof(values))
         call get_reference_density_qn_values(values)
         select case (ref_character_from_c(name_c))
         case ("logger")
@@ -412,12 +412,12 @@ contains
             field_value = merge(1.0_c_rp, 0.0_c_rp, values%initialized)
         case ("history_on_disk")
             field_value = merge(1.0_c_rp, 0.0_c_rp, values%history_on_disk)
-        case ("precond_response")
-            field_value = merge(1.0_c_rp, 0.0_c_rp, values%precond_response)
         case ("verbose")
             field_value = values%verbose
         case ("qn_method")
             keyword_c = values%qn_method
+        case ("precond_hess")
+            keyword_c = values%precond_hess
         end select
 
     end subroutine reference_density_qn_field
@@ -452,8 +452,7 @@ contains
         equal_density_qn = &
             lhs%orbital_settings_type == rhs%orbital_settings_type .and. &
             (lhs%history_on_disk .eqv. rhs%history_on_disk) .and. &
-            (lhs%precond_response .eqv. rhs%precond_response) .and. &
-            lhs%qn_method == rhs%qn_method
+            lhs%qn_method == rhs%qn_method .and. lhs%precond_hess == rhs%precond_hess
 
     end function equal_density_qn
 
@@ -483,9 +482,9 @@ contains
         equal_density_qn_c = &
             lhs_c%initialized .and. &
             (logical(lhs_c%history_on_disk) .eqv. rhs%history_on_disk) .and. &
-            (logical(lhs_c%precond_response) .eqv. rhs%precond_response) .and. &
             lhs_c%verbose == rhs%verbose .and. &
-            ref_character_from_c(lhs_c%qn_method) == trim(rhs%qn_method)
+            ref_character_from_c(lhs_c%qn_method) == trim(rhs%qn_method) .and. &
+            ref_character_from_c(lhs_c%precond_hess) == trim(rhs%precond_hess)
 
     end function equal_density_qn_c
 
