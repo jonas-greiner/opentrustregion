@@ -466,7 +466,7 @@ contains
         class(*), intent(in), pointer :: context
         logical :: test_passed
 
-        real(rp), allocatable :: dm_ao(:, :), response(:, :)
+        real(rp) :: dm_ao(n_ao, n_ao), response(n_ao, n_ao)
         integer(ip) :: error
 
         ! assume tests pass
@@ -479,9 +479,6 @@ contains
                 "closed-shell case provided"//message//" not associated with value."
             return
         end if
-
-        ! allocate arrays
-        allocate(dm_ao(n_ao, n_ao), response(n_ao, n_ao))
 
         ! generate random density matrix
         call random_number(dm_ao)
@@ -503,9 +500,6 @@ contains
             test_passed = .false.
         end if
 
-        ! deallocate arrays
-        deallocate(dm_ao, response)
-
     end function check_get_response_cs_funptr
 
     function check_get_response_os_funptr(get_response_funptr, test_name, message, &
@@ -521,7 +515,7 @@ contains
         class(*), intent(in), pointer :: context
         logical :: test_passed
 
-        real(rp), allocatable :: dm_ao(:, :, :), response(:, :, :)
+        real(rp) :: dm_ao(n_ao, n_ao, n_particle), response(n_ao, n_ao, n_particle)
         integer(ip) :: error
 
         ! assume tests pass
@@ -534,9 +528,6 @@ contains
                 "open-shell case provided"//message//" not associated with value."
             return
         end if
-
-        ! allocate arrays
-        allocate(dm_ao(n_ao, n_ao, n_particle), response(n_ao, n_ao, n_particle))
 
         ! generate random density matrix
         call random_number(dm_ao)
@@ -558,9 +549,6 @@ contains
             test_passed = .false.
         end if
 
-        ! deallocate arrays
-        deallocate(dm_ao, response)
-
     end function check_get_response_os_funptr
 
     function check_get_response_c_funptr(get_response_c_funptr, n_particle, test_name, &
@@ -578,7 +566,7 @@ contains
         logical :: test_passed
 
         procedure(get_response_c_type), pointer :: get_response_funptr_c
-        real(c_rp), allocatable :: dm_ao(:, :, :), response(:, :, :)
+        real(c_rp) :: dm_ao(n_ao, n_ao, n_particle), response(n_ao, n_ao, n_particle)
         character(len=:), allocatable :: shell
         integer(c_ip) :: error
 
@@ -598,9 +586,6 @@ contains
 
         ! convert to Fortran function pointer
         call c_f_procpointer(cptr=get_response_c_funptr, fptr=get_response_funptr_c)
-
-        ! allocate arrays
-        allocate(dm_ao(n_ao, n_ao, n_particle), response(n_ao, n_ao, n_particle))
 
         ! generate random density matrix
         call random_number(dm_ao)
@@ -622,9 +607,6 @@ contains
             test_passed = .false.
         end if
 
-        ! deallocate arrays
-        deallocate(dm_ao, response)
-
     end function check_get_response_c_funptr
 
     function check_obj_func_grad_funptr(obj_func_grad_funptr, test_name, message, &
@@ -641,8 +623,7 @@ contains
         class(*), intent(in), pointer :: context
         logical :: test_passed
 
-        real(rp), allocatable :: kappa(:), grad(:)
-        real(rp) :: func
+        real(rp) :: kappa(n_param), func, grad(n_param)
         integer(ip) :: error
 
         ! assume tests pass
@@ -655,9 +636,6 @@ contains
                 "provided"//message//" not associated with value."
             return
         end if
-
-        ! allocate arrays
-        allocate(kappa(n_param), grad(n_param))
 
         ! generate a random step, whose sum the mock returns as the energy and twice
         ! which as the gradient
@@ -680,9 +658,6 @@ contains
                 " failed: Energy or gradient returned"//message//" wrong."
         end if
 
-        ! deallocate arrays
-        deallocate(kappa, grad)
-
     end function check_obj_func_grad_funptr
 
     function check_obj_func_grad_c_funptr(obj_func_grad_c_funptr, test_name, message, &
@@ -700,8 +675,7 @@ contains
         logical :: test_passed
 
         procedure(obj_func_grad_c_type), pointer :: obj_func_grad_funptr
-        real(c_rp), allocatable :: kappa(:), grad(:)
-        real(c_rp) :: func
+        real(c_rp) :: kappa(n_param), func, grad(n_param)
         integer(c_ip) :: error
 
         ! assume tests pass
@@ -717,9 +691,6 @@ contains
 
         ! convert to Fortran function pointer
         call c_f_procpointer(cptr=obj_func_grad_c_funptr, fptr=obj_func_grad_funptr)
-
-        ! allocate arrays
-        allocate(kappa(n_param), grad(n_param))
 
         ! generate a random step, whose sum the mock returns as the energy and twice
         ! which as the gradient
@@ -741,9 +712,6 @@ contains
             write(stderr, *) "test_"//test_name// &
                 " failed: Energy or gradient returned"//message//" wrong."
         end if
-
-        ! deallocate arrays
-        deallocate(kappa, grad)
 
     end function check_obj_func_grad_c_funptr
 

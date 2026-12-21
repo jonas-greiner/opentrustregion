@@ -194,8 +194,8 @@ module c_interface
         real(c_rp) :: conv_tol, start_trust_radius, global_red_factor, local_red_factor
         integer(c_ip) :: n_random_trial_vectors, n_extra_trial_vectors, n_macro, &
                          n_micro, jacobi_davidson_start, seed, verbose
-        character(kind=c_char) :: subsystem_solver(kw_len + 1)
-        character(kind=c_char) :: trust_region_shape(kw_len + 1)
+        character(kind=c_char) :: subsystem_solver(kw_len + 1), &
+                                  trust_region_shape(kw_len + 1)
         type(stability_settings_type_c) :: stability_settings
         type(c_ptr) :: context
     end type
@@ -835,7 +835,6 @@ contains
             call copy_state_to_c(callbacks)
             call callbacks%logger(message_c, callbacks%host_context)
         end select
-        deallocate(message_c)
 
     end subroutine logger_f_wrapper
 

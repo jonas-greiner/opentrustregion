@@ -1176,11 +1176,13 @@ contains
         integer(ip), intent(out) :: n_terms
         logical, intent(out) :: kept(:)
 
-        real(rp) :: residual(size(steps, 1)), denominator
+        real(rp), allocatable :: residual(:)
+        real(rp) :: denominator
         integer(ip) :: n, j
         real(rp), external :: ddot, dnrm2
 
         n = size(steps, 1, kind=ip)
+        allocate(residual(n))
         n_terms = 0
         kept = .false.
         do j = 1, size(steps, 2, kind=ip)
@@ -1220,11 +1222,13 @@ contains
         integer(ip), intent(out) :: n_terms
         logical, intent(out) :: kept(:)
 
-        real(rp) :: model_step(size(steps, 1)), curvature, model_curvature
+        real(rp), allocatable :: model_step(:)
+        real(rp) :: curvature, model_curvature
         integer(ip) :: n, j
         real(rp), external :: ddot, dnrm2
 
         n = size(steps, 1, kind=ip)
+        allocate(model_step(n))
         n_terms = 0
         kept = .false.
         do j = 1, size(steps, 2, kind=ip)
@@ -1489,7 +1493,7 @@ contains
 
         ! fill the requested slots with the rotations belonging to the most negative
         ! remaining eigenvalue pairs, stopping as soon as none is negative any more
-        remaining_pairs = eigval_pairs
+        allocate(remaining_pairs, source=eigval_pairs)
         allocate(unit_vector(size(eigval_pairs)))
         do ivec = 1, size(trial_vectors, 2, kind=ip)
             min_idx = minloc(remaining_pairs, dim=1)
@@ -1582,8 +1586,6 @@ contains
         call dgemm("N", "T", n, n, n, 1.0_rp, scaled, n, eigvecs, n, 0.0_rp, &
                    inv_sqrtA, n)
 
-        deallocate(eigvecs, eigvals, scaled)
-
     end subroutine compute_sqrt_and_inv_sqrt
 
     subroutine compute_inv_sqrt_near_identity(A, inv_sqrtA, settings, error)
@@ -1614,7 +1616,7 @@ contains
         n = size(A, 1)
 
         ! perturbation from the identity
-        e = A
+        allocate(e, source=A)
         do i = 1, n
             e(i, i) = e(i, i) - 1.0_rp
         end do
@@ -1719,7 +1721,6 @@ contains
             call dgemm("N", "N", n, n, n, 1.0_rp, expA, n, expA, n, 0.0_rp, tmp, n)
             expA = tmp
         end do
-        deallocate(tmp)
 
     end function matrix_exponential
 

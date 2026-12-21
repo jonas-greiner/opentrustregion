@@ -48,7 +48,7 @@ contains
         class(*), intent(in), pointer :: context
         logical :: test_passed
 
-        real(rp), allocatable :: geodesic(:), tangent_vector(:), expected(:)
+        real(rp) :: geodesic(n_param), tangent_vector(n_param), expected(n_param)
         integer(ip) :: error
 
         ! assume tests pass
@@ -61,9 +61,6 @@ contains
                 "provided"//message//" not associated with value."
             return
         end if
-
-        ! allocate arrays
-        allocate(geodesic(n_param), tangent_vector(n_param))
 
         ! generate random input arrays, which the mock transport multiplies
         call random_number(geodesic)
@@ -86,9 +83,6 @@ contains
                 message//" wrong."
         end if
 
-        ! deallocate arrays
-        deallocate(geodesic, tangent_vector, expected)
-
     end function check_transport_funptr
 
     function check_transport_c_funptr(transport_c_funptr, test_name, message, &
@@ -104,7 +98,7 @@ contains
         logical :: test_passed
 
         procedure(transport_c_type), pointer :: transport_funptr
-        real(c_rp), allocatable :: geodesic(:), tangent_vector(:), expected(:)
+        real(c_rp) :: geodesic(n_param), tangent_vector(n_param), expected(n_param)
         integer(c_ip) :: error
 
         ! assume tests pass
@@ -120,9 +114,6 @@ contains
 
         ! convert to Fortran function pointer
         call c_f_procpointer(cptr=transport_c_funptr, fptr=transport_funptr)
-
-        ! allocate arrays
-        allocate(geodesic(n_param), tangent_vector(n_param))
 
         ! generate random input arrays, which the mock transport multiplies
         call random_number(geodesic)
@@ -144,9 +135,6 @@ contains
             write(stderr, *) "test_"//test_name//" failed: Tangent vector returned"// &
                 message//" wrong."
         end if
-
-        ! deallocate arrays
-        deallocate(geodesic, tangent_vector, expected)
 
     end function check_transport_c_funptr
 

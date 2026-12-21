@@ -393,7 +393,7 @@ contains
             .not. allocated(self%last_grad) .or. self%settings%max_points == 0) return
 
         ! transport the gradient back to the current point along the reversed step
-        back = -kappa
+        allocate(back, source=-kappa)
         call invoke_transport(self%settings%transport, back, grad, self%settings, &
                               self%error_origin, error)
         if (error /= 0) return

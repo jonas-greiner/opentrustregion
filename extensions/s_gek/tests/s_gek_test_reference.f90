@@ -63,8 +63,9 @@ contains
         class(*), intent(in), pointer :: context
         logical :: test_passed
 
-        real(rp), allocatable :: new_ref(:), kappa_list(:, :), local_grad_list(:, :), &
-                                 grad_list(:, :), expected_lists(:, :, :)
+        real(rp) :: new_ref(n_param), kappa_list(n_param, n_points), &
+                    local_grad_list(n_param, n_points), grad_list(n_param, n_points), &
+                    expected_lists(n_param, n_points, 3)
         integer(ip) :: error
 
         ! assume tests pass
@@ -77,10 +78,6 @@ contains
                 "provided"//message//" not associated with value."
             return
         end if
-
-        ! allocate arrays
-        allocate(new_ref(n_param), kappa_list(n_param, n_points), &
-                 local_grad_list(n_param, n_points), grad_list(n_param, n_points))
 
         ! generate a random new reference and random lists, which the mock chart
         ! transformation changes to the new reference in a flat parameter space,
@@ -126,9 +123,6 @@ contains
                 message//" wrong."
         end if
 
-        ! deallocate arrays
-        deallocate(new_ref, kappa_list, local_grad_list, grad_list, expected_lists)
-
     end function check_change_reference_funptr
 
     function check_change_reference_c_funptr(change_reference_c_funptr, test_name, &
@@ -144,9 +138,9 @@ contains
         logical :: test_passed
 
         procedure(change_reference_c_type), pointer :: change_reference_funptr
-        real(c_rp), allocatable :: new_ref(:), kappa_list(:, :), &
-                                   local_grad_list(:, :), grad_list(:, :), &
-                                   expected_lists(:, :, :)
+        real(c_rp) :: new_ref(n_param), kappa_list(n_param, n_points), &
+                      local_grad_list(n_param, n_points), &
+                      grad_list(n_param, n_points), expected_lists(n_param, n_points, 3)
         integer(c_ip) :: error
 
         ! assume tests pass
@@ -163,10 +157,6 @@ contains
         ! convert to Fortran function pointer
         call c_f_procpointer(cptr=change_reference_c_funptr, &
                              fptr=change_reference_funptr)
-
-        ! allocate arrays
-        allocate(new_ref(n_param), kappa_list(n_param, n_points), &
-                 local_grad_list(n_param, n_points), grad_list(n_param, n_points))
 
         ! generate a random new reference and random lists, which the mock chart
         ! transformation changes to the new reference in a flat parameter space,
@@ -211,9 +201,6 @@ contains
             write(stderr, *) "test_"//test_name//" failed: Gradients returned"// &
                 message//" wrong."
         end if
-
-        ! deallocate arrays
-        deallocate(new_ref, kappa_list, local_grad_list, grad_list, expected_lists)
 
     end function check_change_reference_c_funptr
 

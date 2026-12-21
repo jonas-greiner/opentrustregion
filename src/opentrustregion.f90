@@ -591,9 +591,6 @@ contains
 
         end do
 
-        ! deallocate arrays
-        deallocate(kappa, grad, h_diag, last_grad, last_step, last_grad_diff)
-
         ! stop if no convergence
         if (.not. macro_converged) then
             call local_settings%log("Orbital optimization has not converged!", &
@@ -715,9 +712,6 @@ contains
             write(msg, '(A, ES11.4)') unstable_warning_msg, eigval
             call local_settings%log(msg, verbosity_warning)
         end if
-
-        ! deallocate quantities from Davidson iterations
-        deallocate(red_space_basis, eigvals, eigvecs)
 
         ! flush output
         flush(stdout)
@@ -973,8 +967,10 @@ contains
         ! (possibly degenerate) eigenspace has no gradient component, i.e. whether this
         ! is the hard case
         min_idx = minloc(red_space_hess_eigvals, dim=1)
-        non_degenerate_mask = abs(red_space_hess_eigvals - &
-                                  red_space_hess_eigvals(min_idx)) > numerical_zero
+        allocate( &
+            non_degenerate_mask, &
+            source=abs(red_space_hess_eigvals - red_space_hess_eigvals(min_idx)) > &
+            numerical_zero)
         if (red_space_hess_eigvals(min_idx) < 0.0_rp .and. &
             sqrt(sum(red_space_hess_left_eigvecs(1, :)**2, &
                      mask=.not. non_degenerate_mask)) <= orthogonality_thres) then
@@ -992,10 +988,10 @@ contains
             ! construct solution at crossover point in eigenvector basis while avoiding
             ! contributions of lowest Hessian eigenvalue as the gradient component is
             ! vanishing anyways
-            eigspace_solution = merge( &
+            allocate(eigspace_solution, source=merge( &
                 grad_norm * red_space_hess_left_eigvecs(1, :) / &
                 (red_space_hess_eigvals(min_idx) - red_space_hess_eigvals), 0.0_rp, &
-                non_degenerate_mask)
+                non_degenerate_mask))
 
             ! transform from eigenvector basis to reduced step basis
             call dgemv("N", n_red, n_red, 1.0_rp, red_space_hess_right_eigvecs, n_red, &
@@ -1014,7 +1010,6 @@ contains
 
                 ! set level shift
                 mu = red_space_hess_eigvals(min_idx)
-                deallocate(aug_hess)
                 return
             end if
         else
@@ -1104,13 +1099,9 @@ contains
                 call settings%log("Maximum number of bisection iterations reached.", &
                                   verbosity_error, .true.)
                 error = 1
-                deallocate(aug_hess)
                 return
             end if
         end do
-
-        ! deallocate arrays
-        deallocate(aug_hess)
 
     contains
 
@@ -1140,14 +1131,12 @@ contains
                                   "have level-shift component.", verbosity_error, &
                                   .true.)
                 error = 1
-                deallocate(eigvec)
                 return
             end if
 
             ! scale eigenvector such that first element is equal to one and divide by
             ! alpha to get solution in reduced space
             red_space_solution = eigvec(2:) / eigvec(1) / alpha
-            deallocate(eigvec)
 
         end subroutine get_ah_lowest_eigenvec
 
@@ -1193,8 +1182,10 @@ contains
         ! a negative one since the level-shifted Hessian is singular at a vanishing
         ! level shift
         min_idx = minloc(red_space_hess_eigvals%re, dim=1)
-        non_degenerate_mask = abs(red_space_hess_eigvals - &
-                                  red_space_hess_eigvals(min_idx)) > numerical_zero
+        allocate( &
+            non_degenerate_mask, &
+            source=abs(red_space_hess_eigvals - red_space_hess_eigvals(min_idx)) > &
+            numerical_zero)
         if (red_space_hess_eigvals(min_idx)%re < numerical_zero) then
             ! check if the (possibly degenerate) eigenspace of the lowest eigenvalue
             ! has no gradient component or if the minimum eigenvalue has a significant
@@ -1337,7 +1328,7 @@ contains
             external :: dgesv, dgelss
 
             ! construct level-shifted Hessian
-            level_shifted_hess = red_space_hess
+            allocate(level_shifted_hess, source=red_space_hess)
             do k = 1, n_red
                 level_shifted_hess(k, k) = level_shifted_hess(k, k) - mu
             end do
@@ -1353,7 +1344,6 @@ contains
                 allocate(ipiv(n_red))
                 call dgesv(n_red, 1_ip, level_shifted_hess, n_red, ipiv, &
                            red_space_solution, n_red, info)
-                deallocate(level_shifted_hess, ipiv)
 
                 ! check for successful execution
                 if (info /= 0) then
@@ -1380,7 +1370,6 @@ contains
                 call dgelss(n_red, n_red, 1_ip, level_shifted_hess, n_red, &
                             red_space_solution, n_red, sing_values, numerical_zero, &
                             rank, work, lwork, info)
-                deallocate(level_shifted_hess, work, sing_values)
 
                 ! check for successful execution
                 if (info /= 0) then
@@ -1655,7 +1644,6 @@ contains
             call symm_mat_diag(matrix, eigvals_re, right_eigvecs, settings, error)
             eigvals%re = eigvals_re
             eigvals%im = 0.0_rp
-            deallocate(eigvals_re)
             left_eigvecs = right_eigvecs
         else
             call general_mat_diag(matrix, eigvals, right_eigvecs, left_eigvecs, &
@@ -1701,9 +1689,6 @@ contains
         ! perform eigendecomposition
         call dsyevd("V", "U", n, eigvecs, n, eigvals, work, lwork, iwork, liwork, info)
 
-        ! deallocate work arrays
-        deallocate(work, iwork)
-
         ! check for successful execution
         if (info /= 0) then
             write(msg, '(A, I0)') "Eigendecomposition failed: Error in DSYEVD, "// &
@@ -1741,7 +1726,7 @@ contains
         n = size(matrix, 1)
 
         ! copy matrix to avoid modification of original matrix
-        temp = matrix
+        allocate(temp, source=matrix)
 
         ! query optimal workspace size
         lwork = -1
@@ -1765,7 +1750,6 @@ contains
                 "info = ", info
             call settings%log(msg, verbosity_error, .true.)
             error = 1
-            deallocate(eigvals_re, eigvals_im)
             return
         end if
 
@@ -1779,6 +1763,7 @@ contains
         ! of one complex eigenvector in two consecutive columns, which are scaled
         ! together; the scaling stops at an eigenvalue whose left and right
         ! eigenvectors are orthogonal
+        allocate(left_re(n))
         i = 1
         do while (i <= n)
             if (abs(eigvals(i)%im) > 0.0_rp) then
@@ -1872,7 +1857,6 @@ contains
                 eigvals(:n_target) = all_eigvals(:n_target)
                 eigvecs(:, :n_target) = right_eigvecs(:, :n_target)
             end if
-            deallocate(all_eigvals, right_eigvecs)
         else
             allocate(gen_eigvals(n), right_eigvecs(n, n), left_eigvecs(n, n), taken(n))
             call general_mat_diag(matrix, gen_eigvals, right_eigvecs, left_eigvecs, &
@@ -1894,7 +1878,6 @@ contains
                     end if
                 end do
             end if
-            deallocate(gen_eigvals, right_eigvecs, left_eigvecs, taken)
         end if
 
     end subroutine mat_lowest_eigpairs
@@ -1912,7 +1895,6 @@ contains
         allocate(seed_arr(n))
         seed_arr = int(seed, kind=kind(seed_arr))
         call random_seed(put=seed_arr)
-        deallocate(seed_arr)
 
     end subroutine init_rng
 
@@ -1935,14 +1917,13 @@ contains
         unit_vectors = 0.0_rp
 
         ! place one unit vector per column at the lowest remaining diagonal element
-        h_diag_copy = h_diag
+        allocate(h_diag_copy, source=h_diag)
         do i = 1, size(unit_vectors, 2, kind=ip)
             min_idx = minloc(h_diag_copy, dim=1)
             if (require_negative .and. h_diag_copy(min_idx) >= 0.0_rp) exit
             unit_vectors(min_idx, i) = 1.0_rp
             h_diag_copy(min_idx) = huge(1.0_rp)
         end do
-        deallocate(h_diag_copy)
 
     end subroutine lowest_h_diag_unit_vectors
 
@@ -2170,10 +2151,7 @@ contains
                 end do
                 converged = n_unconverged == 0
             end if
-            if (converged) then
-                deallocate(red_eigvals, red_eigvecs, solution, h_solution, residual)
-                exit
-            end if
+            if (converged) exit
 
             ! expand the space by one vector per unconverged Ritz pair
             n_added = 0
@@ -2235,8 +2213,6 @@ contains
                 exit
             end if
         end do
-
-        deallocate(h_basis, red_space_hess)
 
     end subroutine block_davidson
 
@@ -2832,8 +2808,6 @@ contains
 
         end do
 
-        deallocate(matvec, r1, r2, y, w, hw, w1, hw1, w2, hw2, v, hv)
-
     end subroutine minres
 
     subroutine add_trial_vector(residual, level_shift, h_diag, jacobi_davidson_iter, &
@@ -3003,7 +2977,7 @@ contains
 
         integer(ip), parameter :: max_length = 109
         integer(ip) :: i, out_unit
-        character(len=:), dimension(:), allocatable :: substrings
+        character(len=:), allocatable :: substrings(:)
 
         if (self%verbose >= level) then
             call split_string_by_space(message, max_length, substrings)
@@ -3023,7 +2997,6 @@ contains
                     write(out_unit, '(A)') " "//trim(substrings(i))
                 end do
             end if
-            deallocate(substrings)
         end if
 
     end subroutine print_message
@@ -3128,7 +3101,7 @@ contains
         ! keeps the solution from remaining exactly within the symmetry subspace of the
         ! current point when the Hessian (in particular an approximate one) carries no
         ! negative curvature out of that subspace
-        perturbed_grad = grad
+        allocate(perturbed_grad, source=grad)
         perturbed_grad_norm = grad_norm
         if (settings%grad_noise) then
             call perturb_vector(perturbed_grad, noise_level(settings, local_region), &
@@ -3199,7 +3172,8 @@ contains
                     ! do a Newton step if the model is positive definite and the step
                     ! is within the trust region
                     newton = .false.
-                    red_space_hess_eigvals_re = red_space_hess_eigvals%re
+                    allocate(red_space_hess_eigvals_re, &
+                             source=red_space_hess_eigvals%re)
                     min_idx = minloc(red_space_hess_eigvals%re, dim=1)
                     if (red_space_hess_eigvals(min_idx)%re > newton_eigval_thresh) then
                         call newton_step( &
@@ -3352,10 +3326,6 @@ contains
             end if
         end do
 
-        ! deallocate quantities from microiterations
-        deallocate(red_space_solution, red_space_hess, red_space_basis, h_basis, &
-                   h_solution, residual, solution_normalized, last_solution_normalized)
-
         ! get norm of orbital rotation
         solution_norm = dnrm2(n_param, solution, 1_ip)
 
@@ -3417,7 +3387,7 @@ contains
         ! after a rejected step solves the same perturbed problem, by noise relative
         ! to the local reduction factor, since truncated conjugate gradient always
         ! solves to it
-        perturbed_grad = grad
+        allocate(perturbed_grad, source=grad)
         if (settings%grad_noise) then
             call perturb_vector(perturbed_grad, noise_level(settings, .true.), &
                                 settings, error)
@@ -3598,9 +3568,6 @@ contains
 
         end do
 
-        ! deallocate vectors
-        deallocate(residual, vector, basis_vec, perturbed_grad)
-
     end subroutine truncated_conjugate_gradient
 
     subroutine generalized_lanczos_trust_region( &
@@ -3748,9 +3715,6 @@ contains
 
         ! return the multiplier of the trust region constraint
         lambda = lanczos%lambda
-
-        ! deallocate perturbed gradient
-        deallocate(perturbed_grad)
 
     end subroutine generalized_lanczos_trust_region
 
@@ -3926,7 +3890,7 @@ contains
         real(rp), external :: ddot
 
         ! gradient change of the step
-        grad_diff = grad - last_grad
+        allocate(grad_diff, source=grad - last_grad)
 
         ! maximum precision is reached once the gradient changes of this step and of
         ! the previous one, if its function change could not be resolved either, are
@@ -4580,7 +4544,7 @@ contains
         n_param = size(grad)
 
         ! start from the vanishing solution, whose residual is the gradient
-        residual = grad
+        allocate(residual, source=grad)
         solution = 0.0_rp
 
         ! initialize micro iteration convergence flag
@@ -4920,7 +4884,7 @@ contains
         second_pass = .not. allocated(lanczos%precond_residuals)
         beta = 0.0_rp
         if (second_pass) then
-            residual = grad
+            allocate(residual, source=grad)
             allocate(basis_vec(n_param), source=0.0_rp)
         end if
 
@@ -5034,7 +4998,6 @@ contains
                 exit
             end if
         end do
-        deallocate(random_vector)
 
     end subroutine perturb_vector
 
@@ -5398,8 +5361,7 @@ contains
                                tol = mach_eps**0.66_rp
         integer(ip) :: i, n_neg_pivots
         real(rp) :: lower, upper, tol_interval, pivot, pivot_derivative, infinity, &
-                    coeff_b, coeff_c, e_trial, root1, root2
-        real(rp) :: lowest_eigenvalue
+                    coeff_b, coeff_c, e_trial, root1, root2, lowest_eigenvalue
 
         ! special case: n_elem = 1
         if (n_elem == 1) then
@@ -5527,8 +5489,7 @@ contains
         ! eigenvalue of a symmetric tridiagonal matrix using inverse iteration
         !
         integer(ip), intent(in) :: n_elem
-        real(rp), intent(in) :: eigenval_est
-        real(rp), intent(in) :: diagonal(n_elem), off_diagonal(n_elem - 1)
+        real(rp), intent(in) :: eigenval_est, diagonal(n_elem), off_diagonal(n_elem - 1)
         real(rp), intent(out) :: eigenvec(n_elem)
 
         real(rp), parameter :: perturb_factor = 1e-6_rp, conv_tol = 1e-8_rp
@@ -5586,8 +5547,7 @@ contains
         ! right hand side and the solution before the refinement
         !
         integer(ip), intent(in) :: n_elem
-        real(rp), intent(in) :: lambda
-        real(rp), intent(in) :: off_diagonal(n_elem - 1), &
+        real(rp), intent(in) :: lambda, off_diagonal(n_elem - 1), &
                                 off_diagonal_fact(n_elem - 1), diagonal(n_elem), &
                                 diagonal_fact(n_elem), rhs(n_elem)
         real(rp), intent(out) :: solution(n_elem), rhs_solution_dot

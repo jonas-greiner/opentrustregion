@@ -441,16 +441,12 @@ contains
                     self%evaluate_dm_os, self%dm_ao, self%energy, self%settings, &
                     self%error_origin, error, fock_ao, self%get_response_os)
             end if
-            if (error /= 0) then
-                deallocate(fock_ao)
-                return
-            end if
+            if (error /= 0) return
 
             ! calculate gradient, Hessian diagonal and static part of the Hessian from
             ! the Fock matrix, transformed to the OAO basis in place
             call symmetric_transformation(self%s_inv_sqrt, fock_ao)
             call self%calculate_grad_h_diag(fock_ao)
-            deallocate(fock_ao)
 
             ! the rotated density matrix and its response have been evaluated
             self%evaluation_stale = .false.
@@ -511,13 +507,13 @@ contains
         end if
 
         ! unpack trial vector
-        x_full = unpack_asymm(x, n_particle, n_ao)
+        allocate(x_full, source=unpack_asymm(x, n_particle, n_ao))
 
         ! get static part
-        hess_x_full = hess_x_static_oao(x_full, self%fock_static)
+        allocate(hess_x_full, source=hess_x_static_oao(x_full, self%fock_static))
 
         ! get density matrix response to trial vector
-        dm_response = project_symm(x_full, self%dm_oao)
+        allocate(dm_response, source=project_symm(x_full, self%dm_oao))
         deallocate(x_full)
 
         ! transform density matrix from OAO basis to AO basis
@@ -549,7 +545,6 @@ contains
         scale = orbital_energy_scale(self%n_particle)
         hess_x = pack_add_transpose(project_ov( &
             hess_x_full + fock_response, self%dm_oao), scale, -scale, self%n_param)
-        deallocate(fock_response, hess_x_full)
 
     end subroutine hess_x_oao
 
@@ -575,7 +570,7 @@ contains
         error = 0
 
         ! unpack vector
-        vector_full = unpack_asymm(vector, self%n_particle, self%n_ao)
+        allocate(vector_full, source=unpack_asymm(vector, self%n_particle, self%n_ao))
 
         ! project vector onto occupied-virtual and virtual-occupied subspace and pack it
         vector = pack_add_transpose(project_ov(vector_full, self%dm_oao), 1.0_rp, &
@@ -661,9 +656,9 @@ contains
 
         ! construct gradient
         if (n_particle == 1) then
-            grad_full = 4.0_rp * (fock_ov - fock_vo)
+            allocate(grad_full, source=4.0_rp * (fock_ov - fock_vo))
         else
-            grad_full = 2.0_rp * (fock_ov - fock_vo)
+            allocate(grad_full, source=2.0_rp * (fock_ov - fock_vo))
         end if
         deallocate(fock_ov, fock_vo)
 
@@ -765,13 +760,11 @@ contains
                 call self%settings%log(msg, verbosity_error, .true.)
                 error = 1
                 call add_error_origin(error, self%error_origin, self%settings)
-                deallocate(a)
                 return
             end if
 
             self%hess_eigvecs(:, :, i) = a
         end do
-        deallocate(a)
 
         ! the cached eigendecomposition now matches the current static Hessian part
         self%hess_eigen_stale = .false.
@@ -802,7 +795,7 @@ contains
         end if
 
         ! unpack vector
-        full = unpack_asymm(vector, self%n_particle, self%n_ao)
+        allocate(full, source=unpack_asymm(vector, self%n_particle, self%n_ao))
 
         ! rotate each particle channel by the cached eigenvectors U, forming the upper
         ! triangle of U^T X U
@@ -815,7 +808,6 @@ contains
 
         ! pack vector
         rotated = pack_asymm(rotated_full, self%n_param)
-        deallocate(rotated_full)
 
     end function rotate_to_hess_eigenbasis_oao
 
@@ -843,7 +835,7 @@ contains
         end if
 
         ! unpack vector
-        full = unpack_asymm(vector, self%n_particle, self%n_ao)
+        allocate(full, source=unpack_asymm(vector, self%n_particle, self%n_ao))
 
         ! the diagonal approximation scales every OAO pair on its own, and the OAOs,
         ! unlike the exact eigenvectors, are neither occupied nor virtual, so the
@@ -851,7 +843,6 @@ contains
         if (self%settings%static_hess_eigen == "diagonal") then
             rotated = pack_add_transpose(project_ov(full, self%dm_oao), 1.0_rp, &
                                          -1.0_rp, self%n_param)
-            deallocate(full)
             return
         end if
 
@@ -866,7 +857,6 @@ contains
 
         ! pack vector
         rotated = pack_asymm(rotated_full, self%n_param)
-        deallocate(rotated_full)
 
     end function rotate_from_hess_eigenbasis_oao
 
@@ -974,7 +964,7 @@ contains
 
         ! get pairwise sums of eigenvalues and exclude the redundant pairs, which are
         ! the ones whose two eigenvectors lie in the same subspace
-        eigval_pairs = self%get_hess_eigval_pairs()
+        allocate(eigval_pairs, source=self%get_hess_eigval_pairs())
         idx = 1
         do k = 1, n_particle
             do j = 1, n_ao
@@ -1105,8 +1095,8 @@ contains
         ! exponent by the Taylor expansion and the others by repeatedly squaring it;
         ! those of a channel without rotations are left zero
         if (allocated(self%exponentials)) deallocate(self%exponentials)
-        allocate(self%exponentials(n_ao, n_ao, self%n_particle, n_terms))
-        allocate(temp(n_ao, n_ao))
+        allocate(self%exponentials(n_ao, n_ao, self%n_particle, n_terms), &
+                 shifted(n_ao, n_ao), temp(n_ao, n_ao))
         self%exponentials = 0.0_rp
         do i = 1, self%n_particle
             if (.not. has_params(i)) cycle
@@ -1196,7 +1186,7 @@ contains
 
         ! add the upper triangle of M_k X M_k for every particle channel and
         ! exponential
-        x_full = unpack_asymm(vector, self%n_particle, self%n_ao)
+        allocate(x_full, source=unpack_asymm(vector, self%n_particle, self%n_ao))
         allocate(sum_full, mold=x_full)
         sum_full = 0.0_rp
         do k = 1, size(self%exponents, kind=ip)
@@ -1306,7 +1296,8 @@ contains
         n = size(matrix, 1, kind=ip)
         n_iter = min(n_sub, max_lanczos_iter)
         allocate(product(n), previous(n), tridiagonal(n_iter, n_iter))
-        vector = [(modulo(real(i, kind=rp) * golden_ratio, 1.0_rp) - 0.5_rp, i=1, n)]
+        allocate(vector, source=[ &
+            (modulo(real(i, kind=rp) * golden_ratio, 1.0_rp) - 0.5_rp, i=1, n)])
         call project(vector)
         vector = vector / dnrm2(n, vector, 1_ip)
         previous = 0.0_rp
@@ -1411,9 +1402,9 @@ contains
         ! once the exponential is formed, so that besides the rotations only the
         ! workspace of the exponential exists while it is formed, and the rotations are
         ! freed before the purification and the transformation to the AO basis
-        kappa_full = unpack_asymm(kappa, n_particle, n_ao)
+        allocate(kappa_full, source=unpack_asymm(kappa, n_particle, n_ao))
         do i = 1, n_particle
-            u = matrix_exponential(kappa_full(:, :, i), settings, error)
+            allocate(u, source=matrix_exponential(kappa_full(:, :, i), settings, error))
             if (error /= 0) return
             allocate(temp(n_ao, n_ao))
             call dgemm("N", "N", n_ao, n_ao, n_ao, 1.0_rp, dm_oao(:, :, i), n_ao, u, &
@@ -1499,7 +1490,6 @@ contains
             call dgemm("N", "N", n_ao, n_ao, n_ao, 1.0_rp, dm_oao(:, :, i), n_ao, &
                        temp, n_ao, 0.0_rp, projected_matrix(:, :, i), n_ao)
         end do
-        deallocate(proj_v, temp)
 
     end function project_ov
 
@@ -1531,7 +1521,6 @@ contains
             projected_matrix(:, :, i) = temp
             call add_transpose(projected_matrix(:, :, i), 1.0_rp, 1.0_rp)
         end do
-        deallocate(temp)
 
     end function project_symm
 
@@ -1564,7 +1553,6 @@ contains
             ! purify density matrix
             dm(:, :, i) = 3.0_rp * dm_squared - 2.0_rp * dm_cubed
         end do
-        deallocate(dm_squared, dm_cubed)
 
     end subroutine purify
 
@@ -1589,7 +1577,6 @@ contains
             call dgemm("N", "N", n, n, n, 1.0_rp, temp, n, trans_matrix, n, 0.0_rp, &
                        matrix(:, :, i), n)
         end do
-        deallocate(temp)
 
     end subroutine symmetric_transformation
 
@@ -1700,8 +1687,7 @@ contains
         ! tiles, so that the elements of the lower triangle, which lie across columns,
         ! stay in cache
         !
-        real(rp), intent(in) :: matrix(:, :, :)
-        real(rp), intent(in) :: alpha, beta
+        real(rp), intent(in) :: matrix(:, :, :), alpha, beta
         integer(ip), intent(in) :: n_param
         real(rp), allocatable :: matrix_nonred(:)
 
@@ -1768,7 +1754,6 @@ contains
             call dgemm(trans, "N", last, last - first + 1, n, alpha, transformation, &
                        n, temp(:, first:last), n, beta, congruence(:, first:last), n)
         end do
-        deallocate(temp)
 
     end subroutine congruence_upper
 

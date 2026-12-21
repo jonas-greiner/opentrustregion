@@ -229,8 +229,9 @@ contains
                  local_grad_list(n_param, max_history_points), &
                  grad_list(n_param, max_history_points), &
                  func_list(max_history_points), moved_list(max_history_points), &
-                 grad(n_param), h_diag(n_param), trial_grad(n_param), escape(n_param), &
-                 zero(n_param))
+                 grad(n_param), h_diag(n_param), floored_diag(n_param), &
+                 proposal(n_param), trial_grad(n_param), escape(n_param), &
+                 previous_step(n_param), zero(n_param), perturbation(n_param))
         n_points = 0
         n_bfgs_points = 0
         zero = 0.0_rp
@@ -612,10 +613,12 @@ contains
             real(rp), intent(in) :: trial_kappa(:), trial_local_grad(:), &
                                     trial_point_func
 
-            real(rp) :: kappa_col(n_param, 1), local_grad_col(n_param, 1), &
-                        grad_col(n_param, 1)
+            real(rp), allocatable :: kappa_col(:, :), local_grad_col(:, :), &
+                                     grad_col(:, :)
 
             ! gradient of the trial point in the chart of the current point
+            allocate(kappa_col(n_param, 1), local_grad_col(n_param, 1), &
+                     grad_col(n_param, 1))
             kappa_col(:, 1) = trial_kappa
             local_grad_col(:, 1) = trial_local_grad
             grad_col(:, 1) = trial_local_grad
@@ -817,8 +820,8 @@ contains
 
         ! terms of the BFGS updates of the pairs
         n_points = size(kappa_list, 2, kind=ip)
-        steps = kappa_list(:, 2:) - kappa_list(:, :n_points - 1)
-        grad_diffs = grad_list(:, 2:) - grad_list(:, :n_points - 1)
+        allocate(steps, source=kappa_list(:, 2:) - kappa_list(:, :n_points - 1))
+        allocate(grad_diffs, source=grad_list(:, 2:) - grad_list(:, :n_points - 1))
         allocate(vectors(size(kappa_list, 1), 2 * (n_points - 1)), &
                  coeffs(2 * (n_points - 1)), kept(n_points - 1))
         call bfgs_terms(steps, grad_diffs, spread(h_diag, 2, n_points - 1) * steps, &
@@ -901,9 +904,9 @@ contains
         deallocate(basis_vectors)
 
         ! projected positions relative to the current point and projected gradients
-        sub_kappa_list = matmul( &
-            transpose(basis), kappa_list - spread(kappa_list(:, n_points), 2, n_points))
-        sub_grad_list = matmul(transpose(basis), grad_list)
+        allocate(sub_kappa_list, source=matmul(transpose(basis), kappa_list - spread( &
+            kappa_list(:, n_points), 2, n_points)))
+        allocate(sub_grad_list, source=matmul(transpose(basis), grad_list))
 
         ! projected prior: the floored Hessian diagonal or the host's static Hessian
         if (associated(settings%init_hess)) then
@@ -918,7 +921,8 @@ contains
             end do
             prior = 0.5_rp * (prior + transpose(prior))
         else
-            prior = matmul(transpose(basis), spread(h_diag, 2, n_sub) * basis)
+            allocate(prior, &
+                     source=matmul(transpose(basis), spread(h_diag, 2, n_sub) * basis))
         end if
 
         ! prior updated by SR1 or BFGS over the window
@@ -928,10 +932,10 @@ contains
         ! prior stretched along the proposal by the stretch factor, which scales it
         ! down along the proposal
         if (abs(stretch_factor - 1.0_rp) > 0.0_rp) then
-            direction = matmul(transpose(basis), proposal) / &
-                        dnrm2(size(proposal, kind=ip), proposal, 1_ip)
-            stretch = spread(direction, 2, n_sub) * spread(direction, 1, n_sub) * &
-                      (1.0_rp / stretch_factor - 1.0_rp)
+            allocate(direction, source=matmul(transpose(basis), proposal) / &
+                     dnrm2(size(proposal, kind=ip), proposal, 1_ip))
+            allocate(stretch, source=spread(direction, 2, n_sub) * &
+                     spread(direction, 1, n_sub) * (1.0_rp / stretch_factor - 1.0_rp))
             do j = 1, n_sub
                 stretch(j, j) = stretch(j, j) + 1.0_rp
             end do
@@ -950,7 +954,7 @@ contains
 
         ! minimum of the surrogate for a gradient perturbed by the projected
         ! perturbation within the variance threshold
-        sub_perturbation = matmul(transpose(basis), perturbation)
+        allocate(sub_perturbation, source=matmul(transpose(basis), perturbation))
         allocate(sub_kappa(n_sub))
         if (settings%inner_solver == "rs-rfo") then
             call minimize_surrogate_rs_rfo(gek, sub_grad_list(:, n_points), &
@@ -996,8 +1000,8 @@ contains
 
         ! terms of the updates of the pairs
         n_points = size(kappa_list, 2, kind=ip)
-        steps = kappa_list(:, 2:) - kappa_list(:, :n_points - 1)
-        grad_diffs = grad_list(:, 2:) - grad_list(:, :n_points - 1)
+        allocate(steps, source=kappa_list(:, 2:) - kappa_list(:, :n_points - 1))
+        allocate(grad_diffs, source=grad_list(:, 2:) - grad_list(:, :n_points - 1))
         allocate(vectors(n, 2 * (n_points - 1)), coeffs(2 * (n_points - 1)), &
                  kept(n_points - 1))
         if (scheme == "sr1") then
@@ -1073,7 +1077,7 @@ contains
 
         ! positions and gradients of the data points in the eigenbasis
         self%kappa_list = matmul(transpose(self%eigvecs), kappa_list)
-        eig_grad_list = matmul(transpose(self%eigvecs), grad_list)
+        allocate(eig_grad_list, source=matmul(transpose(self%eigvecs), grad_list))
 
         ! scaled differences and squared scaled distances between the data points and
         ! the kernel of these distances
@@ -1498,6 +1502,7 @@ contains
 
         ! micro iterations from the current point
         n = size(current_grad, kind=ip)
+        allocate(eigvecs(n, n))
         kappa = 0.0_rp
         grad = current_grad + perturbation
         restricted = .false.

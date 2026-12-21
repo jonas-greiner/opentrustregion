@@ -895,8 +895,8 @@ contains
                                                  operator(==)
 
         type(recording_build_type), target :: object
-        real(rp) :: kappa(n_param), func
-        real(rp), allocatable :: kappa_list(:, :), grad_diff_list(:, :), last_grad(:)
+        real(rp) :: kappa(n_param), func, last_grad(n_param)
+        real(rp), allocatable :: kappa_list(:, :), grad_diff_list(:, :)
         integer(ip) :: error, i_case, i_call, i_kind
         logical :: pair_expected
         character(len=8) :: call_number
@@ -1066,8 +1066,8 @@ contains
         use test_reference, only: host_context, host_context_reached
 
         type(recording_build_type) :: object
-        real(rp) :: kappa(n_param), grad(n_param)
-        real(rp), allocatable :: kappa_list(:, :), grad_diff_list(:, :), last_grad(:), &
+        real(rp) :: kappa(n_param), grad(n_param), last_grad(n_param)
+        real(rp), allocatable :: kappa_list(:, :), grad_diff_list(:, :), &
                                  expected_kappa_list(:, :), &
                                  expected_grad_diff_list(:, :)
         integer(ip) :: error, n_points, n_calls, i_case, i_call, i_kind
@@ -1675,7 +1675,7 @@ contains
         use otr_rotation_qn, only: sr1_updating_type, keep_pair
 
         type(sr1_updating_type) :: object
-        real(rp), allocatable :: kappa_list(:, :), grad_diff_list(:, :)
+        real(rp) :: kappa_list(n_param, 3), grad_diff_list(n_param, 3)
         integer(ip) :: n_kept
 
         ! assume tests pass

@@ -492,7 +492,10 @@ contains
         real(rp), intent(in) :: kappa_list(:, :), grad_list(:, :), func_list(:), &
                                 hess(:, :)
 
-        real(rp), allocatable :: eigvals(:), work(:), b(:), gs(:, :)
+        real(rp) :: eigvals(size(kappa_list, 1)), &
+                    b(size(kappa_list, 2) * (size(kappa_list, 1) + 1)), &
+                    gs(size(grad_list, 1), size(grad_list, 2))
+        real(rp), allocatable :: work(:)
         integer(ip) :: n, p, m, i, lwork, info
         external :: dsyev, dpotrf, dpotrs
 
@@ -504,7 +507,7 @@ contains
 
         ! eigenbasis and length scales
         gek%eigvecs = 0.5_rp * (hess + transpose(hess))
-        allocate(eigvals(n), work(1))
+        allocate(work(1))
         call dsyev("V", "U", n, gek%eigvecs, n, eigvals, work, -1_ip, info)
         lwork = int(work(1), kind=ip)
         deallocate(work)
@@ -519,7 +522,6 @@ contains
         call dpotrf("U", m, gek%cov_chol, m, info)
         gek%trend = maxval(func_list) + trend_bias
         gs = matmul(transpose(gek%eigvecs), grad_list)
-        allocate(b(m))
         b(:p) = func_list - gek%trend
         do i = 1, n
             b(p + (i - 1) * p + 1:p + i * p) = gs(i, :)
@@ -2137,8 +2139,11 @@ contains
             character(len=*), intent(in) :: update
             real(rp), intent(in) :: factor
 
-            real(rp), allocatable :: q_s(:, :), g_s(:, :), prior(:, :), w(:), d(:, :), &
-                                     steps(:, :), grad_diffs(:, :)
+            real(rp) :: q_s(size(basis, 2), n_points), g_s(size(basis, 2), n_points), &
+                        prior(size(basis, 2), size(basis, 2)), &
+                        d(size(basis, 2), size(basis, 2)), w(size(basis, 2)), &
+                        steps(size(basis, 2), n_points - 1), &
+                        grad_diffs(size(basis, 2), n_points - 1)
             integer(ip) :: m, j
 
             m = size(basis, 2)
@@ -2175,8 +2180,7 @@ contains
             !
             character(len=*), intent(in) :: name
 
-            real(rp), allocatable :: sub_kappa(:)
-            real(rp) :: expected
+            real(rp) :: sub_kappa(size(basis, 2)), expected
 
             sub_kappa = matmul(transpose(basis), step)
             if (.not. all(is_close(matmul(basis, sub_kappa), step, 1e-10_rp))) then
@@ -2951,8 +2955,8 @@ contains
         call setup_random_gek(gek, kappa_list, grad_list, func_list)
         surrogate%gek => gek
         allocate(surrogate%kappa(n_dim), surrogate%step(n_dim), &
-                 surrogate%hess(n_dim, n_dim), surrogate%perturbation(n_dim))
-        allocate(surrogate%current_grad(n_dim))
+                 surrogate%hess(n_dim, n_dim), surrogate%perturbation(n_dim), &
+                 surrogate%current_grad(n_dim))
         call random_number(surrogate%current_grad)
         call random_number(surrogate%perturbation)
         call random_number(surrogate%current_func)

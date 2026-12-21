@@ -570,8 +570,7 @@ contains
 
         n_tri = density_qn%n_hist * (density_qn%n_hist + 1) / 2
         if (allocated(density_qn%history)) deallocate(density_qn%history)
-        allocate(density_qn%history(0))
-        allocate(density_qn%v_coulomb(n_tri, n_particle), &
+        allocate(density_qn%history(0), density_qn%v_coulomb(n_tri, n_particle), &
                  density_qn%v_exchange(n_tri, n_particle), &
                  density_qn%v_nonlinear(n_tri, n_particle))
         density_qn%v_coulomb = 0.0_rp
@@ -592,15 +591,15 @@ contains
         ! scaled by sqrt(2)
         !
         real(rp), intent(in) :: matrix(:, :, :)
-        real(rp), allocatable :: triangle(:, :)
+        real(rp) :: &
+            triangle(size(matrix, 1) * (size(matrix, 1) + 1) / 2, size(matrix, 3))
 
-        integer(ip) :: n, i, k
-        integer(ip), allocatable :: row(:, :), col(:, :)
+        integer(ip) :: n, i, k, row(size(matrix, 1), size(matrix, 1)), &
+                       col(size(matrix, 1), size(matrix, 1))
 
         n = size(matrix, 1, kind=ip)
         row = spread([(i, i=1, n)], 2, n)
         col = spread([(i, i=1, n)], 1, n)
-        allocate(triangle(n * (n + 1) / 2, size(matrix, 3)))
         do k = 1, size(matrix, 3, kind=ip)
             triangle(:, k) = pack( &
                 merge(1.0_rp, sqrt(2.0_rp), row == col) * matrix(:, :, k), row <= col)
@@ -616,15 +615,13 @@ contains
         !
         real(rp), intent(in) :: triangle(:, :)
         integer(ip), intent(in) :: n
-        real(rp), allocatable :: matrix(:, :, :)
+        real(rp) :: matrix(n, n, size(triangle, 2))
 
-        integer(ip) :: i, k
-        integer(ip), allocatable :: row(:, :), col(:, :)
-        real(rp), allocatable :: upper(:, :)
+        integer(ip) :: i, k, row(n, n), col(n, n)
+        real(rp) :: upper(n, n)
 
         row = spread([(i, i=1, n)], 2, n)
         col = spread([(i, i=1, n)], 1, n)
-        allocate(matrix(n, n, size(triangle, 2)))
         do k = 1, size(triangle, 2, kind=ip)
             upper = unpack(triangle(:, k), row <= col, 0.0_rp) / &
                     merge(1.0_rp, sqrt(2.0_rp), row == col)
@@ -645,11 +642,10 @@ contains
 
         real(rp), intent(in) :: dms(:, :, :, :), v_coulomb(:, :, :, :), &
                                 v_exchange(:, :, :, :), v_nonlinear(:, :, :, :)
-        type(history_entry_type), allocatable :: history(:)
+        type(history_entry_type) :: history(size(dms, 4))
 
         integer(ip) :: k
 
-        allocate(history(size(dms, 4)))
         do k = 1, size(dms, 4, kind=ip)
             history(k)%dm = ref_upper_to_triangle(dms(:, :, :, k))
             history(k)%v_coulomb = ref_upper_to_triangle(v_coulomb(:, :, :, k))
@@ -715,17 +711,15 @@ contains
         type(mo_channel_type), intent(in) :: channels(:)
         real(rp), allocatable :: packed(:, :)
 
-        integer(ip) :: n_mo, n_part, n_list, n_quant, k, s, q, c, row
-        real(rp), allocatable :: full(:, :, :)
+        real(rp) :: full(size(transforms, 2), size(transforms, 2), size(transforms, 3))
+        integer(ip) :: n_part, n_list, n_quant, k, s, q, c, row
 
-        ! numbers of MOs, channels, history entries and quantities
-        n_mo = size(transforms, 2, kind=ip)
+        ! numbers of channels, history entries and quantities
         n_part = size(transforms, 3, kind=ip)
         n_list = size(differences, 4, kind=ip)
         n_quant = size(differences, 5, kind=ip)
 
         ! pack the transformed difference matrix into its channel for every column
-        allocate(full(n_mo, n_mo, n_part))
         full = 0.0_rp
         allocate(packed(size(ref_pack_ov(full, channels)), &
                         n_list * n_part * n_quant * n_part))
@@ -752,13 +746,12 @@ contains
         ! history columns, together with its symmetrization
         !
         real(rp), intent(in) :: dm_cols(:, :), v_cols(:, :)
-        real(rp), allocatable :: a(:, :)
+        real(rp) :: a(size(dm_cols, 2), size(v_cols, 2))
 
-        real(rp), allocatable :: raw(:, :)
+        real(rp) :: raw(size(dm_cols, 2), size(v_cols, 2))
 
         raw = matmul(transpose(dm_cols), v_cols)
         a = 0.5_rp * (raw + transpose(raw))
-        deallocate(raw)
 
     end function ref_build_a_part
 
@@ -772,20 +765,18 @@ contains
         use otr_density_qn, only: eig_val_noise_factor, ms_sr1_skip_thresh
 
         real(rp), intent(in) :: a_tilde(:, :), y_gram(:, :)
-        real(rp), allocatable :: a_inv(:, :)
+        real(rp) :: a_inv(size(a_tilde, 1), size(a_tilde, 1))
 
         integer(ip) :: n, i, info, lwork
-        real(rp) :: thresh, y_norm
-        real(rp), allocatable :: vecs(:, :), vals(:), diag(:, :), work(:)
+        real(rp) :: thresh, y_norm, vecs(size(a_tilde, 1), size(a_tilde, 1)), &
+                    diag(size(a_tilde, 1), size(a_tilde, 1)), vals(size(a_tilde, 1)), &
+                    work(3 * size(a_tilde, 1))
         external :: dsyev
 
         n = size(a_tilde, 1)
-        allocate(vecs(n, n), vals(n), diag(n, n))
         vecs = a_tilde
         lwork = 3_ip * n
-        allocate(work(lwork))
         call dsyev("V", "U", n, vecs, n, vals, work, lwork, info)
-        deallocate(work)
 
         ! keep the exact inverse only where the eigenvalue is above the noise floor and
         ! the direction is not screened out by the skipping criterion
@@ -800,7 +791,6 @@ contains
         end do
 
         a_inv = matmul(vecs, matmul(diag, transpose(vecs)))
-        deallocate(vecs, vals, diag)
 
     end function ref_ms_a_inv
 
@@ -813,19 +803,18 @@ contains
         use otr_density_qn, only: eig_val_noise_factor
 
         real(rp), intent(in) :: a_tilde(:, :), scale
-        real(rp), allocatable :: a_inv(:, :)
+        real(rp) :: a_inv(size(a_tilde, 1), size(a_tilde, 1))
 
         integer(ip) :: n, i, info, lwork
-        real(rp), allocatable :: vecs(:, :), vals(:), diag(:, :), work(:)
+        real(rp) :: vecs(size(a_tilde, 1), size(a_tilde, 1)), &
+                    diag(size(a_tilde, 1), size(a_tilde, 1)), vals(size(a_tilde, 1)), &
+                    work(3 * size(a_tilde, 1))
         external :: dsyev
 
         n = size(a_tilde, 1)
-        allocate(vecs(n, n), vals(n), diag(n, n))
         vecs = 0.5_rp * (a_tilde + transpose(a_tilde))
         lwork = 3_ip * n
-        allocate(work(lwork))
         call dsyev("V", "U", n, vecs, n, vals, work, lwork, info)
-        deallocate(work)
 
         diag = 0.0_rp
         do i = 1, n
@@ -845,13 +834,12 @@ contains
         !
         real(rp), intent(in) :: a(:, :), chol(:, :)
         integer(ip), intent(in) :: map(:)
-        real(rp), allocatable :: a_tilde(:, :)
+        real(rp) :: a_tilde(size(map), size(map))
 
         integer(ip) :: n, i, j, k
 
         ! select and reorder rows/columns according to map
         n = size(map)
-        allocate(a_tilde(n, n))
         do j = 1, n
             do i = 1, n
                 a_tilde(i, j) = a(map(i), map(j))
@@ -1024,7 +1012,7 @@ contains
 
     end function check_invoke_density_qn_evaluate_dm
 
-    function check_build_hess_model(n_particle, test_name) result(passed)
+    function check_build_hess_model(n_particle, n_param, test_name) result(passed)
         !
         ! this function checks the assembly of the approximate Hessian model from the
         ! history for the closed- or open-shell case: standard ARH has to reproduce any
@@ -1062,7 +1050,7 @@ contains
         type(mo_type), allocatable, target :: mo
         class(density_qn_type), allocatable, target :: density_qn
         type(solver_state_type), target :: state
-        integer(ip), intent(in) :: n_particle
+        integer(ip), intent(in) :: n_particle, n_param
         character(len=*), intent(in) :: test_name
         logical :: passed
 
@@ -1071,27 +1059,28 @@ contains
         real(rp), parameter :: case_trust_radii(n_cases) = &
             [1.0_rp, 1e-4_rp, 0.0_rp, 1.0_rp, 1.0_rp]
 
+        ! the Coulomb and exact-exchange potentials are kept besides the non-linear
+        ! potential; the linear potential of a channel is the Coulomb potential of all
+        ! channels minus its exact-exchange potential
+        integer(ip), parameter :: n_pot = 3
+
         real(rp), target :: mo_coeff(n_ao, n_mo, n_particle), ao_overlap(n_ao, n_ao)
         real(rp) :: step_mo(n_mo, n_mo, n_particle), &
                     v_diff_mo(n_mo, n_mo, n_particle), perturbation(n_ao, n_ao), &
-                    dm_step(n_ao, n_ao), dm_hist(n_ao, n_ao, n_particle)
-        real(rp), allocatable :: steps(:, :), orth(:, :), eig_step(:), response(:), &
-                                 eig_v_diff(:), dm_list(:, :, :, :), &
-                                 current(:, :, :, :), lists(:, :, :, :, :), &
-                                 history_coeff(:, :), projection(:, :), &
-                                 packed_differences(:, :), differences(:, :, :, :, :)
-        integer(ip) :: n_pot, n_list, n_linear, n_nonlinear, n_systems, n_terms, &
-                       n_dirs, i, j, k, i_case, i_method, error
+                    dm_step(n_ao, n_ao), dm_hist(n_ao, n_ao, n_particle), &
+                    differences(n_ao, n_ao, n_particle, n_hist, n_quantities), &
+                    current(n_ao, n_ao, n_particle, n_pot), steps(n_param, n_hist), &
+                    eig_step(n_param), response(n_param), eig_v_diff(n_param)
+        real(rp), allocatable :: orth(:, :), dm_list(:, :, :, :), &
+                                 lists(:, :, :, :, :), history_coeff(:, :), &
+                                 projection(:, :), packed_differences(:, :)
+        integer(ip) :: n_list, n_linear, n_nonlinear, n_systems, n_terms, n_dirs, i, &
+                       j, k, i_case, i_method, error
         logical :: built
         character(len=:), allocatable :: case_qn_method, case_name
 
         ! assume test passes
         passed = .true.
-
-        ! the Coulomb and exact-exchange potentials are kept besides the non-linear
-        ! potential; the linear potential of a channel is the Coulomb potential of all
-        ! channels minus its exact-exchange potential
-        n_pot = 3
 
         ! set up the density QN object in the MO basis at random orbitals, whose MOs
         ! span the same space for both channels as they do in practice, so that the
@@ -1114,7 +1103,6 @@ contains
 
         ! steps of every channel which are not orthogonal, so that the pivoted
         ! factorization of the history reorders them and its factor is not diagonal
-        allocate(steps(mo%n_param, n_hist))
         k = 0
         do j = 1, n_particle
             i = n_occ(j) * (n_mo - n_occ(j))
@@ -1129,7 +1117,6 @@ contains
         ! overlap matrix from both sides, with random current and history potentials of
         ! the linear part and a non-linear potential which does not change
         allocate(dm_list(n_ao, n_ao, n_particle, n_hist), &
-                 current(n_ao, n_ao, n_particle, n_pot), &
                  lists(n_ao, n_ao, n_particle, n_hist, n_pot))
         do j = 1, n_particle
             do i = 1, n_pot
@@ -1253,14 +1240,12 @@ contains
                     passed = .false.
                 end if
             end do
-            allocate(differences(n_ao, n_ao, n_particle, n_hist, n_quantities))
             do k = 1, n_hist
                 differences(:, :, :, k, 1) = dm_list(:, :, :, k) - dm_hist
                 differences(:, :, :, k, 2:) = lists(:, :, :, k, :) - current
             end do
             packed_differences = &
                 ref_packed_history_differences(differences, mo_coeff, mo%mo_channels)
-            deallocate(differences)
             projection = density_qn%expansion_dirs
             if (allocated(density_qn%projection_dirs)) &
                 projection = density_qn%projection_dirs
@@ -1286,7 +1271,7 @@ contains
                 end if
             end do
         end do
-        deallocate(density_qn, mo, dm_list, current, lists, history_coeff)
+        deallocate(density_qn, mo, dm_list, lists, history_coeff)
 
         ! set up the OAO object with an orthonormal AO basis, so that the AO and the
         ! OAO basis coincide, and the diagonal approximation of the static part, whose
@@ -1312,7 +1297,6 @@ contains
         n_list = 2
         do i_case = 1, n_cases
             allocate(dm_list(n_ao, n_ao, n_particle, n_list), &
-                     current(n_ao, n_ao, n_particle, n_pot), &
                      lists(n_ao, n_ao, n_particle, n_list, n_pot))
             select case (i_case)
             case (1)
@@ -1510,7 +1494,7 @@ contains
                 ! deallocate density QN object
                 deallocate(density_qn)
             end do
-            deallocate(dm_list, current, lists)
+            deallocate(dm_list, lists)
         end do
 
         ! deallocate OAO object
@@ -2405,9 +2389,11 @@ contains
             real(rp), parameter :: basis_scale = 0.5_rp
 
             real(rp), target :: dm_ao(n_ao, n_ao, n_particle)
-            real(rp) :: dm_oao(n_ao, n_ao, n_particle), &
-                        kappa(n_particle * n_ao * (n_ao - 1) / 2), energy
-            real(rp), allocatable :: potentials(:, :, :, :), dm_entry(:, :, :)
+            real(rp) :: &
+                dm_oao(n_ao, n_ao, n_particle), &
+                kappa(n_particle * n_ao * (n_ao - 1) / 2), energy, &
+                potentials(n_ao, n_ao, n_particle, size(mock_potential_factors)), &
+                dm_entry(n_ao, n_ao, n_particle)
             integer(ip) :: k, error
 
             ! assume test passes
@@ -2683,13 +2669,16 @@ contains
             real(rp), parameter :: basis_scale = 0.5_rp, metric_ratio = 4.0_rp
 
             real(rp), target :: dm_ao(n_ao, n_ao, n_particle)
-            real(rp) :: dm_oao(n_ao, n_ao, n_particle), fock(n_ao, n_ao, n_particle), &
-                        dm_saved(n_ao, n_ao, n_particle, 2), complement(n_ao, n_ao), &
-                        func, trial_point(n_ao, n_ao, n_particle, 1, 4)
-            real(rp), allocatable :: kappa(:), grad(:), h_diag(:), &
-                                     potentials(:, :, :, :), &
-                                     potentials_saved(:, :, :, :, :)
-            integer(ip) :: n_param, n_list, k, error
+            real(rp) :: &
+                dm_oao(n_ao, n_ao, n_particle), fock(n_ao, n_ao, n_particle), &
+                dm_saved(n_ao, n_ao, n_particle, 2), complement(n_ao, n_ao), func, &
+                trial_point(n_ao, n_ao, n_particle, 1, 4), &
+                potentials(n_ao, n_ao, n_particle, size(mock_potential_factors)), &
+                potentials_saved(n_ao, n_ao, n_particle, size(mock_potential_factors), &
+                                 2), kappa(n_particle * n_ao * (n_ao - 1) / 2), &
+                grad(n_particle * n_ao * (n_ao - 1) / 2), &
+                h_diag(n_particle * n_ao * (n_ao - 1) / 2)
+            integer(ip) :: n_list, k, error
             procedure(hess_x_type), pointer :: hess_x_funptr
 
             ! assume test passes
@@ -2705,9 +2694,6 @@ contains
             else
                 density_qn%evaluate_dm_os => mock_evaluate_dm_os
             end if
-            n_param = density_qn%orbitals%n_param
-            allocate(kappa(n_param), grad(n_param), h_diag(n_param), potentials_saved( &
-                n_ao, n_ao, n_particle, size(mock_potential_factors), 2))
 
             ! the checks after a failed call would read quantities it did not set
             checks: block
@@ -3036,8 +3022,11 @@ contains
         ! this function tests the subroutine which assembles the closed-shell
         ! approximate Hessian model from the history relative to the current point
         !
-        test_build_hess_model_cs = &
-            check_build_hess_model(1_ip, "test_build_hess_model_cs")
+        use otr_mo_test_reference, only: n_mo
+        use otr_common_test_reference, only: n_occ
+
+        test_build_hess_model_cs = check_build_hess_model( &
+            1_ip, n_occ(1) * (n_mo - n_occ(1)), "test_build_hess_model_cs")
 
     end function test_build_hess_model_cs
 
@@ -3046,10 +3035,11 @@ contains
         ! this function tests the subroutine which assembles the open-shell approximate
         ! Hessian model from the history relative to the current point
         !
+        use otr_mo_test_reference, only: n_param
         use otr_common_test_reference, only: n_particle
 
         test_build_hess_model_os = &
-            check_build_hess_model(n_particle, "test_build_hess_model_os")
+            check_build_hess_model(n_particle, n_param, "test_build_hess_model_os")
 
     end function test_build_hess_model_os
 
@@ -3106,7 +3096,7 @@ contains
         use otr_common_unit_tests, only: level_context
         use otr_density_qn, only: density_qn_type
         use otr_mo, only: mo_type
-        use otr_mo_test_reference, only: n_mo
+        use otr_mo_test_reference, only: n_mo, n_param
         use otr_common_test_reference, only: n_ao, n_occ, n_particle
         use otr_mo_unit_tests, only: generate_random_ao_overlap, &
                                      setup_random_mo_channels, ref_hess_x_static_mo, &
@@ -3119,9 +3109,10 @@ contains
         type(mo_type), allocatable, target :: mo
         class(density_qn_type), allocatable, target :: density_qn
         real(rp), target :: mo_coeff(n_ao, n_mo, n_particle), ao_overlap(n_ao, n_ao)
-        real(rp), allocatable :: x(:), eig_x(:), hess_x(:), expected_hess_x(:), &
-                                 packed_differences(:, :)
-        integer(ip) :: n_param, i_case, error
+        real(rp) :: x(n_param), eig_x(n_param), hess_x(n_param), &
+                    expected_hess_x(n_param)
+        real(rp), allocatable :: packed_differences(:, :)
+        integer(ip) :: i_case, error
         character(len=:), allocatable :: case_name
 
         ! assume tests pass
@@ -3134,8 +3125,6 @@ contains
         call setup_density_qn_and_mo_objects(density_qn, mo, mo_coeff, ao_overlap, &
                                              n_occ, context)
         call setup_random_mo_channels(mo, n_occ, n_mo)
-        n_param = density_qn%orbitals%n_param
-        allocate(x(n_param), hess_x(n_param))
         call random_number(x)
         eig_x = ref_rotate_eigenbasis_mo(x, mo%mo_channels, n_mo, .true.)
 
@@ -3301,7 +3290,7 @@ contains
         ! orbital bases
         !
         use otr_common_test_reference, only: n_ao, n_occ, n_particle_ref => n_particle
-        use otr_mo_test_reference, only: n_mo
+        use otr_mo_test_reference, only: n_mo, n_param_ref => n_param
         use otr_mo_unit_tests, only: generate_random_ao_overlap, &
                                      generate_random_mo_coeff, &
                                      setup_random_mo_channels, ref_hess_x_static_mo
@@ -3317,7 +3306,7 @@ contains
         type(oao_type), allocatable, target :: oao
         real(rp), target :: bracket_mo_coeff(n_ao, n_mo, n_particle_ref), &
                             bracket_overlap(n_ao, n_ao)
-        real(rp), allocatable :: x(:), inv_x(:)
+        real(rp) :: x(n_param_ref), inv_x(n_param_ref)
         integer(ip) :: i_basis, n_particle, inv_error, i_channel
 
         ! assume tests pass
@@ -3361,7 +3350,6 @@ contains
         density_qn%projection_dirs = density_qn%expansion_dirs
         density_qn%coupling_matrix = -2.0_rp
         density_qn%error_origin = error_density_qn
-        allocate(x(mo%n_param), inv_x(mo%n_param))
         call random_number(x)
         call density_qn%inv_hess_x(x, inv_x, inv_error)
         if (inv_error /= error_density_qn + 1) then
@@ -3397,16 +3385,15 @@ contains
             logical, intent(inout) :: passed
             real(rp), intent(in), optional :: dm_oao(:, :, :)
 
-            real(rp), allocatable :: actual(:), shifted(:, :), solution(:, :)
-            integer(ip), allocatable :: ipiv(:)
-            integer(ip) :: error, n, i_shift, j, info
+            real(rp) :: actual(size(vector)), shifted(size(hess, 1), size(hess, 2)), &
+                        solution(size(vector), 1)
+            integer(ip) :: ipiv(size(vector)), error, n, i_shift, j, info
             real(rp) :: shift
             logical :: matches
             character(len=:), allocatable :: entry_point
             external :: dgesv
 
             n = size(vector, kind=ip)
-            allocate(actual(n), ipiv(n))
 
             ! check the shifted entry point against the reference shifted by the level
             ! shift and the unshifted one against the reference itself
@@ -3758,7 +3745,7 @@ contains
         use opentrustregion_core, only: precond_rel_floor_factor
         use otr_common, only: min_orbital_energy_diff
         use otr_common_test_reference, only: n_ao, n_occ, n_particle
-        use otr_mo_test_reference, only: n_mo
+        use otr_mo_test_reference, only: n_mo, n_param
         use otr_mo_unit_tests, only: generate_random_ao_overlap, &
                                      setup_random_mo_channels, &
                                      ref_rotate_eigenbasis_mo, ref_hess_eigval_pairs_mo
@@ -3776,10 +3763,9 @@ contains
         class(density_qn_type), allocatable, target :: density_qn
         type(mo_type), allocatable, target :: mo
         real(rp), target :: mo_coeff(n_ao, n_mo, n_particle), ao_overlap(n_ao, n_ao)
-        real(rp) :: coupling(n_dirs, n_dirs), virt_eigval
-        real(rp), allocatable :: divisors(:), dirs(:, :), scaled_dirs(:, :), x(:), &
-                                 identity(:, :)
-        integer(ip) :: n_param
+        real(rp) :: coupling(n_dirs, n_dirs), virt_eigval, divisors(n_param), &
+                    dirs(n_param, n_dirs), scaled_dirs(n_param, n_dirs), x(n_param), &
+                    identity(n_param, n_param)
 
         ! assume tests pass
         test_inv_pd_hess_x_density_qn = .true.
@@ -3794,14 +3780,12 @@ contains
         call setup_random_mo_channels(mo, n_occ, n_mo)
         virt_eigval = mo%mo_channels(1)%virt_eigvals(1)
         mo%mo_channels(1)%virt_eigvals(1) = mo%mo_channels(1)%occ_eigvals(1)
-        n_param = mo%n_param
 
         ! floored magnitudes D of the eigenvalue pairs of the static part, random
         ! directions E in its eigenbasis, the last of which vanishes, so that their
         ! overlap is singular, the scaled directions D^-1/2 E and a random vector
         divisors = max(abs(ref_hess_eigval_pairs_mo(mo%mo_channels)), &
                        2.0_rp * min_orbital_energy_diff)
-        allocate(dirs(n_param, n_dirs), x(n_param))
         call random_number(dirs)
         dirs = dirs - 0.5_rp
         dirs(:, n_dirs) = 0.0_rp
@@ -3879,8 +3863,8 @@ contains
             real(rp), intent(in) :: middle(:, :)
             logical :: passed
 
-            real(rp) :: eigvals(n_param), eigvecs(n_param, n_param), actual(n_param)
-            real(rp), allocatable :: expected(:)
+            real(rp) :: eigvals(n_param), eigvecs(n_param, n_param), actual(n_param), &
+                        expected(n_param)
             integer(ip) :: error
 
             ! assume check passes
@@ -3930,8 +3914,8 @@ contains
 
         type(mock_orbital_basis_type), target :: basis
         type(density_qn_mo_type) :: density_qn
-        real(rp) :: projection(n_param, n_dirs), divisors(n_param)
-        real(rp), allocatable :: overlap(:, :)
+        real(rp) :: projection(n_param, n_dirs), divisors(n_param), &
+                    overlap(n_dirs, n_dirs)
         integer(ip) :: i_case
 
         ! assume tests pass
@@ -4002,8 +3986,7 @@ contains
         type(oao_type), allocatable, target :: oao
         type(density_qn_oao_type) :: density_qn
         real(rp) :: expansion(n_param, n_dirs), projection(n_param, n_dirs), &
-                    divisors(n_param)
-        real(rp), allocatable :: overlap(:, :)
+                    divisors(n_param), overlap(n_dirs, n_dirs)
         integer(ip) :: i_case
 
         ! assume tests pass
@@ -5110,7 +5093,8 @@ contains
 
         type(oao_type), allocatable, target :: oao
         type(density_qn_oao_type) :: density_qn
-        real(rp), allocatable :: partition(:, :, :), expected(:, :, :)
+        real(rp) :: expected(n_ao, n_ao, n_particle)
+        real(rp), allocatable :: partition(:, :, :)
         integer(ip) :: k, i_mode, error
         character(len=:), allocatable :: mode
 
@@ -5127,7 +5111,7 @@ contains
         allocate(oao%dm_oao(n_ao, n_ao, n_particle), &
                  oao%fock_static(n_ao, n_ao, n_particle), &
                  oao%hess_eigvecs(n_ao, n_ao, n_particle), &
-                 oao%hess_eigvals(n_ao, n_particle), expected(n_ao, n_ao, n_particle))
+                 oao%hess_eigvals(n_ao, n_particle))
         do k = 1, n_particle
             oao%dm_oao(:, :, k) = generate_random_density_matrix(n_ao, n_occ(k))
             oao%fock_static(:, :, k) = generate_random_symm_matrix(n_ao)
@@ -5334,10 +5318,11 @@ contains
 
         type(oao_type), allocatable, target :: oao
         type(density_qn_oao_type) :: density_qn
-        real(rp) :: dm_oao(n_ao, n_ao, n_particle)
-        real(rp) :: diff(n_ao, n_ao, n_particle, n_list), expected(n_param, n_list), &
-                    cols(n_particle * n_ao * (n_ao + 1) / 2, n_list)
-        real(rp), allocatable :: partition(:, :, :), packed(:, :), source_diff(:, :, :)
+        real(rp) :: dm_oao(n_ao, n_ao, n_particle), &
+                    diff(n_ao, n_ao, n_particle, n_list), expected(n_param, n_list), &
+                    cols(n_particle * n_ao * (n_ao + 1) / 2, n_list), &
+                    source_diff(n_ao, n_ao, n_particle)
+        real(rp), allocatable :: partition(:, :, :), packed(:, :)
         integer(ip) :: i_mode, j, k
         character(len=:), allocatable :: mode
 
@@ -5522,8 +5507,8 @@ contains
 
         type(oao_type), allocatable, target :: oao
         type(density_qn_oao_type) :: density_qn
-        real(rp) :: dm_oao(n_ao, n_ao, n_particle)
-        real(rp) :: x(n_param), unit_triangle(n_ao * (n_ao + 1) / 2, n_particle), &
+        real(rp) :: dm_oao(n_ao, n_ao, n_particle), x(n_param), &
+                    unit_triangle(n_ao * (n_ao + 1) / 2, n_particle), &
                     expected(n_ao * (n_ao + 1) / 2, n_particle)
         real(rp), allocatable :: adjoint(:, :)
         integer(ip) :: i, j
@@ -5673,13 +5658,14 @@ contains
         !
         use otr_density_qn, only: density_qn_mo_type
         use otr_mo, only: mo_type
+        use otr_mo_test_reference, only: n_param
         use otr_common_test_reference, only: n_occ
         use otr_mo_unit_tests, only: setup_minimal_mo_object
         use opentrustregion_unit_tests, only: identity_matrix
 
         type(mo_type), allocatable, target :: mo
         type(density_qn_mo_type) :: density_qn
-        real(rp), allocatable :: x(:)
+        real(rp) :: x(n_param)
         integer(ip) :: k
 
         ! assume tests pass
@@ -5696,7 +5682,6 @@ contains
             end associate
         end do
         density_qn = density_qn_mo_type(mo)
-        allocate(x(mo%n_param))
         call random_number(x)
 
         ! call routine and determine if the trial vector is doubled
@@ -7122,7 +7107,8 @@ contains
             logical, intent(in), optional :: keep(:)
             logical :: passed
 
-            real(rp), allocatable :: chol(:, :), gram(:, :)
+            real(rp) :: gram(size(history_cols, 2), size(history_cols, 2))
+            real(rp), allocatable :: chol(:, :)
             integer(ip), allocatable :: map(:)
             integer(ip) :: n_accepted
 
@@ -7306,9 +7292,9 @@ contains
         integer(ip), parameter :: n_diff = 3, n_accepted = 2, flat_len = n_ao * n_ao
 
         real(rp) :: chol(n_accepted, n_accepted), dm_cols(flat_len, n_diff), &
-                    v_cols(flat_len, n_diff)
-        real(rp), allocatable :: a_inv(:, :), expected(:, :), a_tilde(:, :), &
-                                 y_gram(:, :)
+                    v_cols(flat_len, n_diff), expected(n_accepted, n_accepted), &
+                    a_tilde(n_accepted, n_accepted), y_gram(n_accepted, n_accepted)
+        real(rp), allocatable :: a_inv(:, :)
         integer(ip) :: map(n_accepted), error
         type(density_qn_settings_type) :: settings
 
@@ -7392,9 +7378,10 @@ contains
         real(rp), parameter :: noise = 1e-20_rp
 
         real(rp) :: a_coulomb(n_diff, n_diff), a_exchange(n_diff, n_diff), &
-                    chol(n_accepted, n_accepted), scale
-        real(rp), allocatable :: a_inv(:, :), expected(:, :), a_tilde_coulomb(:, :), &
-                                 a_tilde_exchange(:, :)
+                    chol(n_accepted, n_accepted), scale, &
+                    a_tilde_coulomb(n_accepted, n_accepted), &
+                    a_tilde_exchange(n_accepted, n_accepted)
+        real(rp), allocatable :: a_inv(:, :), expected(:, :)
         integer(ip) :: map(n_accepted), error
         type(density_qn_settings_type) :: settings
 
@@ -7510,11 +7497,11 @@ contains
             real(rp) :: scale_out
 
             integer(ip) :: n, info
-            real(rp), allocatable :: vecs(:, :), vals(:), work(:)
+            real(rp) :: vecs(size(a, 1), size(a, 1)), vals(size(a, 1)), &
+                        work(3 * size(a, 1))
             external :: dsyev
 
             n = size(a, 1)
-            allocate(vecs(n, n), vals(n), work(3 * n))
             vecs = 0.5_rp * (a + transpose(a))
             call dsyev("N", "U", n, vecs, n, vals, work, 3_ip * n, info)
             scale_out = maxval(abs(vals))
@@ -7532,8 +7519,9 @@ contains
 
         integer(ip), parameter :: n_dm = 3, n_accepted = 2, n_rows = 7
         integer(ip) :: map(n_accepted)
-        real(rp) :: v_cols(n_rows, n_dm), chol(n_accepted, n_accepted), gram(n_dm, n_dm)
-        real(rp), allocatable :: y_gram(:, :), expected(:, :)
+        real(rp) :: v_cols(n_rows, n_dm), chol(n_accepted, n_accepted), &
+                    gram(n_dm, n_dm), expected(n_accepted, n_accepted)
+        real(rp), allocatable :: y_gram(:, :)
 
         ! assume tests pass
         test_response_gram = .true.
@@ -8302,8 +8290,8 @@ contains
 
         integer(ip), parameter :: n = 4
 
-        real(rp) :: matrices(n, n, n_particle, 2), symm(n, n, n_particle, 2)
-        real(rp), allocatable :: triangles(:, :, :)
+        real(rp) :: matrices(n, n, n_particle, 2), symm(n, n, n_particle, 2), &
+                    triangles(n * (n + 1) / 2, n_particle, 2)
         integer(ip) :: i, j, k
 
         ! assume tests pass
@@ -8326,7 +8314,6 @@ contains
         ! call routine and determine if the triangles match the independent reference
         ! of the symmetric matrices and if their dot products are the Frobenius inner
         ! products of these
-        allocate(triangles(n * (n + 1) / 2, n_particle, 2))
         do k = 1, 2
             triangles(:, :, k) = upper_to_triangle(matrices(:, :, :, k))
         end do
