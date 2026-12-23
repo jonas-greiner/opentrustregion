@@ -370,22 +370,32 @@ contains
 
     end subroutine recording_pack_differences
 
-    subroutine recording_read_difference(self, i_entry, quantity, difference, error)
+    subroutine recording_read_difference(self, i_entry, quantity, difference, error, &
+                                         offset)
         !
-        ! this subroutine returns the difference of a history entry of the recording
-        ! density QN object as its element numbers in column-major order plus 100 times
-        ! the entry and 1000 times the quantity
+        ! this subroutine returns the elements of the difference of a history entry of
+        ! the recording density QN object from behind the given offset on as their
+        ! numbers in the column of the entry, the triangles of every particle channel
+        ! in column-major order, plus 100 times the entry and 1000 times the quantity
         !
         class(recording_density_qn_type), intent(in) :: self
         integer(ip), intent(in) :: i_entry, quantity
         real(rp), intent(out) :: difference(:, :)
         integer(ip), intent(out) :: error
+        integer(ip), intent(in), optional :: offset
 
-        integer(ip) :: i
+        integer(ip) :: n_tri, first, i, j
 
-        difference = &
-            reshape([(real(i, kind=rp), i=1, size(difference))], shape(difference)) + &
-            100.0_rp * real(i_entry, kind=rp) + 1000.0_rp * real(quantity, kind=rp)
+        n_tri = self%n_hist * (self%n_hist + 1) / 2
+        first = 1
+        if (present(offset)) first = offset + 1
+        do j = 1, size(difference, 2, kind=ip)
+            do i = 1, size(difference, 1, kind=ip)
+                difference(i, j) = real((j - 1) * n_tri + first + i - 1, kind=rp) + &
+                                   100.0_rp * real(i_entry, kind=rp) + &
+                                   1000.0_rp * real(quantity, kind=rp)
+            end do
+        end do
         error = self%error
 
     end subroutine recording_read_difference
@@ -739,21 +749,6 @@ contains
         end do
 
     end function ref_packed_history_differences
-
-    function ref_build_a_part(dm_cols, v_cols) result(a)
-        !
-        ! this function independently reproduces the raw product A = S^T Y of the
-        ! history columns, together with its symmetrization
-        !
-        real(rp), intent(in) :: dm_cols(:, :), v_cols(:, :)
-        real(rp) :: a(size(dm_cols, 2), size(v_cols, 2))
-
-        real(rp) :: raw(size(dm_cols, 2), size(v_cols, 2))
-
-        raw = matmul(transpose(dm_cols), v_cols)
-        a = 0.5_rp * (raw + transpose(raw))
-
-    end function ref_build_a_part
 
     function ref_ms_a_inv(a_tilde, y_gram) result(a_inv)
         !
@@ -5981,46 +5976,60 @@ contains
     logical(c_bool) function test_low_rank_columns() bind(C)
         !
         ! this function tests the subroutine which returns the columns the directions
-        ! of the low-rank part of the approximate Hessian are rebased from, which hands
-        ! the history columns, the partition and the source channels to the packing and
-        ! passes on what it returns or, without the response in the preconditioner,
-        ! returns the coefficients of the quantity of every entry and channel over the
-        ! history differences, for the closed and the open shell
+        ! of the low-rank part of the approximate Hessian are rebased from, which reads
+        ! the history column of every entry, hands it, the partition and the source
+        ! channels to the packing and passes on what it returns and an error of the
+        ! reading or, without the response in the preconditioner, returns the
+        ! coefficients of the quantity of every entry and channel over the history
+        ! differences, for the closed and the open shell
         !
         use otr_density_qn, only: coulomb_quantity, exchange_quantity, &
                                   nonlinear_quantity, linear_quantity, n_quantities
 
-        integer(ip), parameter :: n_list = 3, n_rows = 5, n_hist = 2
+        integer(ip), parameter :: n_list = 3, n_hist = 2, &
+                                  n_rows = 2 * n_hist * (n_hist + 1) / 2
 
         type(recording_density_qn_type), target :: density_qn
         type(recording_basis_type), target :: basis
         real(rp) :: cols(n_rows, n_list)
         real(rp), allocatable :: partition(:, :, :), columns(:, :), expected(:, :)
         integer(ip), allocatable :: sources(:)
-        integer(ip) :: n_part, i_quantity, quantity, i_sources, source, k, i
+        integer(ip) :: n_part, i_quantity, quantity, i_sources, source, k, i, error
         character(len=:), allocatable :: case_name
 
         ! assume tests pass
         test_low_rank_columns = .true.
 
-        ! set up the density QN object with a history and a recording orbital basis,
-        ! random history columns and a random partition
+        ! set up the density QN object with a history and a recording orbital basis of
+        ! as many parameters as a history column of both particle channels has rows and
+        ! a random partition, and form the history columns of the Coulomb potential the
+        ! recording reading returns
         density_qn%orbitals => basis
+        density_qn%n_hist = n_hist
+        basis%n_param = n_rows
         allocate(density_qn%history(n_list), partition(n_hist, n_hist, 2))
-        call random_number(cols)
         call random_number(partition)
+        do k = 1, n_list
+            cols(:, k) = [(real(i, kind=rp), i=1, n_rows)] + 100.0_rp * &
+                         real(k, kind=rp) + 1000.0_rp * real(coulomb_quantity, kind=rp)
+        end do
 
         ! call routine with the response in the preconditioner, with and without source
-        ! channels, and determine if the history columns, the partition and the source
-        ! channels are handed to the packing and its result is passed on
+        ! channels, and determine if the history column of every entry, the partition
+        ! and the source channels are handed to the packing, of which the last column
+        ! is kept, and its result is passed on
         basis%n_particle = 2
         do i_sources = 1, 2
             if (i_sources == 1) then
-                call density_qn%low_rank_columns(coulomb_quantity, cols, partition, &
-                                                 columns, [2_ip, 1_ip])
+                call density_qn%low_rank_columns(coulomb_quantity, partition, columns, &
+                                                 error, [2_ip, 1_ip])
             else
-                call density_qn%low_rank_columns(coulomb_quantity, cols, partition, &
-                                                 columns)
+                call density_qn%low_rank_columns(coulomb_quantity, partition, columns, &
+                                                 error)
+            end if
+            if (error /= 0) then
+                write(stderr, *) "test_low_rank_columns failed: Produced error."
+                test_low_rank_columns = .false.
             end if
             if (.not. allocated(received_cols) .or. &
                 .not. allocated(received_partition)) then
@@ -6028,7 +6037,7 @@ contains
                 test_low_rank_columns = .false.
                 return
             end if
-            if (.not. all(is_close(received_cols, cols, 0.0_rp)) .or. &
+            if (.not. all(is_close(received_cols(:, 1), cols(:, n_list), 0.0_rp)) .or. &
                 .not. all(is_close(received_partition, partition, 0.0_rp))) then
                 write(stderr, *) "test_low_rank_columns failed: History columns or "// &
                     "partition not handed to the packing."
@@ -6056,6 +6065,23 @@ contains
             end if
             deallocate(received_cols, received_partition)
         end do
+
+        ! call routine with a failing reading and determine if its error is passed on
+        ! without packing
+        density_qn%error = 1
+        call density_qn%low_rank_columns(coulomb_quantity, partition, columns, error)
+        density_qn%error = 0
+        if (error /= 1) then
+            write(stderr, *) "test_low_rank_columns failed: Error of the reading "// &
+                "not passed on."
+            test_low_rank_columns = .false.
+        end if
+        if (allocated(received_cols)) then
+            write(stderr, *) "test_low_rank_columns failed: Packing called after a "// &
+                "failed reading."
+            test_low_rank_columns = .false.
+            deallocate(received_cols, received_partition)
+        end if
 
         ! call routine without the response in the preconditioner for a quantity of its
         ! own and for the linear potential, with every channel taken from its own and,
@@ -6092,11 +6118,11 @@ contains
                         end do
                     end do
                     if (i_sources == 1) then
-                        call density_qn%low_rank_columns(quantity, cols, partition, &
-                                                         columns)
+                        call density_qn%low_rank_columns(quantity, partition, columns, &
+                                                         error)
                     else
-                        call density_qn%low_rank_columns(quantity, cols, partition, &
-                                                         columns, sources)
+                        call density_qn%low_rank_columns(quantity, partition, columns, &
+                                                         error, sources)
                     end if
                     if (allocated(received_cols)) then
                         write(stderr, *) "test_low_rank_columns failed: Packing "// &
@@ -6512,151 +6538,97 @@ contains
 
     end function test_get_low_rank_hess_factors
 
-    logical(c_bool) function test_build_a_part() bind(C)
+    logical(c_bool) function test_channel_sum() bind(C)
         !
-        ! this function tests the subroutine which constructs A = S^T Y for a single
-        ! part of a coupled potential-difference response and symmetrizes it
+        ! this function tests the function which returns the sum of the blocks within
+        ! every particle channel of products of history columns over all channels, for
+        ! the closed and the open shell
         !
-        use otr_density_qn, only: build_a_part
+        use otr_density_qn, only: channel_sum
 
-        integer(ip), parameter :: n_diff = 3, n_rows = 7
-        real(rp) :: dm_cols(n_rows, n_diff), v_cols(n_rows, n_diff), &
-                    a(n_diff, n_diff), expected(n_diff, n_diff), a_empty(0, 0)
+        integer(ip), parameter :: n_list = 3
+
+        real(rp) :: products(2 * n_list, 2 * n_list)
+        real(rp), allocatable :: total(:, :)
 
         ! assume tests pass
-        test_build_a_part = .true.
+        test_channel_sum = .true.
 
-        ! random history and response so that the raw product is generically asymmetric
-        ! and the symmetrization is exercised
-        call random_number(dm_cols)
-        call random_number(v_cols)
+        ! random products, whose blocks across the channels have to be left out
+        call random_number(products)
 
-        ! get expected matrix
-        expected = ref_build_a_part(dm_cols, v_cols)
-
-        ! call routine and determine if the symmetrized matrix matches
-        call build_a_part(dm_cols, v_cols, a)
-        if (.not. all(is_close(a, expected))) then
-            write(stderr, *) "test_build_a_part failed: Incorrect symmetrized A matrix."
-            test_build_a_part = .false.
+        ! call routine for a single channel and determine if its block is returned
+        total = channel_sum(products(:n_list, :n_list), 1_ip)
+        if (any(shape(total) /= [n_list, n_list])) then
+            write(stderr, *) "test_channel_sum failed: Incorrect dimensions for "// &
+                "the closed shell."
+            test_channel_sum = .false.
+        else if (.not. all(is_close(total, products(:n_list, :n_list), 0.0_rp))) then
+            write(stderr, *) "test_channel_sum failed: Block not returned for the "// &
+                "closed shell."
+            test_channel_sum = .false.
         end if
 
-        ! call routine for an empty history, which has to return without handing BLAS
-        ! the vanishing leading dimension of its result, which reference BLAS rejects
-        call build_a_part(dm_cols(:, :0), v_cols(:, :0), a_empty)
-
-    end function test_build_a_part
-
-    logical(c_bool) function test_channel_products() bind(C)
-        !
-        ! this function tests the function which returns the products of the rows of
-        ! every particle channel of density matrix difference columns with those of
-        ! every channel of potential difference columns, within and across the
-        ! channels as requested, as blocks of a matrix over both channels
-        !
-        use otr_density_qn, only: channel_products
-
-        integer(ip), parameter :: n_diff = 3, n_rows = 4, n_flat = 2 * n_rows
-        logical, parameter :: requests(2, 4) = reshape([.true., .true., &
-                                                        .true., .false., &
-                                                        .false., .true., &
-                                                        .false., .false.], [2, 4])
-
-        real(rp) :: dm_cols(n_flat, n_diff), v_cols(n_flat, n_diff), &
-                    expected(2 * n_diff, 2 * n_diff)
-        real(rp), allocatable :: products(:, :)
-        integer(ip) :: rows(2, 2), i, j, k
-
-        ! assume tests pass
-        test_channel_products = .true.
-
-        ! random columns of two channels of equally many rows
-        call random_number(dm_cols)
-        call random_number(v_cols)
-        rows = reshape([1_ip, n_rows, &
-                        n_rows + 1_ip, n_flat], [2, 2])
-
-        ! call routine for every request of the blocks within and across the channels
-        ! and determine if the requested blocks are the products of the rows of their
-        ! channels and the others vanish
-        do k = 1, size(requests, 2)
-            expected = 0.0_rp
-            do i = 1, 2
-                do j = 1, 2
-                    if ((i == j .and. requests(1, k)) .or. (i /= j .and. requests( &
-                        2, k))) expected((i - 1) * n_diff + 1:i * n_diff, &
-                                         (j - 1) * n_diff + 1:j * n_diff) = &
-                        matmul(transpose(dm_cols(rows(1, i):rows(2, i), :)), &
-                               v_cols(rows(1, j):rows(2, j), :))
-                end do
-            end do
-            products = channel_products(dm_cols, v_cols, rows, requests(1, k), &
-                                        requests(2, k))
-            if (any(shape(products) /= [2 * n_diff, 2 * n_diff])) then
-                write(stderr, *) "test_channel_products failed: Incorrect dimensions."
-                test_channel_products = .false.
-            else if (.not. all(is_close(products, expected))) then
-                write(stderr, *) "test_channel_products failed: Incorrect products."
-                test_channel_products = .false.
-            end if
-        end do
-
-        ! call routine for an empty history and determine if the products are empty
-        products = channel_products(dm_cols(:, :0), v_cols(:, :0), rows, .true., .true.)
-        if (size(products) /= 0) then
-            write(stderr, *) "test_channel_products failed: Products not empty for "// &
-                "an empty history."
-            test_channel_products = .false.
+        ! call routine for two channels and determine if the sum of the blocks within
+        ! the channels is returned
+        total = channel_sum(products, 2_ip)
+        if (any(shape(total) /= [n_list, n_list])) then
+            write(stderr, *) "test_channel_sum failed: Incorrect dimensions for "// &
+                "the open shell."
+            test_channel_sum = .false.
+        else if (.not. all(is_close(total, products(:n_list, :n_list) + &
+                                    products(n_list + 1:, n_list + 1:)))) then
+            write(stderr, *) "test_channel_sum failed: Incorrect sum for the open "// &
+                "shell."
+            test_channel_sum = .false.
         end if
 
-    end function test_channel_products
+    end function test_channel_sum
 
-    logical(c_bool) function test_build_a_transformed() bind(C)
+    logical(c_bool) function test_symm_congruence_transform() bind(C)
         !
-        ! this function tests the function which builds the A = S^T Y matrix of a
+        ! this function tests the function which symmetrizes the A = S^T Y matrix of a
         ! single part of the response and congruence-transforms it into the
         ! orthonormalized basis of that part
         !
-        use otr_density_qn, only: build_a_transformed
+        use otr_density_qn, only: symm_congruence_transform
 
-        integer(ip), parameter :: n_diff = 3, n_rows = 7
+        integer(ip), parameter :: n_diff = 3
 
-        real(rp) :: dm_cols(n_rows, n_diff), v_cols(n_rows, n_diff), &
-                    expected(n_diff, n_diff), chol(n_diff, n_diff)
-        real(rp), allocatable :: a_t(:, :)
+        real(rp) :: a(n_diff, n_diff), expected(n_diff, n_diff), chol(n_diff, n_diff)
+        real(rp), allocatable :: a_tilde(:, :)
         integer(ip) :: map(n_diff)
 
         ! assume tests pass
-        test_build_a_transformed = .true.
+        test_symm_congruence_transform = .true.
 
-        ! random density matrix and potential differences, so that the symmetrization
-        ! acts on a generically asymmetric contribution
-        call random_number(dm_cols)
-        call random_number(v_cols)
-        expected = ref_build_a_part(dm_cols, v_cols)
+        ! random matrix, which is generally asymmetric before the symmetrization
+        call random_number(a)
+        expected = 0.5_rp * (a + transpose(a))
 
         ! reorder and congruence-transform into an arbitrary orthonormalized basis
         map = [2, 3, 1]
         chol = generate_random_cholesky_factor(n_diff)
 
-        ! generate A matrix and determine if undoing the transform by left- and
+        ! transform the matrix and determine if undoing the transform by left- and
         ! right-multiplying by the Cholesky factor again reproduces the gathered,
         ! reordered raw symmetrized matrix
-        a_t = build_a_transformed(dm_cols, v_cols, map, chol)
-        if (size(a_t, 1) /= n_diff .or. size(a_t, 2) /= n_diff) then
-            write(stderr, *) "test_build_a_transformed failed: Incorrect dimensions."
-            test_build_a_transformed = .false.
+        a_tilde = symm_congruence_transform(a, map, chol)
+        if (size(a_tilde, 1) /= n_diff .or. size(a_tilde, 2) /= n_diff) then
+            write(stderr, *) "test_symm_congruence_transform failed: Incorrect "// &
+                "dimensions."
+            test_symm_congruence_transform = .false.
             return
         end if
-        if (.not. is_at_most(norm2(matmul(transpose(chol), matmul(a_t, chol)) - &
+        if (.not. is_at_most(norm2(matmul(transpose(chol), matmul(a_tilde, chol)) - &
                                    expected(map, map)), tol)) then
-            write(stderr, *) "test_build_a_transformed failed: Result does not "// &
-                "invert back to the gathered, reordered raw symmetrized matrix."
-            test_build_a_transformed = .false.
+            write(stderr, *) "test_symm_congruence_transform failed: Result does "// &
+                "not invert back to the gathered, reordered raw symmetrized matrix."
+            test_symm_congruence_transform = .false.
         end if
-        deallocate(a_t)
+        deallocate(a_tilde)
 
-    end function test_build_a_transformed
+    end function test_symm_congruence_transform
 
     logical(c_bool) function test_build_a_block_linear_os() bind(C)
         !
@@ -6728,67 +6700,6 @@ contains
         end if
 
     end function test_build_a_block_linear_os
-
-    logical(c_bool) function test_build_a_block_nonlinear_os() bind(C)
-        !
-        ! this function tests the function which builds the open-shell A = S^T Y matrix
-        ! of the non-linear response and congruence-transforms it
-        !
-        use otr_density_qn, only: build_a_block_nonlinear_os
-        use otr_common_test_reference, only: n_particle
-
-        integer(ip), parameter :: n_diff = 3, n_col = n_particle * n_diff, &
-                                  n_rows(n_particle) = [4, 3]
-
-        real(rp) :: dm_cols(sum(n_rows), n_diff), &
-                    v_nonlinear_cols(sum(n_rows), n_diff), &
-                    expected_a_block(n_col, n_col), chol(n_col, n_col)
-        real(rp), allocatable :: a_block(:, :)
-        integer(ip) :: rows(2, n_particle), map(n_col), j, lo, hi
-
-        ! assume tests pass
-        test_build_a_block_nonlinear_os = .true.
-
-        ! random per-channel histories and non-linear potentials, so that every
-        ! diagonal block is generically asymmetric
-        call random_number(dm_cols)
-        call random_number(v_nonlinear_cols)
-        rows = reshape([1_ip, n_rows(1), &
-                        n_rows(1) + 1_ip, sum(n_rows)], [2, 2])
-
-        ! the non-linear response has no opposite-spin counterpart, so only the
-        ! diagonal blocks are populated, each holding the symmetrized non-linear
-        ! contribution of one channel
-        expected_a_block = 0.0_rp
-        do j = 1, 2
-            lo = (j - 1) * n_diff + 1
-            hi = j * n_diff
-            expected_a_block(lo:hi, lo:hi) = ref_build_a_part( &
-                dm_cols(rows(1, j):rows(2, j), :), &
-                v_nonlinear_cols(rows(1, j):rows(2, j), :))
-        end do
-
-        ! reorder and congruence-transform into an arbitrary orthonormalized basis
-        map = [4, 1, 6, 2, 5, 3]
-        chol = generate_random_cholesky_factor(n_col)
-
-        ! generate A matrix and determine if undoing the transform reproduces the
-        ! gathered, reordered raw block matrix
-        a_block = build_a_block_nonlinear_os(dm_cols, v_nonlinear_cols, rows, map, chol)
-        if (size(a_block, 1) /= n_col .or. size(a_block, 2) /= n_col) then
-            write(stderr, *) "test_build_a_block_nonlinear_os failed: Incorrect "// &
-                "dimensions."
-            test_build_a_block_nonlinear_os = .false.
-            return
-        end if
-        if (.not. is_at_most(norm2(matmul(transpose(chol), matmul(a_block, chol)) - &
-                                   expected_a_block(map, map)), tol)) then
-            write(stderr, *) "test_build_a_block_nonlinear_os failed: Result does "// &
-                "not invert back to the gathered, reordered raw block matrix."
-            test_build_a_block_nonlinear_os = .false.
-        end if
-
-    end function test_build_a_block_nonlinear_os
 
     logical(c_bool) function test_cross_symmetrize() bind(C)
         !
@@ -6938,24 +6849,27 @@ contains
         !
         use otr_density_qn, only: history_step_mask
 
-        integer(ip), parameter :: n_rows = 4, n_diff = 3, n_rows_os = 8, n_diff_os = 2
+        integer(ip), parameter :: n_rows = 4, n_diff = 3
         real(rp), parameter :: max_step = 5.0_rp
 
-        real(rp) :: dm_cols(n_rows, n_diff), dm_cols_os(n_rows_os, n_diff_os)
+        real(rp) :: dm_cols(n_rows, n_diff), gram(n_diff, n_diff)
         logical, allocatable :: keep(:)
 
         ! assume tests pass
         test_history_step_mask = .true.
 
         ! initialize a history whose second step is exactly as long as the longest step
-        ! the window admits and whose third is far longer
+        ! the window admits and whose third is far longer, which overlaps the first, so
+        ! that the Gram matrix of its columns is not diagonal
         dm_cols = 0.0_rp
         dm_cols(1, 1) = 1.0_rp
         dm_cols(3, 2) = max_step
+        dm_cols(1, 3) = 1.0_rp
         dm_cols(2, 3) = 1e4_rp
+        gram = matmul(transpose(dm_cols), dm_cols)
 
         ! call routine and determine that only the entry beyond the window is dropped
-        keep = history_step_mask(dm_cols, max_step)
+        keep = history_step_mask(gram, max_step)
         if (size(keep) /= n_diff) then
             write(stderr, *) "test_history_step_mask failed: Incorrect number of "// &
                 "entries."
@@ -6975,29 +6889,16 @@ contains
 
         ! a window shorter than every step drops the entire history, which an
         ! unbounded window keeps
-        keep = history_step_mask(dm_cols, 0.5_rp)
+        keep = history_step_mask(gram, 0.5_rp)
         if (any(keep)) then
             write(stderr, *) "test_history_step_mask failed: An entry beyond a "// &
                 "window shorter than every step was kept."
             test_history_step_mask = .false.
         end if
-        keep = history_step_mask(dm_cols, huge(1.0_rp))
+        keep = history_step_mask(gram, huge(1.0_rp))
         if (.not. all(keep)) then
             write(stderr, *) "test_history_step_mask failed: The history was not "// &
                 "kept in full for an unbounded window."
-            test_history_step_mask = .false.
-        end if
-
-        ! the open-shell step length spans both spin channels, so an entry that is long
-        ! only in the rows of the second one still has to be dropped
-        dm_cols_os = 0.0_rp
-        dm_cols_os(1, 1) = 1.0_rp
-        dm_cols_os(1, 2) = 1.0_rp
-        dm_cols_os(6, 2) = 1e4_rp
-        keep = history_step_mask(dm_cols_os, max_step)
-        if (.not. keep(1) .or. keep(2)) then
-            write(stderr, *) "test_history_step_mask failed: An entry beyond the "// &
-                "window only through its second spin channel was not dropped."
             test_history_step_mask = .false.
         end if
 
@@ -7006,8 +6907,7 @@ contains
     logical(c_bool) function test_factorize_history() bind(C)
         !
         ! this function tests the subroutine which performs a pivoted, rank-revealing
-        ! Cholesky factorization of the Gram matrix of a set of flattened history
-        ! vectors
+        ! Cholesky factorization of the given Gram matrix of a set of history vectors
         !
         integer(ip), parameter :: n_rows = 4, n_diff = 3
         real(rp), parameter :: small_norm = 1e-8_rp, large_norm = 1e6_rp
@@ -7115,9 +7015,10 @@ contains
             ! assume test passes
             passed = .true.
 
-            ! call routine and determine if the accepted columns and the factor match
-            call factorize_history(history_cols, chol, map, n_accepted, keep)
+            ! call routine for the Gram matrix of the columns and determine if the
+            ! accepted columns and the factor match
             gram = matmul(transpose(history_cols), history_cols)
+            call factorize_history(gram, chol, map, n_accepted, keep)
             if (n_accepted /= size(expected_map) .or. &
                 size(map) /= size(expected_map) .or. &
                 any(shape(chol) /= size(expected_map))) then
@@ -7282,7 +7183,8 @@ contains
     logical(c_bool) function test_get_ms_a_inv() bind(C)
         !
         ! this function tests the subroutine which computes the pseudoinverse
-        ! multisecant SR1 matrix of one part of the response
+        ! multisecant SR1 matrix of one part of the response from the products of its
+        ! history columns
         !
         use otr_density_qn, only: get_ms_a_inv, density_qn_settings_type
         use otr_common_test_reference, only: n_ao
@@ -7292,8 +7194,10 @@ contains
         integer(ip), parameter :: n_diff = 3, n_accepted = 2, flat_len = n_ao * n_ao
 
         real(rp) :: chol(n_accepted, n_accepted), dm_cols(flat_len, n_diff), &
-                    v_cols(flat_len, n_diff), expected(n_accepted, n_accepted), &
-                    a_tilde(n_accepted, n_accepted), y_gram(n_accepted, n_accepted)
+                    v_cols(flat_len, n_diff), a(n_diff, n_diff), &
+                    y_gram(n_diff, n_diff), expected(n_accepted, n_accepted), &
+                    a_tilde(n_accepted, n_accepted), &
+                    y_gram_tilde(n_accepted, n_accepted)
         real(rp), allocatable :: a_inv(:, :)
         integer(ip) :: map(n_accepted), error
         type(density_qn_settings_type) :: settings
@@ -7317,13 +7221,16 @@ contains
         dm_cols = dm_cols - 0.5_rp
         v_cols = v_cols - 0.5_rp
 
-        ! the expected pseudoinverse is assembled independently of the routine
-        a_tilde = ref_congruence_transform(ref_build_a_part(dm_cols, v_cols), map, chol)
-        y_gram = ref_congruence_transform(matmul(transpose(v_cols), v_cols), map, chol)
-        expected = ref_ms_a_inv(a_tilde, y_gram)
+        ! the products of the history columns and the expected pseudoinverse, which is
+        ! assembled independently of the routine
+        a = matmul(transpose(dm_cols), v_cols)
+        y_gram = matmul(transpose(v_cols), v_cols)
+        a_tilde = ref_congruence_transform(0.5_rp * (a + transpose(a)), map, chol)
+        y_gram_tilde = ref_congruence_transform(y_gram, map, chol)
+        expected = ref_ms_a_inv(a_tilde, y_gram_tilde)
 
         ! call routine and determine if the pseudoinverse matches
-        call get_ms_a_inv(dm_cols, v_cols, map, chol, a_inv, settings, error)
+        call get_ms_a_inv(a, y_gram, map, chol, a_inv, settings, error)
         if (error /= 0) then
             write(stderr, *) "test_get_ms_a_inv failed: Produced error."
             test_get_ms_a_inv = .false.
@@ -7339,9 +7246,11 @@ contains
         dm_cols(n_ao + 1:, :) = 0.0_rp
         call random_number(v_cols)
         v_cols(:n_ao, :) = 1e-3_rp * v_cols(:n_ao, :)
+        a = matmul(transpose(dm_cols), v_cols)
+        y_gram = matmul(transpose(v_cols), v_cols)
 
         ! call routine and determine if the pseudoinverse vanishes
-        call get_ms_a_inv(dm_cols, v_cols, map, chol, a_inv, settings, error)
+        call get_ms_a_inv(a, y_gram, map, chol, a_inv, settings, error)
         if (error /= 0) then
             write(stderr, *) "test_get_ms_a_inv failed: Produced error for a badly "// &
                 "aligned history."
@@ -7354,7 +7263,7 @@ contains
 
         ! call routine for an empty history and determine if dimensions of the
         ! resulting pseudoinverse vanish
-        call get_ms_a_inv(dm_cols(:, :0), v_cols(:, :0), [integer(ip) :: ], &
+        call get_ms_a_inv(a(:0, :0), y_gram(:0, :0), [integer(ip) :: ], &
                           reshape([real(rp) :: ], [0, 0]), a_inv, settings, error)
         if (size(a_inv, 1) /= 0 .or. size(a_inv, 2) /= 0) then
             write(stderr, *) "test_get_ms_a_inv failed: Incorrect pseudoinverse "// &
@@ -7509,45 +7418,6 @@ contains
         end function spectral_scale
 
     end function test_get_ms_jk_inv
-
-    logical(c_bool) function test_response_gram() bind(C)
-        !
-        ! this function tests the function which returns the Gram matrix of the
-        ! response history rebased into the orthonormalized S-basis
-        !
-        use otr_density_qn, only: response_gram
-
-        integer(ip), parameter :: n_dm = 3, n_accepted = 2, n_rows = 7
-        integer(ip) :: map(n_accepted)
-        real(rp) :: v_cols(n_rows, n_dm), chol(n_accepted, n_accepted), &
-                    gram(n_dm, n_dm), expected(n_accepted, n_accepted)
-        real(rp), allocatable :: y_gram(:, :)
-
-        ! assume tests pass
-        test_response_gram = .true.
-
-        ! random response history and an upper-triangular Cholesky factor with a
-        ! non-trivial map that both selects a subset and reorders it
-        call random_number(v_cols)
-        map = [3_ip, 1_ip]
-        chol = generate_random_cholesky_factor(n_accepted)
-
-        ! build the expected Gram matrix independently from the history columns
-        gram = matmul(transpose(v_cols), v_cols)
-        expected = ref_congruence_transform(gram, map, chol)
-
-        ! call routine and determine if the rebased Gram matrix matches
-        y_gram = response_gram(v_cols, map, chol)
-        if (size(y_gram, 1) /= n_accepted .or. size(y_gram, 2) /= n_accepted) then
-            write(stderr, *) "test_response_gram failed: Incorrect shape."
-            test_response_gram = .false.
-        else if (.not. all(is_close(y_gram, expected))) then
-            write(stderr, *) "test_response_gram failed: Incorrect rebased "// &
-                "response Gram matrix."
-            test_response_gram = .false.
-        end if
-
-    end function test_response_gram
 
     logical(c_bool) function test_apply_ms_sr1_skip() bind(C)
         !
@@ -7746,85 +7616,132 @@ contains
 
     end function test_find_trial
 
-    logical(c_bool) function test_difference_columns() bind(C)
+    logical(c_bool) function test_history_products() bind(C)
         !
-        ! this function tests the subroutine which returns the history columns of a
-        ! quantity, which hands every history entry and the quantity to the reading of
-        ! the difference, writes what it returns into the column of the entry and
-        ! passes on its error
+        ! this function tests the subroutine which returns the products of the history
+        ! columns of the pairs of quantities the QN method uses, which reads the
+        ! differences of every entry block of rows by block of rows, accumulates their
+        ! products over the blocks and passes on the error of the reading, for the
+        ! closed and the open shell
         !
-        use otr_density_qn, only: linear_quantity
-        use otr_common_test_reference, only: n_particle
+        use otr_density_qn, only: dm_quantity, coulomb_quantity, exchange_quantity, &
+                                  nonlinear_quantity, n_quantities
 
-        integer(ip), parameter :: n_hist = 3, n_tri = n_hist * (n_hist + 1) / 2, &
+        ! a triangle of 15 elements, which the two entries split into blocks of 8 rows
+        ! for one quantity and of 2 rows for all, the last of them partial
+        integer(ip), parameter :: n_hist = 5, n_tri = n_hist * (n_hist + 1) / 2, &
                                   n_list = 2
+
+        ! QN methods, one for every set of pairs, which are the leading ones of all
+        ! pairs
+        character(len=6), parameter :: qn_methods(3) = &
+            [character(len=6) :: "arh", "ms_sp", "ms_sr1"]
+        integer(ip), parameter :: &
+            n_pairs(3) = [1, 4, 5], &
+            pairs(2, 5) = reshape([dm_quantity, dm_quantity, &
+                                   dm_quantity, coulomb_quantity, &
+                                   dm_quantity, exchange_quantity, &
+                                   dm_quantity, nonlinear_quantity, &
+                                   nonlinear_quantity, nonlinear_quantity], [2, 5])
 
         type(mock_orbital_basis_type), target :: basis
         type(recording_density_qn_type) :: density_qn
-        real(rp) :: expected(n_tri * n_particle, n_list)
-        real(rp), allocatable :: cols(:, :)
-        integer(ip) :: i, k, error
+        real(rp) :: cols(n_tri, 2, n_list, n_quantities)
+        real(rp), allocatable :: products(:, :, :, :), expected(:, :, :, :)
+        integer(ip) :: i_method, n_part, i_pair, q1, q2, i, j, k, q, error
+        character(len=:), allocatable :: case_name
 
         ! assume tests pass
-        test_difference_columns = .true.
+        test_history_products = .true.
 
-        ! set up the recording density QN object for orbitals of every particle channel
-        ! with a history
-        basis%n_particle = n_particle
+        ! set up the recording density QN object with a history and form the history
+        ! columns of every quantity of every entry for two particle channels the
+        ! recording reading returns
         density_qn%orbitals => basis
         density_qn%n_hist = n_hist
         allocate(density_qn%history(n_list))
-
-        ! call routine and determine if the column of every entry holds the difference
-        ! read for the entry and the quantity
-        do k = 1, n_list
-            expected(:, k) = [(real(i, kind=rp), i=1, n_tri * n_particle)] + &
-                             100.0_rp * real(k, kind=rp) + &
-                             1000.0_rp * real(linear_quantity, kind=rp)
+        do q = 1, n_quantities
+            do k = 1, n_list
+                cols(:, :, k, q) = &
+                    reshape([(real(i, kind=rp), i=1, 2 * n_tri)], [n_tri, 2_ip]) + &
+                    100.0_rp * real(k, kind=rp) + 1000.0_rp * real(q, kind=rp)
+            end do
         end do
-        call density_qn%difference_columns(linear_quantity, cols, error)
-        if (error /= 0) then
-            write(stderr, *) "test_difference_columns failed: Produced error."
-            test_difference_columns = .false.
-        else if (any(shape(cols) /= shape(expected))) then
-            write(stderr, *) "test_difference_columns failed: Incorrect dimensions."
-            test_difference_columns = .false.
-        else if (.not. all(is_close(cols, expected, 0.0_rp))) then
-            write(stderr, *) "test_difference_columns failed: Differences not "// &
-                "written into the columns of their entries."
-            test_difference_columns = .false.
-        end if
+
+        ! call routine for every set of pairs and determine if their products are those
+        ! of the rows of the channels of the history columns, across the channels only
+        ! for the density matrix with the Coulomb potential, and all others vanish
+        do i_method = 1, size(qn_methods)
+            density_qn%settings%qn_method = qn_methods(i_method)
+            do n_part = 1, 2
+                case_name = trim(qn_methods(i_method))//" in the "// &
+                            trim(merge("closed", "open  ", n_part == 1))//" shell"
+                basis%n_particle = n_part
+                allocate(expected(n_list * n_part, n_list * n_part, n_quantities, &
+                                  n_quantities))
+                expected = 0.0_rp
+                do i_pair = 1, n_pairs(i_method)
+                    q1 = pairs(1, i_pair)
+                    q2 = pairs(2, i_pair)
+                    do j = 1, n_part
+                        do i = 1, n_part
+                            if (i /= j .and. q2 /= coulomb_quantity) cycle
+                            expected((i - 1) * n_list + 1:i * n_list, &
+                                     (j - 1) * n_list + 1:j * n_list, q1, q2) = &
+                                matmul(transpose(cols(:, i, :, q1)), cols(:, j, :, q2))
+                        end do
+                    end do
+                end do
+                call density_qn%history_products(products, error)
+                if (error /= 0) then
+                    write(stderr, *) "test_history_products failed: Produced error "// &
+                        "for "//case_name//"."
+                    test_history_products = .false.
+                else if (any(shape(products) /= shape(expected))) then
+                    write(stderr, *) "test_history_products failed: Incorrect "// &
+                        "dimensions for "//case_name//"."
+                    test_history_products = .false.
+                else if (.not. all(is_close(products, expected))) then
+                    write(stderr, *) "test_history_products failed: Incorrect "// &
+                        "products for "//case_name//"."
+                    test_history_products = .false.
+                end if
+                deallocate(expected)
+            end do
+        end do
 
         ! call routine with a failing reading and determine if its error is passed on
         density_qn%error = 1
-        call density_qn%difference_columns(linear_quantity, cols, error)
+        call density_qn%history_products(products, error)
         if (error /= 1) then
-            write(stderr, *) "test_difference_columns failed: Error of the reading "// &
+            write(stderr, *) "test_history_products failed: Error of the reading "// &
                 "not passed on."
-            test_difference_columns = .false.
+            test_history_products = .false.
         end if
 
-    end function test_difference_columns
+    end function test_history_products
 
     logical(c_bool) function test_read_difference() bind(C)
         !
         ! this function tests the subroutine which returns the triangles of the
-        ! difference of a quantity of a history entry from that of the current point
+        ! difference of a quantity of a history entry from that of the current point,
+        ! in full and from behind an offset on
         !
         use otr_density_qn, only: density_qn_mo_type, dm_quantity, linear_quantity
         use otr_common_test_reference, only: n_particle
 
         integer(ip), parameter :: n_hist = 3, n_tri = n_hist * (n_hist + 1) / 2, &
-                                  n_list = 2
+                                  n_list = 2, offset = 2, n_rows = 3
         character(len=24), parameter :: quantity_names(5) = &
             [character(len=24) :: "density matrix", "Coulomb potential", &
              "exact-exchange potential", "non-linear potential", "linear potential"]
 
         type(mock_orbital_basis_type), target :: basis
         type(density_qn_mo_type) :: density_qn
-        real(rp) :: &
-            entries(n_tri, n_particle, n_list, 4), current(n_tri, n_particle, 4), &
-            expected(n_tri, n_particle, n_list, 5), difference(n_tri, n_particle)
+        real(rp) :: entries(n_tri, n_particle, n_list, 4), &
+                    current(n_tri, n_particle, 4), &
+                    expected(n_tri, n_particle, n_list, 5), &
+                    difference(n_tri, n_particle), rows(n_rows, n_particle)
         integer(ip) :: quantity, k, error
 
         ! assume tests pass
@@ -7854,8 +7771,8 @@ contains
         density_qn%v_exchange = current(:, :, 3)
         density_qn%v_nonlinear = current(:, :, 4)
 
-        ! call routine for every quantity of every entry and determine if the
-        ! difference is correct
+        ! call routine for every quantity of every entry, in full and for the rows
+        ! behind an offset, and determine if the difference is correct
         do quantity = dm_quantity, linear_quantity
             do k = 1, n_list
                 call density_qn%read_difference(k, quantity, difference, error)
@@ -7869,6 +7786,20 @@ contains
                         "difference for the "//trim(quantity_names(quantity))//"."
                     test_read_difference = .false.
                 end if
+                call density_qn%read_difference(k, quantity, rows, error, offset)
+                if (error /= 0) then
+                    write(stderr, *) "test_read_difference failed: Produced error "// &
+                        "for the rows of the "//trim(quantity_names(quantity))// &
+                        " behind an offset."
+                    test_read_difference = .false.
+                else if (.not. is_at_most( &
+                    norm2(rows - &
+                          expected(offset + 1:offset + n_rows, :, k, quantity)), tol)) &
+                    then
+                    write(stderr, *) "test_read_difference failed: Incorrect rows "// &
+                        "of the "//trim(quantity_names(quantity))//" behind an offset."
+                    test_read_difference = .false.
+                end if
             end do
         end do
 
@@ -7877,12 +7808,12 @@ contains
     logical(c_bool) function test_read_entry() bind(C)
         !
         ! this function tests the subroutine which returns the triangles of the
-        ! requested quantities of a history entry
+        ! requested quantities of a history entry, in full and from behind an offset on
         !
         use otr_common_test_reference, only: n_particle
 
         integer(ip), parameter :: n_hist = 2, n_tri = n_hist * (n_hist + 1) / 2, &
-                                  n_list = 2
+                                  n_list = 2, offset = 1, n_rows = 1
 
         real(rp) :: values(n_tri, n_particle, 4, n_list)
 
@@ -7911,7 +7842,7 @@ contains
 
             type(test_context_type), target :: context
             type(recording_density_qn_type) :: density_qn
-            real(rp) :: triangles(n_tri, n_particle, 4)
+            real(rp) :: triangles(n_tri, n_particle, 4), rows(n_rows, n_particle, 4)
             integer :: units
             integer(ip) :: k, i_variant, error, errors(4)
             character(len=:), allocatable :: place, variant
@@ -7923,6 +7854,7 @@ contains
             if (on_disk) place = "on disk"
             call setup_error_logging(density_qn%settings, context)
             density_qn%settings%history_on_disk = on_disk
+            density_qn%n_hist = n_hist
             allocate(density_qn%history(n_list))
             density_qn%history(2)%exchange_vanishes = .true.
             if (on_disk) then
@@ -7984,6 +7916,25 @@ contains
                         test_read_entry = .false.
                     end if
                 end do
+
+                ! call routine for the rows of the triangles of all quantities of the
+                ! entry behind an offset and determine if they are those of the
+                ! triangles of every channel
+                rows = -1.0_rp
+                call density_qn%read_entry( &
+                    k, dm=rows(:, :, 1), v_coulomb=rows(:, :, 2), &
+                    v_exchange=rows(:, :, 3), v_nonlinear=rows(:, :, 4), error=error, &
+                    offset=offset)
+                if (error /= 0) then
+                    write(stderr, *) "test_read_entry failed: Produced error for "// &
+                        "rows behind an offset with the history "//place//"."
+                    test_read_entry = .false.
+                else if (.not. all(is_close( &
+                    rows, values(offset + 1:offset + n_rows, :, :, k), 0.0_rp))) then
+                    write(stderr, *) "test_read_entry failed: Incorrect rows "// &
+                        "behind an offset with the history "//place//"."
+                    test_read_entry = .false.
+                end if
             end do
 
             ! call routine for an entry whose position lies behind the end of the file
