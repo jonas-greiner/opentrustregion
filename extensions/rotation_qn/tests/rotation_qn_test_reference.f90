@@ -92,9 +92,9 @@ contains
         !
         use otr_rotation_qn_c_interface, only: transport_c_type
 
-        type(c_funptr), intent(in) :: transport_c_funptr
+        type(c_funptr), intent(in), value :: transport_c_funptr
         character(len=*), intent(in) :: test_name, message
-        type(c_ptr), intent(in) :: context_c
+        type(c_ptr), intent(in), value :: context_c
         logical :: test_passed
 
         procedure(transport_c_type), pointer :: transport_funptr

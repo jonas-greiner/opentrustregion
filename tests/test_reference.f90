@@ -286,7 +286,7 @@ contains
         ! that a test can check it was handed the context it armed, unchanged, on every
         ! call
         !
-        type(c_ptr), intent(in) :: context_c
+        type(c_ptr), intent(in), value :: context_c
 
         type(host_context_type), pointer :: context
 
@@ -318,7 +318,7 @@ contains
         ! test sets in the host context to check that the error is passed on, and no
         ! error for a missing or foreign context
         !
-        type(c_ptr), intent(in) :: context_c
+        type(c_ptr), intent(in), value :: context_c
         integer(c_ip) :: error
 
         type(host_context_type), pointer :: context
@@ -771,7 +771,7 @@ contains
             !
             ! this function returns the address of a C function pointer
             !
-            type(c_funptr), intent(in) :: funptr
+            type(c_funptr), intent(in), value :: funptr
 
             address = real(transfer(funptr, 0_c_intptr_t), kind=c_rp)
 
@@ -1221,7 +1221,7 @@ contains
         ! this function checks that a C function pointer points to the expected
         ! function, or is unset if the expected one is
         !
-        type(c_funptr), intent(in) :: funptr, expected
+        type(c_funptr), intent(in), value :: funptr, expected
 
         same_funptr = c_associated(funptr, expected) .or. &
                       .not. (c_associated(funptr) .or. c_associated(expected))
@@ -1482,9 +1482,9 @@ contains
         !
         use c_interface, only: update_orbs_c_type
 
-        type(c_funptr), intent(in) :: update_orbs_c_funptr
+        type(c_funptr), intent(in), value :: update_orbs_c_funptr
         character(len=*), intent(in) :: test_name, message
-        type(c_ptr), intent(in) :: context_c
+        type(c_ptr), intent(in), value :: context_c
         logical :: test_passed
 
         procedure(update_orbs_c_type), pointer :: update_orbs_funptr
@@ -1610,9 +1610,9 @@ contains
         !
         use c_interface, only: hess_x_c_type
 
-        type(c_funptr), intent(in) :: hess_x_c_funptr
+        type(c_funptr), intent(in), value :: hess_x_c_funptr
         character(len=*), intent(in) :: test_name, message
-        type(c_ptr), intent(in) :: context_c
+        type(c_ptr), intent(in), value :: context_c
         logical :: test_passed
 
         procedure(hess_x_c_type), pointer :: hess_x_funptr_c
@@ -1709,9 +1709,9 @@ contains
         !
         use c_interface, only: obj_func_c_type
 
-        type(c_funptr), intent(in) :: obj_func_c_funptr
+        type(c_funptr), intent(in), value :: obj_func_c_funptr
         character(len=*), intent(in) :: test_name, message
-        type(c_ptr), intent(in) :: context_c
+        type(c_ptr), intent(in), value :: context_c
         logical :: test_passed
 
         procedure(obj_func_c_type), pointer :: obj_func_funptr
@@ -1807,9 +1807,9 @@ contains
         !
         use c_interface, only: precond_c_type
 
-        type(c_funptr), intent(in) :: precond_c_funptr
+        type(c_funptr), intent(in), value :: precond_c_funptr
         character(len=*), intent(in) :: test_name, message
-        type(c_ptr), intent(in) :: context_c
+        type(c_ptr), intent(in), value :: context_c
         logical :: test_passed
 
         procedure(precond_c_type), pointer :: precond_funptr
@@ -1908,9 +1908,9 @@ contains
         !
         use c_interface, only: precond_pd_c_type
 
-        type(c_funptr), intent(in) :: precond_pd_c_funptr
+        type(c_funptr), intent(in), value :: precond_pd_c_funptr
         character(len=*), intent(in) :: test_name, message
-        type(c_ptr), intent(in) :: context_c
+        type(c_ptr), intent(in), value :: context_c
         logical :: test_passed
 
         procedure(precond_pd_c_type), pointer :: precond_pd_funptr
@@ -2007,9 +2007,9 @@ contains
         !
         use c_interface, only: project_c_type
 
-        type(c_funptr), intent(in) :: project_c_funptr
+        type(c_funptr), intent(in), value :: project_c_funptr
         character(len=*), intent(in) :: test_name, message
-        type(c_ptr), intent(in) :: context_c
+        type(c_ptr), intent(in), value :: context_c
         logical :: test_passed
 
         procedure(project_c_type), pointer :: project_funptr
@@ -2105,9 +2105,9 @@ contains
         !
         use c_interface, only: get_extra_trial_vectors_c_type
 
-        type(c_funptr), intent(in) :: get_extra_trial_vectors_c_funptr
+        type(c_funptr), intent(in), value :: get_extra_trial_vectors_c_funptr
         character(len=*), intent(in) :: test_name, message
-        type(c_ptr), intent(in) :: context_c
+        type(c_ptr), intent(in), value :: context_c
         logical :: test_passed
 
         procedure(get_extra_trial_vectors_c_type), pointer :: &
@@ -2202,9 +2202,9 @@ contains
         !
         use c_interface, only: conv_check_c_type
 
-        type(c_funptr), intent(in) :: conv_check_c_funptr
+        type(c_funptr), intent(in), value :: conv_check_c_funptr
         character(len=*), intent(in) :: test_name, message
-        type(c_ptr), intent(in) :: context_c
+        type(c_ptr), intent(in), value :: context_c
         logical :: test_passed
 
         procedure(conv_check_c_type), pointer :: conv_check_funptr

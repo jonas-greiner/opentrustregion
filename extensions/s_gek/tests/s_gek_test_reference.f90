@@ -132,9 +132,9 @@ contains
         !
         use otr_s_gek_c_interface, only: change_reference_c_type
 
-        type(c_funptr), intent(in) :: change_reference_c_funptr
+        type(c_funptr), intent(in), value :: change_reference_c_funptr
         character(len=*), intent(in) :: test_name, message
-        type(c_ptr), intent(in) :: context_c
+        type(c_ptr), intent(in), value :: context_c
         logical :: test_passed
 
         procedure(change_reference_c_type), pointer :: change_reference_funptr

@@ -366,10 +366,10 @@ contains
         !
         use otr_common_c_interface, only: evaluate_dm_c_type
 
-        type(c_funptr), intent(in) :: evaluate_dm_c_funptr
+        type(c_funptr), intent(in), value :: evaluate_dm_c_funptr
         integer(ip), intent(in) :: n_particle
         character(len=*), intent(in) :: test_name, message
-        type(c_ptr), intent(in) :: context_c
+        type(c_ptr), intent(in), value :: context_c
         logical :: test_passed
 
         procedure(evaluate_dm_c_type), pointer :: evaluate_dm_funptr
@@ -559,10 +559,10 @@ contains
         !
         use otr_common_c_interface, only: get_response_c_type
 
-        type(c_funptr), intent(in) :: get_response_c_funptr
+        type(c_funptr), intent(in), value :: get_response_c_funptr
         integer(ip), intent(in) :: n_particle
         character(len=*), intent(in) :: test_name, message
-        type(c_ptr), intent(in) :: context_c
+        type(c_ptr), intent(in), value :: context_c
         logical :: test_passed
 
         procedure(get_response_c_type), pointer :: get_response_funptr_c
@@ -669,9 +669,9 @@ contains
         use otr_common_c_interface, only: obj_func_grad_c_type
         use test_reference, only: n_param
 
-        type(c_funptr), intent(in) :: obj_func_grad_c_funptr
+        type(c_funptr), intent(in), value :: obj_func_grad_c_funptr
         character(len=*), intent(in) :: test_name, message
-        type(c_ptr), intent(in) :: context_c
+        type(c_ptr), intent(in), value :: context_c
         logical :: test_passed
 
         procedure(obj_func_grad_c_type), pointer :: obj_func_grad_funptr
