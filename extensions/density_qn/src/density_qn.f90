@@ -840,18 +840,26 @@ contains
             end if
             self%dm_current = upper_to_triangle(self%history_dm())
 
-            ! get energy, Fock matrix, Coulomb and exact-exchange potentials, and
-            ! non-linear potential
-            allocate(fock_ao(n_ao, n_ao, n_particle), &
-                     v_coulomb_ao(n_ao, n_ao, n_particle), &
-                     v_exchange_ao(n_ao, n_ao, n_particle), &
-                     v_nonlinear_ao(n_ao, n_ao, n_particle))
-            if (self%orbitals%n_particle == 1) then
+            ! get energy and Fock matrix and, unless the history entry of a trial point
+            ! already holds them, the Coulomb, exact-exchange and non-linear potentials
+            allocate(fock_ao(n_ao, n_ao, n_particle))
+            if (i_entry == 0) &
+                allocate(v_coulomb_ao, v_exchange_ao, v_nonlinear_ao, mold=fock_ao)
+            if (n_particle == 1 .and. i_entry /= 0) then
+                call invoke_density_qn_evaluate_dm_cs( &
+                    self%evaluate_dm_cs, self%orbitals%dm_ao(:, :, 1), &
+                    self%orbitals%energy, self%settings, self%error_origin, error, &
+                    fock_ao(:, :, 1))
+            else if (n_particle == 1) then
                 call invoke_density_qn_evaluate_dm_cs( &
                     self%evaluate_dm_cs, self%orbitals%dm_ao(:, :, 1), &
                     self%orbitals%energy, self%settings, self%error_origin, error, &
                     fock_ao(:, :, 1), v_coulomb_ao(:, :, 1), v_exchange_ao(:, :, 1), &
                     v_nonlinear_ao(:, :, 1))
+            else if (i_entry /= 0) then
+                call invoke_density_qn_evaluate_dm_os( &
+                    self%evaluate_dm_os, self%orbitals%dm_ao, self%orbitals%energy, &
+                    self%settings, self%error_origin, error, fock_ao)
             else
                 call invoke_density_qn_evaluate_dm_os( &
                     self%evaluate_dm_os, self%orbitals%dm_ao, self%orbitals%energy, &
@@ -889,8 +897,8 @@ contains
                 self%v_exchange = upper_to_triangle(v_exchange_ao)
                 call self%to_history_basis(v_nonlinear_ao)
                 self%v_nonlinear = upper_to_triangle(v_nonlinear_ao)
+                deallocate(v_coulomb_ao, v_exchange_ao, v_nonlinear_ao)
             end if
-            deallocate(v_coulomb_ao, v_exchange_ao, v_nonlinear_ao)
 
             ! assemble the approximate Hessian model from the history for the closed- or
             ! open-shell case
@@ -2562,13 +2570,14 @@ contains
 
         ! get static part
         allocate(hess_x_full, source=hess_x_static_oao(x_full, self%oao%fock_static))
+        deallocate(x_full)
 
         ! project, scale and pack the static part; the static part is already confined
         ! to the occupied-virtual and virtual-occupied subspace in exact arithmetic,
         ! but projecting prevents numerical leakage into the redundant subspace
+        call project_ov(hess_x_full, self%oao%dm_oao)
         scale = orbital_energy_scale(n_particle)
-        hess_x = pack_add_transpose(project_ov(hess_x_full, self%oao%dm_oao), scale, &
-                                    -scale, size(x, kind=ip))
+        hess_x = pack_add_transpose(hess_x_full, scale, -scale, size(x, kind=ip))
 
     end function hess_x_static_density_qn_oao
 

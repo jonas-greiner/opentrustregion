@@ -542,9 +542,10 @@ contains
         ! projected anyways and the full projection can prevent some numerical leakage
         ! into the redundant subspace, and pack and scale the Hessian linear
         ! transformation
+        hess_x_full = hess_x_full + fock_response
+        call project_ov(hess_x_full, self%dm_oao)
         scale = orbital_energy_scale(self%n_particle)
-        hess_x = pack_add_transpose(project_ov( &
-            hess_x_full + fock_response, self%dm_oao), scale, -scale, self%n_param)
+        hess_x = pack_add_transpose(hess_x_full, scale, -scale, self%n_param)
 
     end subroutine hess_x_oao
 
@@ -573,8 +574,8 @@ contains
         allocate(vector_full, source=unpack_asymm(vector, self%n_particle, self%n_ao))
 
         ! project vector onto occupied-virtual and virtual-occupied subspace and pack it
-        vector = pack_add_transpose(project_ov(vector_full, self%dm_oao), 1.0_rp, &
-                                    -1.0_rp, size(vector, kind=ip))
+        call project_ov(vector_full, self%dm_oao)
+        vector = pack_add_transpose(vector_full, 1.0_rp, -1.0_rp, size(vector, kind=ip))
         deallocate(vector_full)
 
         ! apply the host's projection (e.g. onto the rotations a symmetry allows) last,
@@ -599,6 +600,11 @@ contains
         integer(ip), intent(out) :: error
 
         real(rp), allocatable :: rot_dm_ao(:, :, :), rot_dm_oao(:, :, :)
+
+        ! the static part of the Hessian changes with the orbitals, so the exponential
+        ! sum is freed before the rotation needs memory
+        if (allocated(self%exponentials)) deallocate(self%exponentials)
+        self%hess_eigen_stale = .true.
 
         ! rotate density matrix
         allocate(rot_dm_ao, mold=self%dm_ao)
@@ -626,44 +632,33 @@ contains
         real(rp), intent(in) :: fock(:, :, :)
 
         integer(ip) :: n_ao, n_particle, i, j, k, idx
-        real(rp), allocatable :: dm_fock_oao(:, :), fock_dm_oao(:, :), fock_oo(:, :), &
-                                 fock_ov(:, :, :), fock_vo(:, :, :), grad_full(:, :, :)
+        real(rp) :: scale
         external :: dgemm
 
         ! number of AOs and particles
         n_ao = self%n_ao
         n_particle = self%n_particle
 
-        ! get contributions to Fock matrix based on occupancies
-        allocate(dm_fock_oao(n_ao, n_ao), fock_dm_oao(n_ao, n_ao), &
-                 fock_oo(n_ao, n_ao), fock_ov(n_ao, n_ao, n_particle), &
-                 fock_vo(n_ao, n_ao, n_particle))
+        ! set scaling factor for closed- and open-shell systems
+        scale = merge(4.0_rp, 2.0_rp, n_particle == 1)
+
+        ! form DF in the static part, from which both the gradient and the static part
+        ! follow without further matrices, since FD is its transpose
         do i = 1, n_particle
             call dgemm("N", "N", n_ao, n_ao, n_ao, 1.0_rp, self%dm_oao(:, :, i), n_ao, &
-                       fock(:, :, i), n_ao, 0.0_rp, dm_fock_oao, n_ao)
-            call dgemm("N", "N", n_ao, n_ao, n_ao, 1.0_rp, dm_fock_oao, n_ao, &
-                       self%dm_oao(:, :, i), n_ao, 0.0_rp, fock_oo, n_ao)  ! DFD
-            fock_ov(:, :, i) = dm_fock_oao - fock_oo  ! DF(I-D)
-            fock_vo(:, :, i) = transpose(fock_ov(:, :, i))  ! (I_D)FD
-            call dgemm("N", "N", n_ao, n_ao, n_ao, 1.0_rp, fock(:, :, i), n_ao, &
-                       self%dm_oao(:, :, i), n_ao, 0.0_rp, fock_dm_oao, n_ao)
-
-            ! the virtual-virtual minus the occupied-occupied part (I-D)F(I-D) - DFD,
-            ! in which DFD cancels
-            self%fock_static(:, :, i) = fock(:, :, i) - dm_fock_oao - fock_dm_oao
+                       fock(:, :, i), n_ao, 0.0_rp, self%fock_static(:, :, i), n_ao)
         end do
-        deallocate(dm_fock_oao, fock_dm_oao, fock_oo)
 
-        ! construct gradient
-        if (n_particle == 1) then
-            allocate(grad_full, source=4.0_rp * (fock_ov - fock_vo))
-        else
-            allocate(grad_full, source=2.0_rp * (fock_ov - fock_vo))
-        end if
-        deallocate(fock_ov, fock_vo)
+        ! construct gradient from the occupied-virtual minus the virtual-occupied part,
+        ! DF(I-D) - (I-D)FD, in which DFD cancels
+        self%grad = pack_add_transpose(self%fock_static, scale, -scale, self%n_param)
 
-        ! pack gradient
-        self%grad = pack_asymm(grad_full, self%n_param)
+        ! construct the static part (I-D)F(I-D) - DFD, in which DFD cancels as well, so
+        ! that F - DF - FD remains
+        do i = 1, n_particle
+            call add_transpose(self%fock_static(:, :, i), -1.0_rp, -1.0_rp)
+            self%fock_static(:, :, i) = self%fock_static(:, :, i) + fock(:, :, i)
+        end do
 
         ! construct Hessian diagonal
         idx = 1
@@ -676,11 +671,7 @@ contains
                 end do
             end do
         end do
-        if (n_particle == 1) then
-            self%h_diag = 4.0_rp * self%h_diag
-        else
-            self%h_diag = 2.0_rp * self%h_diag
-        end if
+        self%h_diag = scale * self%h_diag
 
         ! the static Hessian part was just rebuilt, so any cached eigendecomposition of
         ! it is now stale
@@ -841,8 +832,8 @@ contains
         ! unlike the exact eigenvectors, are neither occupied nor virtual, so the
         ! redundant rotations this introduces are discarded
         if (self%settings%static_hess_eigen == "diagonal") then
-            rotated = pack_add_transpose(project_ov(full, self%dm_oao), 1.0_rp, &
-                                         -1.0_rp, self%n_param)
+            call project_ov(full, self%dm_oao)
+            rotated = pack_add_transpose(full, 1.0_rp, -1.0_rp, self%n_param)
             return
         end if
 
@@ -918,7 +909,7 @@ contains
         class(*), intent(in), pointer :: context
 
         integer(ip) :: n_ao, n_particle, i, j, k, idx
-        real(rp), allocatable :: eigval_pairs(:), dm_eigvecs(:, :)
+        real(rp), allocatable :: eigval_pairs(:), dm_eigvecs(:, :), full(:, :, :)
         logical, allocatable :: is_occupied(:, :)
         real(rp), external :: ddot
         external :: dgemm
@@ -984,10 +975,12 @@ contains
         ! discard the redundant rotations of the OAO pairs, which rotating the vectors
         ! out of the eigenbasis only does for the diagonal approximation
         if (self%settings%static_hess_eigen == "exponential_sum") then
+            allocate(full(n_ao, n_ao, n_particle))
             do i = 1, size(trial_vectors, 2, kind=ip)
-                trial_vectors(:, i) = pack_add_transpose(project_ov( &
-                    unpack_asymm(trial_vectors(:, i), n_particle, n_ao), self%dm_oao), &
-                    1.0_rp, -1.0_rp, self%n_param)
+                full = unpack_asymm(trial_vectors(:, i), n_particle, n_ao)
+                call project_ov(full, self%dm_oao)
+                trial_vectors(:, i) = &
+                    pack_add_transpose(full, 1.0_rp, -1.0_rp, self%n_param)
             end do
         end if
 
@@ -1045,7 +1038,7 @@ contains
 
         integer(ip) :: n_ao, n_occ, n_terms, i, j, k
         real(rp) :: occ_limits(2), virt_limits(2), largest_energy_diff
-        real(rp), allocatable :: midpoints(:), shifted(:, :), temp(:, :)
+        real(rp), allocatable :: midpoints(:), temp(:, :)
         logical, allocatable :: has_params(:)
         external :: dgemm
 
@@ -1096,34 +1089,35 @@ contains
         ! those of a channel without rotations are left zero
         if (allocated(self%exponentials)) deallocate(self%exponentials)
         allocate(self%exponentials(n_ao, n_ao, self%n_particle, n_terms), &
-                 shifted(n_ao, n_ao), temp(n_ao, n_ao))
+                 temp(n_ao, n_ao))
         self%exponentials = 0.0_rp
         do i = 1, self%n_particle
             if (.not. has_params(i)) cycle
 
             ! shift by the midpoint of the gap, with opposite signs in the occupied and
-            ! the virtual space, and by half of the lowest difference
-            shifted = self%fock_static(:, :, i) + &
-                      2.0_rp * midpoints(i) * self%dm_oao(:, :, i)
+            ! the virtual space, and by half of the lowest difference, and scale by the
+            ! smallest exponent
+            temp = self%fock_static(:, :, i) + &
+                   2.0_rp * midpoints(i) * self%dm_oao(:, :, i)
             do j = 1, n_ao
-                shifted(j, j) = shifted(j, j) - midpoints(i) - &
-                                0.5_rp * self%lowest_energy_diff
+                temp(j, j) = temp(j, j) - midpoints(i) - &
+                             0.5_rp * self%lowest_energy_diff
             end do
+            temp = -self%exponents(n_terms) * temp
 
             ! exponential with the smallest exponent
-            shifted = matrix_exponential(-self%exponents(n_terms) * shifted, &
-                                         self%settings, error)
+            self%exponentials(:, :, i, n_terms) = &
+                matrix_exponential(temp, self%settings, error)
             if (error /= 0) return
-            self%exponentials(:, :, i, n_terms) = shifted
 
             ! every further exponential by squaring the one before
             do k = n_terms - 1, 1, -1
+                self%exponentials(:, :, i, k) = self%exponentials(:, :, i, k + 1)
                 do j = 1, n_exponent_squarings
-                    call dgemm("N", "N", n_ao, n_ao, n_ao, 1.0_rp, shifted, n_ao, &
-                               shifted, n_ao, 0.0_rp, temp, n_ao)
-                    shifted = temp
+                    temp = self%exponentials(:, :, i, k)
+                    call dgemm("N", "N", n_ao, n_ao, n_ao, 1.0_rp, temp, n_ao, temp, &
+                               n_ao, 0.0_rp, self%exponentials(:, :, i, k), n_ao)
                 end do
-                self%exponentials(:, :, i, k) = shifted
             end do
         end do
 
@@ -1452,10 +1446,10 @@ contains
 
     end function hess_x_static_oao
 
-    function project_ov(matrix, dm_oao) result(projected_matrix)
+    subroutine project_ov(matrix, dm_oao)
         !
-        ! this function projects a matrix onto the occupied-virtual block of the
-        ! provided density matrix D as D M (I - D), whose difference with its
+        ! this subroutine projects a matrix in place onto the occupied-virtual block of
+        ! the provided density matrix D as D M (I - D), whose difference with its
         ! transpose, which pack_add_transpose packs, is the projection onto the
         ! occupied-virtual and virtual-occupied subspace in antisymmetric form,
         ! discarding the redundant occupied-occupied and virtual-virtual contributions;
@@ -1464,34 +1458,29 @@ contains
         ! (e.g. an orbital rotation) it reproduces its occupied-virtual and
         ! virtual-occupied contributions unchanged
         !
-        real(rp), intent(in) :: matrix(:, :, :), dm_oao(:, :, :)
-        real(rp), allocatable :: projected_matrix(:, :, :)
+        real(rp), intent(inout) :: matrix(:, :, :)
+        real(rp), intent(in) :: dm_oao(:, :, :)
 
-        integer(ip) :: n_ao, i, j
-        real(rp), allocatable :: proj_v(:, :), temp(:, :)
+        integer(ip) :: n_ao, i
+        real(rp), allocatable :: temp(:, :)
         external :: dgemm
 
         ! number of AOs
-        n_ao = size(matrix, 1)
+        n_ao = size(matrix, 1, kind=ip)
 
-        allocate(projected_matrix(n_ao, n_ao, size(matrix, 3)), proj_v(n_ao, n_ao), &
-                 temp(n_ao, n_ao))
-        do i = 1, size(matrix, 3)
-            ! construct projection matrix on virtual space (I-D)
-            proj_v = 0.0_rp
-            do j = 1, n_ao
-                proj_v(j, j) = 1.0_rp
-            end do
-            proj_v = proj_v - dm_oao(:, :, i)
-
-            ! construct occupied-virtual contributions DM(I-D)
-            call dgemm("N", "N", n_ao, n_ao, n_ao, 1.0_rp, matrix(:, :, i), n_ao, &
-                       proj_v, n_ao, 0.0_rp, temp, n_ao)
+        allocate(temp(n_ao, n_ao))
+        do i = 1, size(matrix, 3, kind=ip)
+            ! occupied-occupied and occupied-virtual contributions DM
             call dgemm("N", "N", n_ao, n_ao, n_ao, 1.0_rp, dm_oao(:, :, i), n_ao, &
-                       temp, n_ao, 0.0_rp, projected_matrix(:, :, i), n_ao)
+                       matrix(:, :, i), n_ao, 0.0_rp, temp, n_ao)
+
+            ! remove the occupied-occupied contributions DMD
+            matrix(:, :, i) = temp
+            call dgemm("N", "N", n_ao, n_ao, n_ao, -1.0_rp, temp, n_ao, &
+                       dm_oao(:, :, i), n_ao, 1.0_rp, matrix(:, :, i), n_ao)
         end do
 
-    end function project_ov
+    end subroutine project_ov
 
     function project_symm(x_full, dm_oao) result(projected_matrix)
         !

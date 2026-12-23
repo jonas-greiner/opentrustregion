@@ -2162,6 +2162,8 @@ contains
         oao%dm_ao => dm_ao
         oao%dm_oao = dm_oao
         oao%s_inv_sqrt = s_inv_sqrt
+        allocate(oao%exponentials(n_ao, n_ao, n_particle, 1))
+        oao%hess_eigen_stale = .false.
         oao%response_stale = .false.
         oao%error_origin = error_oao
 
@@ -2174,8 +2176,8 @@ contains
         expected_dm_ao(:, :, 1) = matmul(s_inv_sqrt, &
                                          matmul(expected_dm_oao(:, :, 1), s_inv_sqrt))
 
-        ! call routine and determine if the density matrices are moved and the response
-        ! is marked stale
+        ! call routine and determine if the density matrices are moved, the exponential
+        ! sum is freed and it and the response are marked stale
         call oao%rotate_orbitals([angle], error)
         if (error /= 0) then
             write(stderr, *) "test_rotate_orbitals_oao failed: Produced error."
@@ -2189,6 +2191,11 @@ contains
         if (.not. is_at_most(norm2(dm_ao - expected_dm_ao), tol)) then
             write(stderr, *) "test_rotate_orbitals_oao failed: Incorrect density "// &
                 "matrix in the AO basis."
+            test_rotate_orbitals_oao = .false.
+        end if
+        if (allocated(oao%exponentials) .or. .not. oao%hess_eigen_stale) then
+            write(stderr, *) "test_rotate_orbitals_oao failed: Exponential sum not "// &
+                "freed and marked stale."
             test_rotate_orbitals_oao = .false.
         end if
         if (.not. oao%response_stale) then
@@ -3410,7 +3417,7 @@ contains
 
     logical(c_bool) function test_project_ov() bind(C)
         !
-        ! this function tests the function which projects a matrix onto the
+        ! this function tests the subroutine which projects a matrix in place onto the
         ! occupied-virtual block of a density matrix D as D M (I - D)
         !
         use otr_oao, only: project_ov
@@ -3421,8 +3428,8 @@ contains
         real(rp) :: matrix(n_ao, n_ao, n_particle), dm_oao(n_ao, n_ao, n_particle), &
                     expected(n_ao, n_ao, n_particle), &
                     random_matrix(n_ao_ref, n_ao_ref, n_particle), &
-                    random_dm(n_ao_ref, n_ao_ref, n_particle)
-        real(rp), allocatable :: projected_matrix(:, :, :)
+                    random_dm(n_ao_ref, n_ao_ref, n_particle), &
+                    random_expected(n_ao_ref, n_ao_ref, n_particle)
         integer(ip) :: i
 
         ! assume tests pass
@@ -3449,13 +3456,9 @@ contains
                                      0.0_rp, 0.0_rp, 0.0_rp, &
                                      0.0_rp, 2.0_rp, 0.0_rp], [n_ao, n_ao])
 
-        ! call routine and determine if dimensions and values of resulting matrix match
-        projected_matrix = project_ov(matrix, dm_oao)
-        if (size(projected_matrix, 1) /= n_ao .or. &
-            size(projected_matrix, 3) /= n_particle) then
-            write(stderr, *) "test_project_ov failed: Incorrect matrix dimensions."
-            test_project_ov = .false.
-        else if (.not. is_at_most(norm2(projected_matrix - expected), tol)) then
+        ! call routine and determine if values of resulting matrix match
+        call project_ov(matrix, dm_oao)
+        if (.not. is_at_most(norm2(matrix - expected), tol)) then
             write(stderr, *) "test_project_ov failed: Incorrect matrix values."
             test_project_ov = .false.
         end if
@@ -3469,13 +3472,9 @@ contains
         do i = 1, n_particle
             random_dm(:, :, i) = generate_random_density_matrix(n_ao_ref, n_occ(i))
         end do
-        projected_matrix = project_ov(random_matrix, random_dm)
-        if (any(shape(projected_matrix) /= shape(random_matrix))) then
-            write(stderr, *) "test_project_ov failed: Incorrect matrix dimensions "// &
-                "for random density matrices."
-            test_project_ov = .false.
-        else if (.not. is_at_most(norm2(projected_matrix - ref_project_ov( &
-            random_matrix, random_dm)), tol)) then
+        random_expected = ref_project_ov(random_matrix, random_dm)
+        call project_ov(random_matrix, random_dm)
+        if (.not. is_at_most(norm2(random_matrix - random_expected), tol)) then
             write(stderr, *) "test_project_ov failed: Incorrect matrix values for "// &
                 "random density matrices."
             test_project_ov = .false.

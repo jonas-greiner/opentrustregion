@@ -2874,9 +2874,10 @@ contains
                 ! ones, except for an exact-exchange potential that vanishes and which
                 ! its entry therefore marks, rotate to it, as after its acceptance, and
                 ! determine if the history holds it and the point left behind once
-                ! each, if the new current point takes its potentials from its entry
-                ! and if no entry keeps a step once the orbitals moved, while the new
-                ! current point is marked as in the history
+                ! each, if the new current point takes its potentials from its entry,
+                ! so that only the Fock matrix is requested, and if no entry keeps a
+                ! step once the orbitals moved, while the new current point is marked
+                ! as in the history
                 n_list = size(density_qn%history, kind=ip)
                 call random_number(trial_point)
                 trial_point(:, :, :, :, 3) = 0.0_rp
@@ -2902,6 +2903,13 @@ contains
                         "accepted trial point not taken from its history entry."
                     passed = .false.
                 end if
+                if (any(mock_requests(:size(mock_requests) - 1) /= 15_ip) .or. &
+                    mock_requests(size(mock_requests)) /= 1_ip) then
+                    write(stderr, *) test_name//" failed: Potentials requested for "// &
+                        "an accepted trial point or not requested before it."
+                    passed = .false.
+                end if
+                mock_requests = [integer(ip) :: ]
                 if (any([(allocated(density_qn%history(k)%step), k=1, &
                           size(density_qn%history))])) then
                     write(stderr, *) test_name//" failed: Step of a trial point "// &
@@ -2973,7 +2981,8 @@ contains
                     passed = .false.
                 end if
 
-                ! determine if every recompute asked for all potentials the shell needs
+                ! determine if every recompute after the accepted trial point asked for
+                ! all potentials the shell needs
                 if (any(mock_requests /= 15_ip)) then
                     write(stderr, *) test_name//" failed: Incorrect outputs "// &
                         "requested from density matrix evaluating function."
